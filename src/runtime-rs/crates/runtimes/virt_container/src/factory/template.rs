@@ -64,6 +64,12 @@ impl Template {
         toml_config: TomlConfig,
         template_path: PathBuf,
     ) -> Result<Box<Template>> {
+        if config.hypervisor_config.security_info.confidential_guest {
+            return Err(anyhow!(
+                "VM templating is not supported for confidential guests"
+            ));
+        }
+
         let t = Template::new(config, template_path);
 
         if t.template_vm_exists() {
@@ -235,5 +241,27 @@ impl Template {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_rejects_confidential_guest() {
+        let mut config = VmConfig::default();
+        config.hypervisor_config.security_info.confidential_guest = true;
+        let dir = tempfile::tempdir().unwrap();
+        let template_path = dir.path().join("template");
+
+        let err = Template::create(config, TomlConfig::default(), template_path.clone())
+            .await
+            .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("not supported for confidential guests"));
+        assert!(!template_path.exists());
     }
 }

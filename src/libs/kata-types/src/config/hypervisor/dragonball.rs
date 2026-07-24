@@ -11,7 +11,7 @@ use super::{default, register_hypervisor_plugin};
 use crate::config::default::MAX_DRAGONBALL_VCPUS;
 use crate::config::default::MIN_DRAGONBALL_MEMORY_SIZE_MB;
 use crate::config::hypervisor::{
-    VIRTIO_BLK_MMIO, VIRTIO_BLK_PCI, VIRTIO_FS, VIRTIO_FS_INLINE, VIRTIO_PMEM,
+    HugePageType, VIRTIO_BLK_MMIO, VIRTIO_BLK_PCI, VIRTIO_FS, VIRTIO_FS_INLINE, VIRTIO_PMEM,
 };
 use crate::config::{ConfigPlugin, TomlConfig};
 use crate::{resolve_path, validate_path};
@@ -138,6 +138,14 @@ impl ConfigPlugin for DragonballConfig {
                 ));
             }
 
+            #[cfg(target_arch = "x86_64")]
+            if db.security_info.confidential_guest && db.boot_info.firmware.is_empty() {
+                return Err(std::io::Error::other(
+                    "Firmware for dragonball confidential guest should not be empty",
+                ));
+            }
+
+            #[cfg(not(target_arch = "x86_64"))]
             if !db.boot_info.firmware.is_empty() {
                 return Err(std::io::Error::other(
                     "Firmware for dragonball hypervisor should be empty",
@@ -198,6 +206,15 @@ impl ConfigPlugin for DragonballConfig {
                     "dragonball hypervisor has minimal memory limitation {MIN_DRAGONBALL_MEMORY_SIZE_MB}",
                 )));
             }
+
+            if db.security_info.confidential_guest
+                && db.memory_info.enable_hugepages
+                && db.memory_info.hugepage_type == HugePageType::THP
+            {
+                return Err(std::io::Error::other(
+                    "dragonball confidential guest does not support THP hugepages",
+                ));
+            }
         }
 
         Ok(())
@@ -208,6 +225,70 @@ impl ConfigPlugin for DragonballConfig {
 mod tests {
     use super::*;
     use crate::config::hypervisor::Hypervisor;
+
+    fn dragonball_config(confidential_guest: bool, firmware: &str) -> TomlConfig {
+        let mut hypervisor = Hypervisor::default();
+        hypervisor.blockdev_info.block_device_driver = VIRTIO_BLK_PCI.to_string();
+        hypervisor.boot_info.kernel = "vmlinux".to_string();
+        hypervisor.boot_info.image = "rootfs.img".to_string();
+        hypervisor.boot_info.firmware = firmware.to_string();
+        hypervisor.memory_info.default_memory = MIN_DRAGONBALL_MEMORY_SIZE_MB;
+        hypervisor.security_info.confidential_guest = confidential_guest;
+
+        let mut config = TomlConfig::default();
+        config
+            .hypervisor
+            .insert(HYPERVISOR_NAME_DRAGONBALL.to_string(), hypervisor);
+        config
+    }
+
+    #[test]
+    fn test_validate_empty_firmware_allowed_for_non_confidential_guest() {
+        DragonballConfig::new()
+            .validate(&dragonball_config(false, ""))
+            .unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_validate_confidential_guest_requires_firmware() {
+        let plugin = DragonballConfig::new();
+
+        let err = plugin.validate(&dragonball_config(true, "")).unwrap_err();
+        assert!(err.to_string().contains("Firmware"));
+
+        plugin
+            .validate(&dragonball_config(true, "/td-shim.bin"))
+            .unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_validate_confidential_guest_rejects_thp_hugepages() {
+        let mut config = dragonball_config(true, "/td-shim.bin");
+        let db = config
+            .hypervisor
+            .get_mut(HYPERVISOR_NAME_DRAGONBALL)
+            .unwrap();
+        db.memory_info.enable_hugepages = true;
+        db.memory_info.hugepage_type = HugePageType::THP;
+
+        let err = DragonballConfig::new().validate(&config).unwrap_err();
+        assert!(err.to_string().contains("THP"));
+    }
+
+    #[test]
+    fn test_validate_non_confidential_guest_allows_thp_hugepages() {
+        let mut config = dragonball_config(false, "");
+        let db = config
+            .hypervisor
+            .get_mut(HYPERVISOR_NAME_DRAGONBALL)
+            .unwrap();
+        db.memory_info.enable_hugepages = true;
+        db.memory_info.hugepage_type = HugePageType::THP;
+
+        DragonballConfig::new().validate(&config).unwrap();
+    }
 
     #[test]
     fn test_adjust_config_sets_factory_template_path() {
