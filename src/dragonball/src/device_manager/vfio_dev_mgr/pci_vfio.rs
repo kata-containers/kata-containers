@@ -4,8 +4,6 @@
 use std::sync::Arc;
 
 use dbs_boot::layout::{GUEST_MEM_END, GUEST_PHYS_END};
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use dbs_device::resources::Resource;
 use dbs_device::resources::{DeviceResources, ResourceConstraint};
 use dbs_interrupt::InterruptManager;
 #[cfg(target_arch = "aarch64")]
@@ -13,7 +11,6 @@ use dbs_pci::ECAM_SPACE_LENGTH;
 use dbs_pci::{create_pci_root_bus, PciBus, PciDevice, PciRootDevice, PciSystemContext};
 
 use super::DeviceMgrError;
-#[cfg(target_arch = "aarch64")]
 use crate::device_manager::vfio_dev_mgr::USE_SHARED_IRQ;
 use crate::device_manager::DeviceManagerContext;
 use crate::resource_manager::ResourceManager;
@@ -56,16 +53,19 @@ impl PciSystemManager {
     // The x86 pci root device is a pio device with a fixed pio base address and length.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     fn allocate_root_device_resources(
-        _res_manager: Arc<ResourceManager>,
+        res_manager: Arc<ResourceManager>,
     ) -> std::result::Result<DeviceResources, DeviceMgrError> {
-        let mut resources = DeviceResources::new();
-        resources.append(Resource::PioAddressRange {
+        let requests = vec![ResourceConstraint::PioAddress {
             // PCI CONFIG_ADDRESS port address 0xcf8 and uses 32 bits
-            // PCI COFIG_DATA port address 0xcfc and uses 32 bits
+            // PCI CONFIG_DATA port address 0xcfc and uses 32 bits
             // so the resource registered begins at 0xcf8 and takes 8 bytes as size
-            base: 0xcf8,
-            size: 0x8,
-        });
+            range: Some((0xcf8, 0xcff)),
+            align: 1,
+            size: 8,
+        }];
+        let resources = res_manager
+            .allocate_device_resources(&requests, USE_SHARED_IRQ)
+            .map_err(DeviceMgrError::ResourceError)?;
         Ok(resources)
     }
 
@@ -178,5 +178,31 @@ impl PciSystemContext for PciSystemManager {
 
     fn get_interrupt_manager(&self) -> Arc<Box<dyn InterruptManager>> {
         self.irq_manager.clone()
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_root_device_reserves_config_port() {
+        let res_manager = Arc::new(ResourceManager::new(None));
+        let root_resources =
+            PciSystemManager::allocate_root_device_resources(res_manager.clone()).unwrap();
+        assert_eq!(root_resources.get_pio_address_ranges(), vec![(0xcf8, 0x8)]);
+
+        let requests = [ResourceConstraint::PioAddress {
+            range: None,
+            align: 1,
+            size: 8u16 << 10,
+        }];
+        let bus_resources = res_manager
+            .allocate_device_resources(&requests, USE_SHARED_IRQ)
+            .unwrap();
+        assert_eq!(
+            bus_resources.get_pio_address_ranges(),
+            vec![(0xd00, 8u16 << 10)]
+        );
     }
 }
