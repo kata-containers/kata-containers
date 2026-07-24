@@ -46,6 +46,14 @@ const INLINE_VIRTIO_FS: &str = "inline-virtio-fs";
 
 impl DragonballInner {
     pub(crate) async fn add_device(&mut self, device: DeviceType) -> Result<DeviceType> {
+        if self.config.security_info.confidential_guest
+            && matches!(device, DeviceType::VhostUserNetwork(_))
+        {
+            return Err(anyhow!(
+                "vhost-user networking is not supported for confidential guests"
+            ));
+        }
+
         if self.state == VmmState::NotReady {
             info!(sl!(), "VMM not ready, queueing device {}", device);
 
@@ -195,6 +203,8 @@ impl DragonballInner {
                     .context("add vhost-user-net device")?;
                 Ok(DeviceType::VhostUserNetwork(dev))
             }
+            #[cfg(target_arch = "x86_64")]
+            DeviceType::Protection(dev) => Ok(DeviceType::Protection(dev)),
             _ => Err(anyhow!("unsupported device {:?}", device)),
         }
     }
@@ -638,6 +648,31 @@ mod tests {
             assert_eq!(device.config.driver_option, crate::KATA_BLK_DEV_TYPE);
         }
         assert!(dragonball.pending_devices.is_empty());
+    }
+
+    #[actix_rt::test]
+    async fn test_reject_vhost_user_network_for_confidential_guest() {
+        use crate::{DeviceType, VhostUserConfig, VhostUserNetDevice};
+
+        let (tx, _) = mpsc::channel(1);
+        let mut dragonball = DragonballInner::new(tx);
+        let device = DeviceType::VhostUserNetwork(VhostUserNetDevice {
+            device_id: "eth0".into(),
+            config: VhostUserConfig {
+                dev_id: "eth0".into(),
+                socket_path: "/tmp/vhost-user.sock".into(),
+                mac_address: "00:11:22:33:44:55".into(),
+                ..Default::default()
+            },
+        });
+
+        dragonball.add_device(device.clone()).await.unwrap();
+        assert_eq!(dragonball.pending_devices.len(), 1);
+
+        dragonball.config.security_info.confidential_guest = true;
+        let err = dragonball.add_device(device).await.unwrap_err();
+        assert!(err.to_string().contains("confidential"));
+        assert_eq!(dragonball.pending_devices.len(), 1);
     }
 
     #[test]
