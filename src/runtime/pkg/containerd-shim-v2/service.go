@@ -1028,11 +1028,31 @@ func (s *service) Resume(ctx context.Context, r *taskAPI.ResumeRequest) (_ *empt
 	return empty, err
 }
 
+// rpcTraceContext returns the incoming RPC context with the sandbox-lifetime
+// root span as its trace parent, so spans stay in the sandbox trace while
+// cancellation, deadlines, and request values come from the RPC.
+//
+// Parenting per-RPC spans on the sandbox root span is historical: every shim
+// RPC has always started its span from s.rootCtx, so a sandbox's whole
+// lifecycle shows up as a single trace. This helper keeps that layout and only
+// swaps in the request context, which s.rootCtx cannot provide.
+func (s *service) rpcTraceContext(ctx context.Context) context.Context {
+	if s.rootCtx == nil {
+		return ctx
+	}
+	rootSpan := otelTrace.SpanFromContext(s.rootCtx)
+	if !rootSpan.SpanContext().IsValid() {
+		return ctx
+	}
+	return otelTrace.ContextWithSpan(ctx, rootSpan)
+}
+
 // Kill a process with the provided signal
 func (s *service) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ *emptypb.Empty, err error) {
 	shimLog.WithField("container", r.ID).Debug("Kill() start")
 	defer shimLog.WithField("container", r.ID).Debug("Kill() end")
-	span, spanCtx := katatrace.Trace(s.rootCtx, shimLog, "Kill", shimTracingTags)
+
+	span, spanCtx := katatrace.Trace(s.rpcTraceContext(ctx), shimLog, "Kill", shimTracingTags)
 	defer span.End()
 
 	start := time.Now()
@@ -1042,35 +1062,45 @@ func (s *service) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ *emptypb.
 	}()
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	signum := syscall.Signal(r.Signal)
+	all := r.All
 
 	c, err := s.getContainer(r.ID)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
 
+	sandbox := s.sandbox
+	containerID := c.id
 	processStatus := c.status
-	processID := c.id
+	processID := containerID
 	if r.ExecID != "" {
 		execs, err := c.getExec(r.ExecID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		processID = execs.id
 		if processID == "" {
 			shimLog.WithFields(logrus.Fields{
-				"sandbox":   s.sandbox.ID(),
-				"container": c.id,
+				"sandbox":   sandbox.ID(),
+				"container": containerID,
 				"exec-id":   r.ExecID,
 			}).Debug("Id of exec process to be signalled is empty")
+			s.mu.Unlock()
 			return empty, errors.New("The exec process does not exist")
 		}
 		processStatus = execs.status
 	} else {
-		r.All = true
+		all = true
 	}
+
+	// Only immutable values from the container and exec are retained after
+	// unlocking. They may be stopped or removed while the agent RPC is in
+	// flight.
+	s.mu.Unlock()
 
 	// According to CRI specs, kubelet will call StopPodSandbox()
 	// at least once before calling RemovePodSandbox, and this call
@@ -1081,14 +1111,14 @@ func (s *service) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ *emptypb.
 	// and return directly.
 	if (signum == syscall.SIGKILL || signum == syscall.SIGTERM) && processStatus == task.Status_STOPPED {
 		shimLog.WithFields(logrus.Fields{
-			"sandbox":   s.sandbox.ID(),
-			"container": c.id,
+			"sandbox":   sandbox.ID(),
+			"container": containerID,
 			"exec-id":   r.ExecID,
 		}).Debug("process has already stopped")
 		return empty, nil
 	}
 
-	return empty, s.sandbox.SignalProcess(spanCtx, c.id, processID, signum, r.All)
+	return empty, sandbox.SignalProcess(spanCtx, containerID, processID, signum, all)
 }
 
 // Pids returns all pids inside the container
