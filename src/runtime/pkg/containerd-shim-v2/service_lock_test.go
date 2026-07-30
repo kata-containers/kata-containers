@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
+	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,6 +36,13 @@ func TestAgentRPCsDoNotHoldServiceLock(t *testing.T) {
 				return err
 			},
 		},
+		{
+			name: "Stats",
+			call: func(s *service) error {
+				_, err := s.Stats(context.Background(), &taskAPI.StatsRequest{ID: testContainerID})
+				return err
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -50,8 +58,12 @@ func TestAgentRPCsDoNotHoldServiceLock(t *testing.T) {
 				s.mu.Unlock()
 			}
 
-			s, _ = newKillTestService(
+			s, _ = newStatsTestService(
 				t,
+				func(context.Context, string) (vc.ContainerStats, error) {
+					checkLockReleased()
+					return vc.ContainerStats{}, nil
+				},
 				func(context.Context, string, string, syscall.Signal, bool) error {
 					checkLockReleased()
 					return nil
