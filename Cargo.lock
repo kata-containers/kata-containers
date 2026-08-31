@@ -6501,6 +6501,7 @@ dependencies = [
  "protocols",
  "regex",
  "rlimit 0.5.4",
+ "rstest",
  "runtime-spec",
  "safe-path",
  "scan_fmt",
