@@ -71,6 +71,7 @@ pub(crate) struct ResourceManagerInner {
     network_applied: bool,
     share_fs: Option<Arc<dyn ShareFs>>,
     nydus_share_fs: Option<Arc<dyn NydusShareFs>>,
+    sandbox_files: Vec<String>,
 
     pub rootfs_resource: RootFsResource,
     pub volume_resource: VolumeResource,
@@ -181,6 +182,7 @@ impl ResourceManagerInner {
             network_applied: false,
             share_fs: None,
             nydus_share_fs: None,
+            sandbox_files: Vec::new(),
             rootfs_resource: RootFsResource::new(),
             volume_resource: VolumeResource::new(),
             cgroups_resource,
@@ -194,6 +196,10 @@ impl ResourceManagerInner {
 
     pub fn config(&self) -> Arc<TomlConfig> {
         self.toml_config.clone()
+    }
+
+    pub(crate) fn set_sandbox_files(&mut self, sandbox_files: Vec<String>) {
+        self.sandbox_files = sandbox_files;
     }
 
     pub fn get_device_manager(&self) -> Arc<RwLock<DeviceManager>> {
@@ -631,6 +637,7 @@ impl ResourceManagerInner {
                 .toml_config
                 .runtime
                 .is_experiment_enabled(EROFS_VOLUMES_FEATURE),
+            sandbox_files: &self.sandbox_files,
         };
         self.volume_resource.handler_volumes(&ctx, cid, spec).await
     }
@@ -1401,6 +1408,7 @@ impl Persist for ResourceManagerInner {
             network_applied: true,
             share_fs: None,
             nydus_share_fs: None,
+            sandbox_files: Vec::new(),
             rootfs_resource: RootFsResource::new(),
             volume_resource: VolumeResource::restore(resource_state.ephemeral_disks),
             cgroups_resource: CgroupsResource::restore(
