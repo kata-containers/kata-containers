@@ -1219,7 +1219,7 @@ mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
 
     regex4 := replace(regex3, "$(bundle-id)", bundle_id)
     print("mount_source_allows 1: regex4 =", regex4)
-    regex.match(regex4, i_mount.source)
+    regex_match_anchored(regex4, i_mount.source)
 
     print("mount_source_allows 1: true")
 }
@@ -1235,9 +1235,17 @@ mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
 
     regex4 := replace(regex3, "$(sandbox-id)", sandbox_id)
     print("mount_source_allows 2: regex4 =", regex4)
-    regex.match(regex4, i_mount.source)
+    regex_match_anchored(regex4, i_mount.source)
 
     print("mount_source_allows 2: true")
+}
+
+# regex.match succeeds on a match anywhere in the input, so a policy mount
+# source that is missing "^" and "$" would also accept host-controlled paths
+# that merely contain it. Anchor here so that guarantee does not depend on every
+# pattern in genpolicy-settings.json carrying its own anchors.
+regex_match_anchored(pattern, value) if {
+    regex.match(concat("", ["^(?:", pattern, ")$"]), value)
 }
 
 ######################################################################
