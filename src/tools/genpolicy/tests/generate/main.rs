@@ -19,18 +19,24 @@ fn config_map_in_separate_file_config_map_flag() -> Result<(), Box<dyn std::erro
     let config_file = "config_map.yaml";
     let workdir = prepare_workdir(test_case_dir, &[pod_yaml_name, config_file]);
 
+    // The fixture reads spec.nodeName, which genpolicy refuses to substitute
+    // unless the user opted in.
+    install_drop_in(&workdir, "30-allow-unsafe-variables-drop-in.json");
+
     genpolicy_fails_with(
         "Couldn't get the value of env var: ENV_FROM_CONFIGMAP: \
 ConfigMap \"configmap-sample\" key \"key\" could not be resolved; check that it is passed with \
 --config-file or as another document in the input YAML",
         |cmd| {
             cmd.arg("--yaml-file").arg(workdir.join(pod_yaml_name));
+            cmd.arg("-j").arg(&workdir);
         },
     )?;
 
     genpolicy_succeeds(|cmd| {
         cmd.arg("--yaml-file").arg(workdir.join(pod_yaml_name));
         cmd.arg("--config-map-file").arg(workdir.join(config_file));
+        cmd.arg("-j").arg(&workdir);
     })?;
 
     Ok(())
@@ -44,18 +50,24 @@ fn config_map_in_separate_file_workdir_flag() -> Result<(), Box<dyn std::error::
     let config_file = "config_map.yaml";
     let workdir = prepare_workdir(test_case_dir, &[pod_yaml_name, config_file]);
 
+    // The fixture reads spec.nodeName, which genpolicy refuses to substitute
+    // unless the user opted in.
+    install_drop_in(&workdir, "30-allow-unsafe-variables-drop-in.json");
+
     genpolicy_fails_with(
         "Couldn't get the value of env var: ENV_FROM_CONFIGMAP: \
 ConfigMap \"configmap-sample\" key \"key\" could not be resolved; check that it is passed with \
 --config-file or as another document in the input YAML",
         |cmd| {
             cmd.arg("--yaml-file").arg(workdir.join(pod_yaml_name));
+            cmd.arg("-j").arg(&workdir);
         },
     )?;
 
     genpolicy_succeeds(|cmd| {
         cmd.arg("--yaml-file").arg(workdir.join(pod_yaml_name));
         cmd.arg("--config-file").arg(workdir.join(config_file));
+        cmd.arg("-j").arg(&workdir);
     })?;
 
     Ok(())
@@ -69,18 +81,24 @@ fn secret_in_separate_file() -> Result<(), Box<dyn std::error::Error>> {
     let config_file = "secret.yaml";
     let workdir = prepare_workdir(test_case_dir, &[pod_yaml_name, config_file]);
 
+    // The fixture reads spec.nodeName, which genpolicy refuses to substitute
+    // unless the user opted in.
+    install_drop_in(&workdir, "30-allow-unsafe-variables-drop-in.json");
+
     genpolicy_fails_with(
         "Couldn't get the value of env var: ENV_FROM_SECRET: \
 Secret \"secret-sample\" key \"key\" could not be resolved; check that it is passed with \
 --config-file or as another document in the input YAML",
         |cmd| {
             cmd.arg("--yaml-file").arg(workdir.join(pod_yaml_name));
+            cmd.arg("-j").arg(&workdir);
         },
     )?;
 
     genpolicy_succeeds(|cmd| {
         cmd.arg("--yaml-file").arg(workdir.join(pod_yaml_name));
         cmd.arg("--config-file").arg(workdir.join(config_file));
+        cmd.arg("-j").arg(&workdir);
     })?;
 
     Ok(())
@@ -713,7 +731,11 @@ fn prepare_workdir(test_case_dir: &str, files_to_copy: &[&str]) -> path::PathBuf
     // Make sure that workdir is empty.
     for entry in fs::read_dir(&workdir).expect("should be able to read directories") {
         let entry = entry.expect("should be able to read directory entries");
-        fs::remove_file(entry.path()).expect("should be able to remove files");
+        if entry.path().is_dir() {
+            fs::remove_dir_all(entry.path()).expect("should be able to remove directories");
+        } else {
+            fs::remove_file(entry.path()).expect("should be able to remove files");
+        }
     }
 
     for file in files_to_copy {
@@ -729,4 +751,16 @@ fn prepare_workdir(test_case_dir: &str, files_to_copy: &[&str]) -> path::PathBuf
     }
 
     workdir
+}
+
+/// Install one of the shipped drop-in examples into `workdir`, so that
+/// `genpolicy -j <workdir>` picks it up.
+fn install_drop_in(workdir: &path::Path, drop_in: &str) {
+    let drop_in_dir = workdir.join("genpolicy-settings.d");
+    fs::create_dir_all(&drop_in_dir).expect("should be able to create the drop-in directory");
+
+    let source = path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("drop-in-examples")
+        .join(drop_in);
+    fs::copy(source, drop_in_dir.join(drop_in)).expect("copying files around should not fail");
 }

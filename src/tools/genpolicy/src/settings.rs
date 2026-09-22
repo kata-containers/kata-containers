@@ -36,6 +36,12 @@ pub struct Settings {
     /// is "sandbox".
     #[serde(default)]
     pub sandbox_api_mount_sources: BTreeMap<String, String>,
+
+    /// Opt-in for values genpolicy cannot resolve at generation time. The
+    /// policy accepts any value for them at runtime, so they are refused
+    /// unless the user enables them here. Not part of the generated policy.
+    #[serde(default)]
+    pub allow_unsafe_variables: BTreeMap<String, bool>,
 }
 
 /// Volume settings loaded from genpolicy-settings.json.
@@ -271,5 +277,24 @@ mod tests {
         load_patched(serde_json::json!([
             {"op": "remove", "path": "/sandbox_api_mount_sources"}
         ]));
+    }
+
+    fn shipped_settings() -> Settings {
+        Settings::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/genpolicy-settings.json"
+        ))
+    }
+
+    #[test]
+    fn unsafe_variables_are_disabled_by_default() {
+        let settings = shipped_settings();
+        for name in ["node-name", "pod-uid", "resource-field", "todo-annotation"] {
+            assert_eq!(
+                settings.allow_unsafe_variables.get(name),
+                Some(&false),
+                "{name} must ship disabled"
+            );
+        }
     }
 }

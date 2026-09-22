@@ -25,6 +25,24 @@ use std::collections::BTreeMap;
 const UNRESOLVED_SOURCE_HINT: &str = "could not be resolved; check that it is passed \
 with --config-file or as another document in the input YAML";
 
+/// Returns the substitution placeholder for a value genpolicy cannot
+/// resolve, refusing to generate a policy unless the user opted in.
+fn unsafe_variable(
+    allow_unsafe_variables: &BTreeMap<String, bool>,
+    name: &str,
+    used_by: &str,
+) -> String {
+    if allow_unsafe_variables.get(name) != Some(&true) {
+        panic!(
+            "genpolicy cannot determine the value of {used_by} ({name}), so the generated \
+             policy would accept any value the host supplies for it. \
+             See src/tools/genpolicy/drop-in-examples/README.md#unsafe-variables."
+        );
+    }
+
+    format!("$({name})")
+}
+
 /// See Reference / Kubernetes API / Workload Resources / Pod.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pod {
@@ -793,6 +811,7 @@ impl Container {
         self.registry = registry::get_container(config, &self.image).await.unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_env_variables(
         &self,
         dest_env: &mut Vec<String>,
@@ -801,6 +820,7 @@ impl Container {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) {
         if let Some(source_env) = &self.env {
             for env_variable in source_env {
@@ -810,6 +830,7 @@ impl Container {
                     namespace,
                     resource,
                     service_account_name,
+                    allow_unsafe_variables,
                 );
                 let src_string = format!("{}={value}", env_variable.name);
 
@@ -943,6 +964,7 @@ impl EnvFromSource {
 }
 
 impl EnvVar {
+    #[allow(clippy::too_many_arguments)]
     pub fn get_value(
         &self,
         config_maps: &Vec<config_map::ConfigMap>,
@@ -950,6 +972,7 @@ impl EnvVar {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> String {
         // When neither `value` nor `valueFrom` were specified, the default value is an empty string:
         // https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#environment-variables
@@ -962,11 +985,13 @@ impl EnvVar {
                 namespace,
                 resource,
                 service_account_name,
+                allow_unsafe_variables,
             )
             .unwrap_or_default()
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_value_from(
         &self,
         config_maps: &Vec<config_map::ConfigMap>,
@@ -974,6 +999,7 @@ impl EnvVar {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> Option<String> {
         if let Some(value_from) = &self.valueFrom {
             if let Some(key_ref) = &value_from.configMapKeyRef {
@@ -1002,16 +1028,22 @@ impl EnvVar {
                 }));
             }
 
-            if let Some(value) =
-                self.get_value_from_field_ref(value_from, namespace, resource, service_account_name)
-            {
+            if let Some(value) = self.get_value_from_field_ref(
+                value_from,
+                namespace,
+                resource,
+                service_account_name,
+                allow_unsafe_variables,
+            ) {
                 return Some(value);
             }
 
             if value_from.resourceFieldRef.is_some() {
-                // TODO: should resource fields such as "limits.cpu" or "limits.memory"
-                // be handled in a different way?
-                return Some("$(resource-field)".to_string());
+                return Some(unsafe_variable(
+                    allow_unsafe_variables,
+                    "resource-field",
+                    &self.name,
+                ));
             }
 
             panic!("Couldn't get the value of env var: {}", self.name);
@@ -1026,9 +1058,11 @@ impl EnvVar {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> Option<String> {
         if let Some(field_ref) = &value_from.fieldRef {
             let path: &str = &field_ref.fieldPath;
+            let unsafe_value;
             let v = match path {
                 "metadata.name" => "$(sandbox-name)",
                 "metadata.namespace" => {
@@ -1038,13 +1072,21 @@ impl EnvVar {
                         namespace
                     }
                 }
-                "metadata.uid" => "$(pod-uid)",
                 "status.hostIP" => "$(host-ip)",
                 "status.podIP" => "$(pod-ip)",
-                "spec.nodeName" => "$(node-name)",
                 "spec.serviceAccountName" => service_account_name,
+                "metadata.uid" => {
+                    unsafe_value = unsafe_variable(allow_unsafe_variables, "pod-uid", &self.name);
+                    &unsafe_value
+                }
+                "spec.nodeName" => {
+                    unsafe_value = unsafe_variable(allow_unsafe_variables, "node-name", &self.name);
+                    &unsafe_value
+                }
                 _ => {
-                    if let Some(value) = self.get_annotation_value(path, resource) {
+                    if let Some(value) =
+                        self.get_annotation_value(path, resource, allow_unsafe_variables)
+                    {
                         &value.to_string()
                     } else if let Some(value) = self.get_label_value(path, resource) {
                         &value.to_string()
@@ -1066,6 +1108,7 @@ impl EnvVar {
         &self,
         reference: &str,
         resource: &dyn yaml::K8sResource,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> Option<String> {
         let prefix = "metadata.annotations['";
         let suffix = "']";
@@ -1078,15 +1121,15 @@ impl EnvVar {
                 if let Some(value) = annotations.get(&annotation) {
                     return Some(value.clone());
                 } else {
-                    warn!(
-                        "Can't find the value of annotation {}. Allowing any value.",
-                        annotation
-                    );
+                    warn!("Can't find the value of annotation {}.", annotation);
                 }
             }
 
-            // TODO: should missing annotations be handled differently?
-            return Some("$(todo-annotation)".to_string());
+            return Some(unsafe_variable(
+                allow_unsafe_variables,
+                "todo-annotation",
+                &self.name,
+            ));
         }
         None
     }
@@ -1575,6 +1618,28 @@ mod tests {
 
     fn ones(keys: &[&str]) -> BTreeMap<String, usize> {
         keys.iter().map(|k| ((*k).to_owned(), 1)).collect()
+    }
+
+    #[test]
+    #[should_panic(expected = "MY_VAR (node-name)")]
+    fn unsafe_variable_refuses_when_disabled() {
+        let allow = BTreeMap::from([("node-name".to_string(), false)]);
+        unsafe_variable(&allow, "node-name", "MY_VAR");
+    }
+
+    #[test]
+    #[should_panic(expected = "MY_VAR (node-name)")]
+    fn unsafe_variable_refuses_when_missing() {
+        unsafe_variable(&BTreeMap::new(), "node-name", "MY_VAR");
+    }
+
+    #[test]
+    fn unsafe_variable_substitutes_when_enabled() {
+        let allow = BTreeMap::from([("node-name".to_string(), true)]);
+        assert_eq!(
+            unsafe_variable(&allow, "node-name", "MY_VAR"),
+            "$(node-name)"
+        );
     }
 
     #[test]

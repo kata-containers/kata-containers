@@ -21,6 +21,8 @@ setup() {
 	add_exec_to_policy_settings "${policy_settings_dir}" "${exec_command[@]}"
 
 	add_requests_to_policy_settings "${policy_settings_dir}" "ReadStreamRequest"
+	# pod-env.yaml reads requests.memory and limits.memory via resourceFieldRef.
+	allow_unsafe_variables_in_policy_settings "${policy_settings_dir}" "resource-field"
 	auto_generate_policy "${policy_settings_dir}" "${yaml_file}"
 }
 

@@ -1074,6 +1074,7 @@ impl AgentPolicy {
             namespace,
             resource,
             service_account_name,
+            &self.config.settings.allow_unsafe_variables,
         );
         debug!(
             "get_container_process: after get_env_variables: User = {:?}",

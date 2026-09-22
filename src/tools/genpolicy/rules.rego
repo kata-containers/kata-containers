@@ -931,7 +931,7 @@ allow_arg(i, i_arg, p_process, s_name) if {
     p_arg := p_process.Args[i]
     print("allow_arg 2: i =", i, "i_arg =", i_arg, "p_arg =", p_arg)
 
-    # TODO: can $(node-name) be handled better?
+    # Accepts any value. genpolicy only emits this placeholder when allow_unsafe_variables enables it.
     contains(p_arg, "$(node-name)")
 
     print("allow_arg 2: true")
@@ -1026,7 +1026,7 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
 
     p_name_value[0] == name_value[0]
 
-    # TODO: should these be handled in a different way?
+    # Accepts any value. genpolicy only emits these placeholders when allow_unsafe_variables enables them.
     always_allowed := ["$(node-name)", "$(pod-uid)"]
     some allowed in always_allowed
     contains(p_name_value[1], allowed)
@@ -1057,7 +1057,7 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
 
     p_name_value[0] == name_value[0]
 
-    # TODO: should these be handled in a different way?
+    # Accepts any value. genpolicy only emits these placeholders when allow_unsafe_variables enables them.
     always_allowed = ["$(resource-field)", "$(todo-annotation)"]
     some allowed in always_allowed
     contains(p_name_value[1], allowed)

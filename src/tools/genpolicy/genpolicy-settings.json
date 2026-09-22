@@ -253,6 +253,12 @@
         "/var/run/secrets/kubernetes.io/serviceaccount",
         "/var/run/secrets/azure/tokens"
     ],
+    "allow_unsafe_variables": {
+        "node-name": false,
+        "pod-uid": false,
+        "resource-field": false,
+        "todo-annotation": false
+    },
     "sandbox": {
         "storages": [
             {
