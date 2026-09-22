@@ -102,7 +102,7 @@
             "Env": [
               "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
               "REDIS_PORT=6379",
-              "HOSTNAME=$(host-name)"
+              "HOSTNAME=redis-test-5f7b9c8d4-xk2mn"
             ],
             "NoNewPrivileges": false,
             "Terminal": false,

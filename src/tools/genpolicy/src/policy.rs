@@ -1061,10 +1061,6 @@ impl AgentPolicy {
             }
         }
 
-        if !is_pause_container {
-            process.Env.push("HOSTNAME=$(host-name)".to_string());
-        }
-
         let service_account_name = if let Some(s) = &yaml_container.serviceAccountName {
             s
         } else {

