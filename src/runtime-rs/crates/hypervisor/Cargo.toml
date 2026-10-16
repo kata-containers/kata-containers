@@ -71,6 +71,7 @@ dragonball = { default-features = false, features = [
   "virtio-fs",
   "virtio-mem",
   "virtio-net",
+  "virtio-pmem",
   "virtio-rng",
   "virtio-vsock",
 ], optional = true, workspace = true }
