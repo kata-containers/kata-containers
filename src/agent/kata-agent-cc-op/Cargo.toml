@@ -1,0 +1,17 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+name = "kata-agent-cc-op"
+version = "0.1.0"
+
+[dependencies]
+# TEMPORARY: personal feature branch used only while
+# https://github.com/confidential-containers/guest-components/pull/1817 is under review.
+# Switch to https://github.com/confidential-containers/guest-components.git (pinned to
+# the merge commit) once that PR is merged.
+cc-op = { git =  "https://github.com/ray-valdez/guest-components.git", rev ="e340b70"}
+
+[features]
+cc-op = []

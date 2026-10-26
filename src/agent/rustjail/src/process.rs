@@ -27,6 +27,9 @@ use tokio::io::{split, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 
+#[cfg(feature = "cc-op")]
+use kata_agent_cc_op::{processors::StreamProcessor, CryptoRunData};
+
 macro_rules! close_process_stream {
     ($self: ident, $stream:ident, $stream_type: ident) => {
         if $self.$stream.is_some() {
@@ -104,6 +107,12 @@ pub struct Process {
     writers: HashMap<StreamType, Writer>,
 
     pub proc_io: Option<ProcessIo>,
+
+    #[cfg(feature = "cc-op")]
+    pub crypto_run_data: Option<CryptoRunData>,
+
+    #[cfg(feature = "cc-op")]
+    pub stream_processor: Option<Arc<Mutex<Box<dyn StreamProcessor>>>>,
 }
 
 pub trait ProcessOperations {
@@ -163,6 +172,10 @@ impl Process {
             readers: HashMap::new(),
             writers: HashMap::new(),
             proc_io,
+            #[cfg(feature = "cc-op")]
+            crypto_run_data: None,
+            #[cfg(feature = "cc-op")]
+            stream_processor: None,
         };
 
         info!(logger, "before create console socket!");

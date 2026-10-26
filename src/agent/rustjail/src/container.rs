@@ -73,6 +73,16 @@ use tokio::sync::Mutex;
 use kata_sys_util::hooks::HookStates;
 use kata_sys_util::validate::valid_env;
 
+#[cfg(feature = "cc-op")]
+use kata_agent_cc_op::processors::{
+    aesgcm::AesGcmProcessor, aesgcmtty::AesGcmTtyProcessor, StreamProcessor,
+};
+#[cfg(feature = "cc-op")]
+use kata_agent_cc_op::CryptoRunData;
+
+#[cfg(feature = "cc-op")]
+use std::io;
+
 pub const EXEC_FIFO_FILENAME: &str = "exec.fifo";
 
 const INIT: &str = "INIT";
@@ -1168,6 +1178,56 @@ impl BaseContainer for LinuxContainer {
 
         let exec_path = std::env::current_exe()?;
         let mut child = std::process::Command::new(exec_path);
+
+        #[cfg(feature = "cc-op")]
+        {
+            let (ccop_enabled, has_sandbox_id) = p
+                .crypto_run_data
+                .as_ref()
+                .map(|d| (d.enabled(), d.has_sandbox_id()))
+                .unwrap_or((false, false));
+
+            debug!(
+                logger,
+                "container: cc-op p.init: {}; pid {}; tty: {}; exec_id {}; CCOP: {}; has_container: {};",
+                p.init,
+                p.pid,
+                tty,
+                p.exec_id,
+                ccop_enabled,
+                has_sandbox_id,
+            );
+
+            if !p.init && ccop_enabled {
+                if let Some((_, _, in_key, out_key, error_key)) = p
+                    .crypto_run_data
+                    .as_ref()
+                    .and_then(CryptoRunData::as_exec_mode)
+                {
+                    if tty {
+                        info!(logger, "container; stream_processor: gcmtty setup TTY");
+                        let processor = AesGcmTtyProcessor::new(in_key.clone(), out_key.clone())
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+
+                        p.stream_processor = Some(Arc::new(Mutex::new(
+                            Box::new(processor) as Box<dyn StreamProcessor>
+                        )));
+                    } else {
+                        info!(logger, "container; stream_processor: gcm setup NON TTY");
+                        let processor = AesGcmProcessor::new(
+                            in_key.clone(),
+                            out_key.clone(),
+                            error_key.clone(),
+                        )
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+
+                        p.stream_processor = Some(Arc::new(Mutex::new(
+                            Box::new(processor) as Box<dyn StreamProcessor>
+                        )));
+                    }
+                }
+            }
+        }
 
         let mut child = child
             .arg("init")

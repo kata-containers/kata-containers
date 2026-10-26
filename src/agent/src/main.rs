@@ -22,7 +22,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use cfg_if::cfg_if;
 use clap::Parser;
 use const_format::concatcp;
+
 use initdata::{InitdataReturnValue, AA_CONFIG_PATH, CDH_CONFIG_PATH};
+
 use nix::fcntl::OFlag;
 use nix::sys::reboot::{reboot, RebootMode};
 use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, VsockAddr};
@@ -71,6 +73,10 @@ use uevent::watch_uevents;
 
 use futures::future::join_all;
 use rustjail::pipestream::PipeStream;
+
+#[cfg(feature = "cc-op")]
+use kata_agent_cc_op::{init_ccop, is_ccop_set};
+
 use tokio::{
     io::AsyncWrite,
     sync::{
@@ -436,6 +442,31 @@ async fn start_sandbox(
                 .set_policy(policy)
                 .await
                 .context("Failed to set policy from initdata")?;
+        }
+    }
+    // A missing ccop.toml means cc-op is disabled. A ccop.toml that is present
+    // but cannot be read, parsed, or validated is a fatal error.
+    #[cfg(feature = "cc-op")]
+    {
+        use initdata::CCOP_CONFIG_PATH;
+
+        if Path::new(CCOP_CONFIG_PATH)
+            .try_exists()
+            .with_context(|| format!("failed to check for {}", CCOP_CONFIG_PATH))?
+        {
+            init_ccop(CCOP_CONFIG_PATH).map_err(|e| {
+                error!(
+                    logger,
+                    "FATAL: invalid cc-op config {}: {}", CCOP_CONFIG_PATH, e
+                );
+                e
+            })?;
+            info!(logger, "main: cc-op ENABLED: {}", is_ccop_set());
+        } else {
+            info!(
+                logger,
+                "main: {} not found, cc-op disabled", CCOP_CONFIG_PATH
+            );
         }
     }
 
