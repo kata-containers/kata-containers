@@ -191,16 +191,20 @@ KATA_STATIC_FINAL_TARBALL_INPUTS := $(shell $(MK_DIR)/kata-release-tarball-input
 KATA_GO_STATIC_FINAL_TARBALL_INPUTS := $(shell $(MK_DIR)/kata-release-tarball-inputs.sh kata-go-static $(ARCH) | tr '\n' ' ')
 endif
 
+# PREBUILT_ONLY=yes merges the installed prebuilt artifacts without building components.
+# The merge fails if a required tarball is missing.
+BUILD_PREREQS := $(if $(filter yes,$(PREBUILT_ONLY)),,all-parallel)
+
 ifneq ($(KATA_STATIC_FINAL_TARBALL_INPUTS),)
 kata-tarball: FINAL_TARBALL_INPUTS=$(KATA_STATIC_FINAL_TARBALL_INPUTS)
 kata-tarball: FINAL_TARBALL_NAME=kata-static.tar.zst
-kata-tarball: | all-parallel
+kata-tarball: | $(BUILD_PREREQS)
 	$(MAKE) -f $(MK_PATH) merge-builds \
 		FINAL_TARBALL_NAME="$(FINAL_TARBALL_NAME)" \
 		FINAL_TARBALL_INPUTS="$(FINAL_TARBALL_INPUTS)" \
 		FINAL_TARBALL_MERGE_MODE="$(FINAL_TARBALL_MERGE_MODE)"
 else
-kata-tarball: | all-parallel merge-builds
+kata-tarball: | $(BUILD_PREREQS) merge-builds
 endif
 
 ifneq ($(KATA_GO_STATIC_FINAL_TARBALL_INPUTS),)
@@ -422,7 +426,7 @@ FINAL_TARBALL_MERGE_MODE ?= merge
 
 merge-builds:
 	$(MK_DIR)/kata-deploy-merge-builds.sh \
-		build \
+		"$(if $(filter yes,$(PREBUILT_ONLY)),$(MK_DIR)/build,build)" \
 		"$(MK_DIR)/../../../../versions.yaml" \
 		"$(FINAL_TARBALL_NAME)" \
 		"$(FINAL_TARBALL_INPUTS)" \
