@@ -841,19 +841,10 @@ impl ResourceManagerInner {
                         };
                         let device_options = if is_ap {
                             vfio_device.config.ap_devices.clone()
-                        } else if !vfio_device.device_options.is_empty() {
-                            sort_options_by_pcipath(vfio_device.device_options.clone())
                         } else {
-                            let guest_pci_path = vfio_device
-                                .config
-                                .guest_pci_path
-                                .clone()
-                                .context("VFIO device has no guest PCI path assigned")?;
-                            vec![format!(
-                                "{}={}",
-                                vfio_device.device.primary.addr, guest_pci_path
-                            )]
+                            sort_options_by_pcipath(vfio_device.agent_options()?)
                         };
+                        info!(sl!(), "vfio device options: {:?}", device_options);
                         // The Go runtime sets the device Id to
                         // filepath.Base(dev.ContainerPath), e.g. "vfio0".
                         // The agent policy validates this with:
