@@ -20,6 +20,7 @@ import (
 
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
+	deviceManager "github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
@@ -122,7 +123,7 @@ func TestRestoreContainerStatesDefaultsToRunning(t *testing.T) {
 	assert.Equal(-1, c.process.Pid)
 }
 
-func TestRestoreContainerStatesPreservesGuestContainerIdentity(t *testing.T) {
+func TestRestoreContainerStatesDoesNotAssignPendingGuestIDToInfra(t *testing.T) {
 	assert := assert.New(t)
 	guestContainerID := "checkpoint-container"
 
@@ -131,8 +132,11 @@ func TestRestoreContainerStatesPreservesGuestContainerIdentity(t *testing.T) {
 		id:    testSandboxID,
 		store: &mockPersistDriver{},
 		config: &SandboxConfig{
-			Containers:    []ContainerConfig{{ID: testContainerID}},
-			RestoreConfig: &VMRestoreConfig{GuestContainerID: guestContainerID},
+			Containers: []ContainerConfig{{ID: testContainerID}},
+			RestoreConfig: &VMRestoreConfig{
+				PendingWorkloadGuestID: guestContainerID,
+				DeferWorkloadAdoption:  true,
+			},
 		},
 		containers: make(map[string]*Container),
 	}
@@ -141,8 +145,51 @@ func TestRestoreContainerStatesPreservesGuestContainerIdentity(t *testing.T) {
 	assert.NoError(err)
 
 	c := s.containers[testContainerID]
-	assert.Equal(guestContainerID, c.agentContainerID())
-	assert.Equal(guestContainerID, c.process.Token)
+	assert.Equal(testContainerID, c.agentContainerID())
+	assert.Equal(testContainerID, c.process.Token)
+}
+
+func TestAdoptRestoredContainerIdentityAndOneTimePolicy(t *testing.T) {
+	assert := assert.New(t)
+	const guestID = "checkpoint-container"
+	store := &mockPersistDriver{}
+	network, err := NewNetwork(&NetworkConfig{DisableNewNetwork: true})
+	assert.NoError(err)
+	s := &Sandbox{
+		ctx:                    context.Background(),
+		id:                     testSandboxID,
+		store:                  store,
+		config:                 &SandboxConfig{},
+		containers:             make(map[string]*Container),
+		hypervisor:             &mockHypervisor{},
+		network:                network,
+		devManager:             deviceManager.NewDeviceManager("", false, "", 0, nil),
+		pendingWorkloadGuestID: guestID,
+	}
+
+	_, err = s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: "mismatch"}, "wrong-id")
+	assert.ErrorContains(err, "mismatch")
+
+	adopted, err := s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: testContainerID}, guestID)
+	assert.NoError(err)
+	container := adopted.(*Container)
+	assert.Equal(testContainerID, container.ID())
+	assert.Equal(guestID, container.agentContainerID())
+	assert.Equal(guestID, container.Process().Token)
+	assert.Equal(types.StateRunning, container.state.State)
+	assert.Equal(guestID, s.adoptedWorkloadGuestID)
+	assert.Equal(guestID, store.lastSandboxState.PendingWorkloadGuestID)
+	assert.Equal(guestID, store.lastSandboxState.AdoptedWorkloadGuestID)
+	assert.Equal(guestID, store.lastContainerStates[testContainerID].GuestID)
+
+	_, err = s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: "second-task"}, guestID)
+	assert.ErrorContains(err, "already been adopted")
+}
+
+func TestAdoptRestoredContainerRequiresPendingIdentity(t *testing.T) {
+	s := &Sandbox{config: &SandboxConfig{}, containers: make(map[string]*Container)}
+	_, err := s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: testContainerID}, "guest")
+	assert.ErrorContains(t, err, "no restored workload is pending")
 }
 
 func TestResolveVMRestoreSnapshotPathsRejectsEmptySourcePath(t *testing.T) {
@@ -379,8 +426,12 @@ func TestRestoreVMSuccess(t *testing.T) {
 			HypervisorConfig: HypervisorConfig{
 				MemorySize: 1,
 			},
-			RestoreConfig: &VMRestoreConfig{SourcePath: dir},
-			Containers:    []ContainerConfig{{ID: testContainerID}},
+			RestoreConfig: &VMRestoreConfig{
+				SourcePath:             dir,
+				PendingWorkloadGuestID: "checkpoint-workload",
+				DeferWorkloadAdoption:  true,
+			},
+			Containers: []ContainerConfig{{ID: testContainerID}},
 		},
 	}
 
@@ -401,6 +452,8 @@ func TestRestoreVMSuccess(t *testing.T) {
 	assert.True(s.seccompSupported)
 	assert.Equal(1, store.toDiskCalls)
 	assert.Equal(string(types.StateRunning), store.lastSandboxState.State)
+	assert.Equal("checkpoint-workload", store.lastSandboxState.PendingWorkloadGuestID)
+	assert.Empty(store.lastSandboxState.AdoptedWorkloadGuestID)
 
 	containerState, ok := store.lastContainerStates[testContainerID]
 	assert.True(ok)

@@ -507,6 +507,8 @@ func (fc *firecracker) StartVMForRestore(ctx context.Context, timeout int, memor
 	if err := fc.launchRestoreTarget(ctx, timeout); err != nil {
 		return err
 	}
+	// LoadSnapshot restores the machine configuration, including the source
+	// CPU template. Configuring boot resources here makes Firecracker reject it.
 	if err := fc.stageRestoreSnapshot(); err != nil {
 		return err
 	}
@@ -549,7 +551,54 @@ func (fc *firecracker) stageRestoreRootfs(ctx context.Context) error {
 // path creates this pool before booting; restore bypasses that path because it
 // must load into an unbooted VMM.
 func (fc *firecracker) stageRestoreDriveLayout(ctx context.Context) error {
-	return fc.createDiskPool(ctx)
+	if err := fc.createDiskPool(ctx); err != nil {
+		return err
+	}
+	return fc.stageRestoreRootfsDiffs()
+}
+
+// stageRestoreRootfsDiffs replaces jailed drive placeholders with the exported
+// writable rootfs images. The snapshot state references every pool slot by
+// jailed path; the exported image must land on exactly the slot it was
+// captured from, so a diff without a valid pool slot is an error rather than
+// a silently restored empty drive.
+func (fc *firecracker) stageRestoreRootfsDiffs() error {
+	for _, diff := range fc.config.RestoreRootfsDiffs {
+		driveID := diff.BlockDriveID
+		if driveID == "" {
+			// Slot is the drive-N name; BlockDriveID is the authoritative
+			// binding recorded at checkpoint time.
+			driveID = diff.Slot
+		}
+		if !validFcDriveID(driveID) {
+			return fmt.Errorf("invalid rootfs diff drive slot %q", diff.BlockDriveID)
+		}
+		// The jailed path is the placeholder created by createDiskPool; the
+		// host-side file lives under the jailer root with the same name.
+		// dd conv=sparse keeps the copy proportional to written data: the
+		// exported image is a multi-GB nominal-size thin device and a plain
+		// byte copy would materialize it fully on the /run tmpfs.
+		dst := filepath.Join(fc.jailerRoot, driveID)
+		cmd := exec.Command("dd", fmt.Sprintf("if=%s", diff.ImagePath), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("stage rootfs diff %s to %s: %w: %s", diff.ImagePath, dst, err, string(out))
+		}
+		fc.Logger().WithFields(logrus.Fields{
+			"drive":       driveID,
+			"rootfs_diff": diff.ImagePath,
+		}).Info("staged Firecracker restore rootfs diff")
+	}
+	return nil
+}
+
+// validFcDriveID reports whether id names one of the fcDiskPoolSize drive
+// placeholders (drive_0 .. drive_<N-1>).
+func validFcDriveID(id string) bool {
+	if !strings.HasPrefix(id, "drive_") {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(id, "drive_"))
+	return err == nil && n >= 0 && n < fcDiskPoolSize
 }
 
 func (fc *firecracker) launchRestoreTarget(ctx context.Context, timeout int) error {
@@ -833,20 +882,29 @@ func (fc *firecracker) fcSetVMRootfs(ctx context.Context, path string) error {
 	return nil
 }
 
-func (fc *firecracker) fcSetVMBaseConfig(ctx context.Context, mem int64, vcpus int64, smtEnabled bool) {
+func (fc *firecracker) fcSetVMBaseConfig(ctx context.Context, mem int64, vcpus int64, smtEnabled bool, cpuTemplate string) error {
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "fcSetVMBaseConfig", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 	fc.Logger().WithFields(logrus.Fields{"mem": mem,
-		"vcpus":      vcpus,
-		"smtEnabled": smtEnabled}).Debug("fcSetVMBaseConfig")
+		"vcpus":       vcpus,
+		"smtEnabled":  smtEnabled,
+		"cpuTemplate": cpuTemplate}).Debug("fcSetVMBaseConfig")
 
 	cfg := &models.MachineConfiguration{
 		Smt:        &smtEnabled,
 		MemSizeMib: &mem,
 		VcpuCount:  &vcpus,
 	}
+	if cpuTemplate != "" {
+		template := models.CPUTemplate(cpuTemplate)
+		if err := template.Validate(strfmt.Default); err != nil {
+			return fmt.Errorf("invalid Firecracker CPU template %q: %w", cpuTemplate, err)
+		}
+		cfg.CPUTemplate = &template
+	}
 
 	fc.fcConfig.MachineConfig = cfg
+	return nil
 }
 
 func (fc *firecracker) fcSetLogger(ctx context.Context) error {
@@ -958,8 +1016,10 @@ func (fc *firecracker) fcInitConfiguration(ctx context.Context) error {
 		}
 	}
 
-	fc.fcSetVMBaseConfig(ctx, int64(fc.config.MemorySize),
-		int64(fc.config.NumVCPUs()), false)
+	if err := fc.fcSetVMBaseConfig(ctx, int64(fc.config.MemorySize),
+		int64(fc.config.NumVCPUs()), false, fc.config.CPUTemplate); err != nil {
+		return err
+	}
 
 	kernelPath, err := fc.config.KernelAssetPath()
 	if err != nil {

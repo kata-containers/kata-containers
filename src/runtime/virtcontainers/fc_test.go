@@ -14,9 +14,38 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/firecracker/client/models"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestFCSetVMBaseConfigCPUTemplate(t *testing.T) {
+	tests := []struct {
+		name        string
+		cpuTemplate string
+		expected    *models.CPUTemplate
+		wantErr     bool
+	}{
+		{name: "empty"},
+		{name: "T2", cpuTemplate: "T2", expected: models.CPUTemplateT2.Pointer()},
+		{name: "invalid", cpuTemplate: "invalid", wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fc := firecracker{fcConfig: &types.FcConfig{}}
+			err := fc.fcSetVMBaseConfig(context.Background(), 128, 2, false, test.cpuTemplate)
+			if test.wantErr {
+				assert.Error(t, err)
+				assert.Nil(t, fc.fcConfig.MachineConfig)
+				return
+			}
+
+			assert.NoError(t, err)
+			assert.Equal(t, test.expected, fc.fcConfig.MachineConfig.CPUTemplate)
+		})
+	}
+}
 
 func TestFCGenerateSocket(t *testing.T) {
 	assert := assert.New(t)

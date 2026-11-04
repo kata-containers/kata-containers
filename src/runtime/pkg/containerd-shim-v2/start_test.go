@@ -86,6 +86,18 @@ func TestRestoreStartSkipsSecondSandboxStart(t *testing.T) {
 	assert.False(shouldStartSandbox(restored))
 }
 
+func TestRestoreStartSkipsSecondContainerStart(t *testing.T) {
+	s := &service{containers: make(map[string]*container)}
+	normal, err := newContainer(s, &taskAPI.CreateTaskRequest{ID: testContainerID}, vc.PodContainer, nil, false)
+	assert.NoError(t, err)
+	assert.True(t, shouldStartContainer(normal))
+
+	restored, err := newContainer(s, &taskAPI.CreateTaskRequest{ID: testContainerID}, vc.PodContainer, nil, false)
+	assert.NoError(t, err)
+	restored.restored = true
+	assert.False(t, shouldStartContainer(restored))
+}
+
 func TestRestoreDuplicateStartIsIdempotent(t *testing.T) {
 	assert := assert.New(t)
 	s := &service{

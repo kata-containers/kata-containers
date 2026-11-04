@@ -19,6 +19,10 @@ func shouldStartSandbox(c *container) bool {
 	return !c.restored
 }
 
+func shouldStartContainer(c *container) bool {
+	return !c.restored
+}
+
 func startContainer(ctx context.Context, s *service, c *container) (retErr error) {
 	shimLog.WithField("container", c.id).Debug("start container")
 	defer func() {
@@ -70,7 +74,7 @@ func startContainer(ctx context.Context, s *service, c *container) (retErr error
 		// We use s.ctx(`ctx` derived from `s.ctx`) to check for cancellation of the
 		// shim context and the context passed to startContainer for tracing.
 		go watchOOMEvents(ctx, s)
-	} else {
+	} else if shouldStartContainer(c) {
 		_, err := s.sandbox.StartContainer(ctx, c.id)
 		if err != nil {
 			return err

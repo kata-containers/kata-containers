@@ -109,6 +109,14 @@ func (s *Sandbox) CreateContainer(ctx context.Context, conf vc.ContainerConfig) 
 	return nil, fmt.Errorf("%s: %s (%+v): sandboxID: %v, containerConfig: %v", mockErrorPrefix, getSelf(), s, s.MockID, conf)
 }
 
+// AdoptRestoredContainer implements the VCSandbox function of the same name.
+func (s *Sandbox) AdoptRestoredContainer(ctx context.Context, conf vc.ContainerConfig, guestID string) (vc.VCContainer, error) {
+	if s.AdoptRestoredContainerFunc != nil {
+		return s.AdoptRestoredContainerFunc(conf, guestID)
+	}
+	return nil, fmt.Errorf("%s: %s (%+v): sandboxID: %v, containerConfig: %v", mockErrorPrefix, getSelf(), s, s.MockID, conf)
+}
+
 // DeleteContainer implements the VCSandbox function of the same name.
 func (s *Sandbox) DeleteContainer(ctx context.Context, contID string) (vc.VCContainer, error) {
 	if s.DeleteContainerFunc != nil {
@@ -166,6 +174,11 @@ func (s *Sandbox) PauseVM(ctx context.Context) error {
 	if s.PauseFunc != nil {
 		return s.PauseFunc()
 	}
+	return nil
+}
+
+// GetContainerBlockDrives implements the VCSandbox function of the same name.
+func (s *Sandbox) GetContainerBlockDrives() []vc.ContainerBlockDrive {
 	return nil
 }
 

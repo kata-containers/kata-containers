@@ -13,9 +13,32 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist"
+	persistapi "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/api"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestHypervisorConfigCPUTemplatePersistenceMapping(t *testing.T) {
+	const cpuTemplate = "T2"
+	sandbox := Sandbox{config: &SandboxConfig{
+		HypervisorConfig: HypervisorConfig{
+			CPUFeatures: "pmu=off",
+			CPUTemplate: cpuTemplate,
+		},
+	}}
+	var state persistapi.SandboxState
+
+	sandbox.dumpConfig(&state)
+	assert.Equal(t, "pmu=off", state.Config.HypervisorConfig.CPUFeatures)
+	assert.Equal(t, cpuTemplate, state.Config.HypervisorConfig.CPUTemplate)
+
+	loaded := HypervisorConfig{
+		CPUFeatures: state.Config.HypervisorConfig.CPUFeatures,
+		CPUTemplate: state.Config.HypervisorConfig.CPUTemplate,
+	}
+	assert.Equal(t, "pmu=off", loaded.CPUFeatures)
+	assert.Equal(t, cpuTemplate, loaded.CPUTemplate)
+}
 
 func TestSandboxRestore(t *testing.T) {
 	var err error

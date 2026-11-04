@@ -47,6 +47,7 @@ type VCSandbox interface {
 	Delete(ctx context.Context) error
 	Status() SandboxStatus
 	CreateContainer(ctx context.Context, contConfig ContainerConfig) (VCContainer, error)
+	AdoptRestoredContainer(ctx context.Context, contConfig ContainerConfig, guestID string) (VCContainer, error)
 	DeleteContainer(ctx context.Context, containerID string) (VCContainer, error)
 	StartContainer(ctx context.Context, containerID string) (VCContainer, error)
 	StopContainer(ctx context.Context, containerID string, force bool) (VCContainer, error)
@@ -56,6 +57,9 @@ type VCSandbox interface {
 	PauseContainer(ctx context.Context, containerID string) error
 	ResumeContainer(ctx context.Context, containerID string) error
 	PauseVM(ctx context.Context) error
+	// GetContainerBlockDrives returns the workload rootfs block drives for
+	// Firecracker checkpoint export (rootfs diff).
+	GetContainerBlockDrives() []ContainerBlockDrive
 	SaveVM() error
 	ResumeVM(ctx context.Context) error
 	EnterContainer(ctx context.Context, containerID string, cmd types.Cmd) (VCContainer, *Process, error)

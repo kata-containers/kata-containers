@@ -239,6 +239,103 @@ func TestCreateSandboxConfigFail(t *testing.T) {
 	assert.True(vcmock.IsMockError(err))
 }
 
+func TestValidateRestoreRequest(t *testing.T) {
+	tests := []struct {
+		name          string
+		containerType vc.ContainerType
+		checkpoint    string
+		restoreMarked bool
+		wantErr       string
+	}{
+		{name: "ordinary pod sandbox", containerType: vc.PodSandbox},
+		{name: "ordinary pod container", containerType: vc.PodContainer},
+		{name: "ordinary single container", containerType: vc.SingleContainer},
+		{name: "phase one pod sandbox restore", containerType: vc.PodSandbox, checkpoint: "/checkpoint"},
+		{name: "phase two pod container adoption", containerType: vc.PodContainer, checkpoint: "/checkpoint", restoreMarked: true},
+		{name: "legacy single container restore", containerType: vc.SingleContainer, checkpoint: "/checkpoint", restoreMarked: true},
+		{name: "marker without checkpoint", containerType: vc.PodContainer, restoreMarked: true, wantErr: "requires a checkpoint path"},
+		{name: "pod container checkpoint without marker", containerType: vc.PodContainer, checkpoint: "/checkpoint", wantErr: "phase-two restore requires"},
+		{name: "pod sandbox checkpoint with marker", containerType: vc.PodSandbox, checkpoint: "/checkpoint", restoreMarked: true, wantErr: "must not set"},
+		{name: "single container checkpoint without marker", containerType: vc.SingleContainer, checkpoint: "/checkpoint", wantErr: "requires"},
+		{name: "unsupported restore container type", containerType: vc.UnknownContainerType, checkpoint: "/checkpoint", wantErr: "unsupported"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRestoreRequest(tt.containerType, tt.checkpoint, tt.restoreMarked)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestCreatePodSandboxPhaseOneRestore(t *testing.T) {
+	assert := assert.New(t)
+
+	checkpointDir := t.TempDir()
+	guestContainerID := "restored-guest-container"
+	configData := []byte(`{"id":"` + guestContainerID + `","source":{"sandbox_id":"old-sandbox","infra":{"guest_id":"old-infra","init_exec_token":"infra-init"},"workload":{"guest_id":"` + guestContainerID + `","init_exec_token":"workload-init"}}}`)
+	assert.NoError(os.WriteFile(filepath.Join(checkpointDir, checkpointConfigDumpFile), configData, 0o600))
+
+	sandbox := &vcmock.Sandbox{
+		MockID:         testSandboxID,
+		MockContainers: []*vcmock.Container{{MockID: testSandboxID}},
+	}
+	previousCreate := testingImpl.CreateSandboxFunc
+	var gotRestoreConfig *vc.VMRestoreConfig
+	testingImpl.CreateSandboxFunc = func(ctx context.Context, sandboxConfig vc.SandboxConfig, hookFunc func(context.Context) error) (vc.VCSandbox, error) {
+		gotRestoreConfig = sandboxConfig.RestoreConfig
+		return sandbox, nil
+	}
+	defer func() {
+		testingImpl.CreateSandboxFunc = previousCreate
+	}()
+
+	originalStartManagementServer := defaultStartManagementServerFunc
+	defaultStartManagementServerFunc = nil
+	defer func() {
+		defaultStartManagementServerFunc = originalStartManagementServer
+	}()
+
+	tmpdir, bundlePath, ociConfigFile := ktu.SetupOCIConfigFile(t)
+	runtimeConfig, err := newTestRuntimeConfig(tmpdir, true)
+	assert.NoError(err)
+	runtimeConfig.DisableNewNetNs = true
+
+	spec, err := compatoci.ParseConfigJSON(bundlePath)
+	assert.NoError(err)
+	spec.Annotations = map[string]string{testContainerTypeAnnotation: testContainerTypeSandbox}
+	assert.NoError(ktu.WriteOCIConfigFile(spec, ociConfigFile))
+
+	s := &service{
+		id:         testSandboxID,
+		containers: make(map[string]*container),
+		config:     &runtimeConfig,
+		ctx:        context.Background(),
+	}
+	req := &taskAPI.CreateTaskRequest{
+		ID:         testSandboxID,
+		Bundle:     bundlePath,
+		Terminal:   true,
+		Checkpoint: checkpointDir,
+	}
+
+	shimContainer, err := create(context.Background(), s, req)
+	require.NoError(t, err)
+	require.NotNil(t, shimContainer)
+	assert.True(shimContainer.restored)
+	require.NotNil(t, gotRestoreConfig)
+	assert.Equal(checkpointDir, gotRestoreConfig.SourcePath)
+	assert.Equal(guestContainerID, gotRestoreConfig.PendingWorkloadGuestID)
+	assert.True(gotRestoreConfig.DeferWorkloadAdoption)
+	require.NotNil(t, gotRestoreConfig.Source)
+	assert.Equal("old-infra", gotRestoreConfig.Source.Infra.GuestID)
+	assert.Equal("infra-init", shimContainer.initProcessID())
+}
+
 func TestParseRestoreMetadata(t *testing.T) {
 	assert := assert.New(t)
 
@@ -299,7 +396,7 @@ func TestCreateRejectsUnmarkedRestoreForPodContainer(t *testing.T) {
 	ctx := namespaces.WithNamespace(context.Background(), "UnitTest")
 	_, err = s.Create(ctx, req)
 	assert.Error(err)
-	assert.Contains(err.Error(), "restore is only supported when creating the sandbox container")
+	assert.Contains(err.Error(), "phase-two restore requires")
 }
 
 func TestCreateContainerSuccess(t *testing.T) {

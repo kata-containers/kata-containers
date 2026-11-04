@@ -79,6 +79,21 @@ type checkpointConfigDump struct {
 	ID             string    `json:"id"`
 	Name           string    `json:"name"`
 	CheckpointedAt time.Time `json:"checkpointedTime"`
+	// BlockDrives records the workload rootfs block drives captured alongside
+	// the VM snapshot. Slot identifies the Firecracker drive slot so restore
+	// can rebind the exported image to the same jailed placeholder.
+	BlockDrives []checkpointBlockDrive `json:"block_drives,omitempty"`
+	Source      *vc.RestoreSource      `json:"source,omitempty"`
+}
+
+type checkpointBlockDrive struct {
+	ContainerID  string `json:"container_id"`
+	GuestID      string `json:"guest_id"`
+	BlockDriveID string `json:"block_drive_id"`
+	Slot         string `json:"slot"`
+	File         string `json:"file"` // rootfs-diff.<driveID> within the checkpoint dir
+	Format       string `json:"format"`
+	Size         int64  `json:"size"`
 }
 
 type checkpointContainerdStatus struct {
@@ -1339,14 +1354,57 @@ func (s *service) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskReque
 	if err := s.ensureCheckpointRootfsSupported(c); err != nil {
 		return nil, err
 	}
+	var source *vc.RestoreSource
+	if c.cType == vc.PodContainer {
+		provider, ok := s.sandbox.(interface {
+			GetRestoreSource(string) (*vc.RestoreSource, error)
+		})
+		if !ok {
+			return nil, fmt.Errorf("sandbox cannot export source identity")
+		}
+		source, err = provider.GetRestoreSource(c.id)
+		if err != nil {
+			return nil, err
+		}
+		if err := source.Validate(); err != nil {
+			return nil, err
+		}
+	}
+
+	// The rootfs diff export runs inside the pause window below, so its
+	// destination must exist before the VM is paused.
+	if err := os.MkdirAll(checkpointPaths.ImagePath, 0o700); err != nil {
+		return nil, err
+	}
 
 	if err := s.sandbox.PauseVM(spanCtx); err != nil {
 		return nil, err
 	}
 
+	// Writable-rootfs drives must be exported inside the pause window: once
+	// the VM resumes, the guest rewrites the same thin device and the export
+	// would tear against the VM snapshot. Restore is impossible from a
+	// memory/state pair whose rootfs is newer than the snapshot.
+	var blockDrives []checkpointBlockDrive
+	exportRootfs := func() error {
+		var err error
+		blockDrives, err = s.writeCheckpointRootfsDiffs(checkpointPaths.ImagePath)
+		return err
+	}
+
 	if err := s.sandbox.SaveVM(); err != nil {
+		if exportErr := exportRootfs(); exportErr != nil {
+			shimLog.WithError(exportErr).Warn("rootfs diff export skipped after failed SaveVM")
+		}
 		if resumeErr := s.sandbox.ResumeVM(spanCtx); resumeErr != nil {
 			return nil, errors.Wrapf(err, "resume VM after checkpoint failure: %v", resumeErr)
+		}
+		return nil, err
+	}
+
+	if err := exportRootfs(); err != nil {
+		if resumeErr := s.sandbox.ResumeVM(spanCtx); resumeErr != nil {
+			return nil, errors.Wrapf(err, "resume VM after rootfs export failure: %v", resumeErr)
 		}
 		return nil, err
 	}
@@ -1355,7 +1413,7 @@ func (s *service) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskReque
 		return nil, err
 	}
 
-	if err := s.writeCheckpointArtifacts(spanCtx, c, checkpointPaths); err != nil {
+	if err := s.writeCheckpointArtifacts(spanCtx, c, checkpointPaths, blockDrives, source); err != nil {
 		return nil, err
 	}
 
@@ -1387,15 +1445,20 @@ func (s *service) ensureCheckpointBackendSupported() error {
 	return nil
 }
 
-// ensureCheckpointRootfsSupported prevents producing an artifact that claims to
-// be a full checkpoint while silently omitting writable rootfs state. The
-// current Firecracker restore lane reloads VM memory and device state only.
+// ensureCheckpointRootfsSupported rejects checkpoints whose writable rootfs
+// cannot be exported. With block-backed rootfs (devmapper thin devices) the
+// drive image is exported alongside the VM snapshot and staged back into the
+// restore target's drive pool, so writable rootfs is supported there.
 func (s *service) ensureCheckpointRootfsSupported(c *container) error {
 	if c == nil || c.spec == nil || c.spec.Root == nil || c.spec.Root.Readonly {
 		return nil
 	}
 
-	return fmt.Errorf("checkpoint with writable rootfs is not supported: VM restore artifacts contain memory and device state only")
+	drives := s.sandbox.GetContainerBlockDrives()
+	if len(drives) == 0 {
+		return fmt.Errorf("checkpoint with writable rootfs is not supported: no exportable block drive found for the workload rootfs")
+	}
+	return nil
 }
 
 func checkpointPathsFromRequest(r *taskAPI.CheckpointTaskRequest) (checkpointPaths, error) {
@@ -1432,11 +1495,21 @@ func checkpointPathsFromRequest(r *taskAPI.CheckpointTaskRequest) (checkpointPat
 	}, nil
 }
 
-func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, paths checkpointPaths) error {
+func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, paths checkpointPaths, blockDrives []checkpointBlockDrive, source *vc.RestoreSource) error {
 	criPath := checkpointCRIPath(c.id)
 	for _, dir := range []string{paths.ImagePath, paths.WorkPath, criPath} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
+		}
+	}
+
+	// rootfs diffs were exported inside the pause window by the caller;
+	// fan them out to the CRI copy here.
+	for _, dir := range []string{criPath} {
+		for _, bd := range blockDrives {
+			if err := copyCheckpointFile(filepath.Join(paths.ImagePath, bd.File), filepath.Join(dir, bd.File)); err != nil {
+				return fmt.Errorf("copy rootfs diff %s to %s: %w", bd.File, dir, err)
+			}
 		}
 	}
 
@@ -1447,7 +1520,7 @@ func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, pa
 	}
 
 	for _, dir := range []string{paths.ImagePath, criPath} {
-		if err := writeCheckpointConfigDump(dir, c.id); err != nil {
+		if err := writeCheckpointConfigDump(dir, c.id, blockDrives, source); err != nil {
 			return err
 		}
 		if err := writeCheckpointSpecDump(dir, c.spec); err != nil {
@@ -1462,10 +1535,65 @@ func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, pa
 	}
 	for _, dir := range []string{paths.WorkPath, criPath} {
 		if err := s.writeCheckpointStatsDump(ctx, dir, c.id); err != nil {
-			return err
+			// Stats are telemetry only. The VM snapshot and restore metadata are
+			// already durable, and the agent may be reconnecting after SaveVM.
+			shimLog.WithFields(logrus.Fields{
+				"container": c.id,
+				"path":      dir,
+			}).WithError(err).Warn("checkpoint stats dump unavailable; continuing")
 		}
 	}
 	return nil
+}
+
+// writeCheckpointRootfsDiffs exports every writable workload rootfs block
+// drive to a sparse raw image (rootfs-diff.<driveID>) inside the checkpoint
+// directory. dd conv=sparse keeps the export proportional to written data
+// (10G thin device with 23-31M used exports at ~30M), matching the
+// cross-generational restore requirement: the target re-binds the image to
+// the same Firecracker drive slot recorded in config.dump.
+func (s *service) writeCheckpointRootfsDiffs(checkpointPath string) ([]checkpointBlockDrive, error) {
+	if s == nil || s.sandbox == nil {
+		return nil, fmt.Errorf("missing sandbox for rootfs diff export")
+	}
+	drives := s.sandbox.GetContainerBlockDrives()
+	if len(drives) == 0 {
+		return nil, nil
+	}
+
+	var exported []checkpointBlockDrive
+	for _, d := range drives {
+		stat, err := os.Stat(d.DriveFile)
+		if err != nil {
+			return nil, fmt.Errorf("stat rootfs drive %s: %w", d.DriveFile, err)
+		}
+		name := fmt.Sprintf("rootfs-diff.%s", d.BlockDriveID)
+		dst := filepath.Join(checkpointPath, name)
+		// bs=4M keeps the dd runtime bounded on multi-GB devices while
+		// conv=sparse preserves hole structure of the thin device.
+		cmd := sysexec.Command("dd", fmt.Sprintf("if=%s", d.DriveFile), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse,noerror")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			os.Remove(dst)
+			return nil, fmt.Errorf("export rootfs drive %s (%s): %w: %s", d.BlockDriveID, d.DriveFile, err, string(out))
+		}
+		exported = append(exported, checkpointBlockDrive{
+			ContainerID:  d.ContainerID,
+			GuestID:      d.GuestID,
+			BlockDriveID: d.BlockDriveID,
+			Slot:         d.Slot,
+			File:         name,
+			Format:       "raw",
+			Size:         stat.Size(),
+		})
+		shimLog.WithFields(logrus.Fields{
+			"container":    d.ContainerID,
+			"block_drive":  d.BlockDriveID,
+			"drive_file":   d.DriveFile,
+			"export":       dst,
+			"device_bytes": stat.Size(),
+		}).Info("checkpoint rootfs diff exported")
+	}
+	return exported, nil
 }
 
 func (s *service) writeCheckpointVMSnapshot(checkpointPath string) error {
@@ -1538,11 +1666,16 @@ var checkpointCRIPath = func(containerID string) string {
 	return filepath.Join("/var/lib/containerd/io.containerd.grpc.v1.cri/containers", containerID)
 }
 
-func writeCheckpointConfigDump(checkpointPath, containerID string) error {
+func writeCheckpointConfigDump(checkpointPath, containerID string, blockDrives []checkpointBlockDrive, source *vc.RestoreSource) error {
+	if source != nil {
+		containerID = source.Workload.GuestID
+	}
 	cfg := checkpointConfigDump{
 		ID:             containerID,
 		Name:           containerID,
 		CheckpointedAt: time.Now(),
+		BlockDrives:    blockDrives,
+		Source:         source,
 	}
 	return writeCheckpointJSONFile(checkpointPath, checkpointConfigDumpFile, &cfg)
 }

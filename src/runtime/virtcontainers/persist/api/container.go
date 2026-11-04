@@ -106,6 +106,9 @@ type ContainerState struct {
 	// Process on host representing container process
 	Process Process
 
+	// GuestID is the kata-agent identity when it differs from the host task ID.
+	GuestID string
+
 	// DeviceMaps is mapping between sandbox device to dest in container
 	DeviceMaps []DeviceMap
 

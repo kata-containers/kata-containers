@@ -37,6 +37,10 @@ func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistap
 	ss.State = string(s.state.State)
 	ss.SandboxCgroupPath = s.state.SandboxCgroupPath
 	ss.OverheadCgroupPath = s.state.OverheadCgroupPath
+	ss.GuestSandboxID = s.guestSandboxID
+	ss.PendingWorkloadGuestID = s.pendingWorkloadGuestID
+	ss.PendingWorkloadInitExecToken = s.pendingWorkloadInitExecToken
+	ss.AdoptedWorkloadGuestID = s.adoptedWorkloadGuestID
 
 	for id, cont := range s.containers {
 		state := persistapi.ContainerState{}
@@ -49,6 +53,7 @@ func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistap
 			FsType:        cont.state.Fstype,
 		}
 		state.CgroupPath = cont.state.CgroupPath
+		state.GuestID = cont.guestID
 		cs[id] = state
 	}
 
@@ -216,6 +221,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		FirmwarePath:                  sconfig.HypervisorConfig.FirmwarePath,
 		MachineAccelerators:           sconfig.HypervisorConfig.MachineAccelerators,
 		CPUFeatures:                   sconfig.HypervisorConfig.CPUFeatures,
+		CPUTemplate:                   sconfig.HypervisorConfig.CPUTemplate,
 		HypervisorPath:                sconfig.HypervisorConfig.HypervisorPath,
 		HypervisorPathList:            sconfig.HypervisorConfig.HypervisorPathList,
 		JailerPath:                    sconfig.HypervisorConfig.JailerPath,
@@ -306,9 +312,14 @@ func (s *Sandbox) loadState(ss persistapi.SandboxState) {
 	s.state.SandboxCgroupPath = ss.SandboxCgroupPath
 	s.state.OverheadCgroupPath = ss.OverheadCgroupPath
 	s.state.GuestMemoryHotplugProbe = ss.GuestMemoryHotplugProbe
+	s.guestSandboxID = ss.GuestSandboxID
+	s.pendingWorkloadGuestID = ss.PendingWorkloadGuestID
+	s.pendingWorkloadInitExecToken = ss.PendingWorkloadInitExecToken
+	s.adoptedWorkloadGuestID = ss.AdoptedWorkloadGuestID
 }
 
 func (c *Container) loadContState(cs persistapi.ContainerState) {
+	c.guestID = cs.GuestID
 	c.state = types.ContainerState{
 		State:         types.StateString(cs.State),
 		BlockDeviceID: cs.Rootfs.BlockDeviceID,
@@ -458,6 +469,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		FirmwarePath:                  hconf.FirmwarePath,
 		MachineAccelerators:           hconf.MachineAccelerators,
 		CPUFeatures:                   hconf.CPUFeatures,
+		CPUTemplate:                   hconf.CPUTemplate,
 		HypervisorPath:                hconf.HypervisorPath,
 		HypervisorPathList:            hconf.HypervisorPathList,
 		JailerPath:                    hconf.JailerPath,

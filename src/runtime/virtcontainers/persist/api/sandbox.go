@@ -62,4 +62,16 @@ type SandboxState struct {
 
 	// GuestMemoryHotplugProbe determines whether guest kernel supports memory hotplug probe interface
 	GuestMemoryHotplugProbe bool
+
+	// GuestSandboxID retains the sandbox identity inside a restored guest.
+	GuestSandboxID string
+
+	// PendingWorkloadGuestID is the restored guest workload awaiting host adoption.
+	PendingWorkloadGuestID string
+
+	// PendingWorkloadInitExecToken retains the guest init execution context.
+	PendingWorkloadInitExecToken string
+
+	// AdoptedWorkloadGuestID records the restored guest workload already adopted.
+	AdoptedWorkloadGuestID string
 }

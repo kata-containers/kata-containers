@@ -86,6 +86,10 @@ func isVMRestoreSpec(ociSpec specs.Spec) bool {
 	return ociSpec.Annotations[restoreIntentAnnotation] == "true"
 }
 
+func shouldRouteToSandbox(containerType vc.ContainerType) bool {
+	return containerType == vc.PodContainer
+}
+
 func getAddress(ctx context.Context, bundlePath, address, id string) (string, error) {
 	var err error
 
@@ -104,7 +108,7 @@ func getAddress(ctx context.Context, bundlePath, address, id string) (string, er
 		return "", err
 	}
 
-	if containerType == vc.PodContainer && !isVMRestoreSpec(ociSpec) {
+	if shouldRouteToSandbox(containerType) {
 		sandboxID, err := oci.SandboxID(ociSpec)
 		if err != nil {
 			return "", err

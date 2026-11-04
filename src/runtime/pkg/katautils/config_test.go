@@ -744,6 +744,41 @@ func TestValidateBlockDeviceSectorSizes(t *testing.T) {
 	assert.Error(validateBlockDeviceSectorSizes(65536, 512), "logical > physical should be rejected")
 }
 
+func TestFirecrackerConfigurationTemplate(t *testing.T) {
+	const kernelParams = "console=ttyS0 agent.log_vport=1025"
+
+	templatePath := filepath.Join("..", "..", "..", "config", "configuration-fc.toml.in")
+	templateData, err := os.ReadFile(templatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var generated strings.Builder
+	generated.WriteString("[hypervisor.firecracker]\n")
+	for _, line := range strings.Split(string(templateData), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "cpu_template =") || strings.HasPrefix(trimmed, "kernel_params =") {
+			generated.WriteString(strings.Replace(line, "@KERNELPARAMS@", kernelParams, 1))
+			generated.WriteByte('\n')
+		}
+	}
+
+	var parsed struct {
+		Hypervisor map[string]hypervisor
+	}
+	if _, err := toml.Decode(generated.String(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+
+	firecracker := parsed.Hypervisor[firecrackerHypervisorTableType]
+	if firecracker.CPUTemplate != "T2" {
+		t.Fatalf("expected Firecracker CPU template T2, got %q", firecracker.CPUTemplate)
+	}
+	if firecracker.KernelParams != kernelParams+" nopcid" {
+		t.Fatalf("expected kernel parameters %q, got %q", kernelParams+" nopcid", firecracker.KernelParams)
+	}
+}
+
 func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 	dir := t.TempDir()
 
@@ -754,6 +789,7 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 	disableBlockDeviceUse := false
 	disableVhostNet := true
 	blockDeviceDriver := "virtio-mmio"
+	cpuTemplate := "T2"
 	// !0Mbits/sec
 	rxRateLimiterMaxRate := uint64(10000000)
 	txRateLimiterMaxRate := uint64(10000000)
@@ -770,6 +806,7 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 		JailerPath:            jailerPath,
 		DisableBlockDeviceUse: disableBlockDeviceUse,
 		BlockDeviceDriver:     blockDeviceDriver,
+		CPUTemplate:           cpuTemplate,
 		RxRateLimiterMaxRate:  rxRateLimiterMaxRate,
 		TxRateLimiterMaxRate:  txRateLimiterMaxRate,
 	}
@@ -824,6 +861,10 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 
 	if config.BlockDeviceDriver != blockDeviceDriver {
 		t.Errorf("Expected value for block device driver %v, got %v", blockDeviceDriver, config.BlockDeviceDriver)
+	}
+
+	if config.CPUTemplate != cpuTemplate {
+		t.Errorf("Expected CPU template %v, got %v", cpuTemplate, config.CPUTemplate)
 	}
 
 	if config.DisableVhostNet != disableVhostNet {

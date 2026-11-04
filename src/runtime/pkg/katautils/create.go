@@ -270,6 +270,23 @@ func checkForFIPS(sandboxConfig *vc.SandboxConfig) error {
 	return nil
 }
 
+// AdoptRestoredContainer builds the host-side container configuration from OCI
+// and binds it to a workload already present in the restored guest.
+func AdoptRestoredContainer(ctx context.Context, sandbox vc.VCSandbox, ociSpec specs.Spec, containerID, bundlePath string, disableOutput bool, guestID string) (vc.Process, error) {
+	delete(ociSpec.Annotations, vcAnnotations.Policy)
+	delete(ociSpec.Annotations, vcAnnotations.Initdata)
+
+	contConfig, err := oci.ContainerConfig(ociSpec, bundlePath, containerID, disableOutput)
+	if err != nil {
+		return vc.Process{}, err
+	}
+	c, err := sandbox.AdoptRestoredContainer(ctx, contConfig, guestID)
+	if err != nil {
+		return vc.Process{}, err
+	}
+	return c.Process(), nil
+}
+
 // CreateContainer create a container
 func CreateContainer(ctx context.Context, sandbox vc.VCSandbox, ociSpec specs.Spec, rootFs vc.RootFs, containerID, bundlePath string, disableOutput bool, disableGuestEmptyDir bool) (vc.Process, error) {
 	var c vc.VCContainer

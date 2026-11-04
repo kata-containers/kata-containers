@@ -76,6 +76,8 @@ func copyLayersToMounts(rootFs *virtcontainers.RootFs, spec *specs.Spec) error {
 type restoreMetadata struct {
 	checkpointPath   string
 	guestContainerID string
+	blockDrives      []virtcontainers.RootfsDiff
+	source           *virtcontainers.RestoreSource
 }
 
 func parseRestoreMetadata(r *taskAPI.CreateTaskRequest) (*restoreMetadata, error) {
@@ -102,11 +104,63 @@ func parseRestoreMetadata(r *taskAPI.CreateTaskRequest) (*restoreMetadata, error
 	if checkpointConfig.ID == "" {
 		return nil, fmt.Errorf("restore checkpoint metadata %s has no container ID", configPath)
 	}
+	if checkpointConfig.Source != nil {
+		if err := checkpointConfig.Source.Validate(); err != nil {
+			return nil, err
+		}
+		if checkpointConfig.ID != checkpointConfig.Source.Workload.GuestID {
+			return nil, fmt.Errorf("checkpoint metadata conflicts with source identity")
+		}
+	}
+
+	// Writable-rootfs checkpoints record the workload drives they exported.
+	// Their images must be staged into the restore target's drive pool.
+	var rootfsDiffs []virtcontainers.RootfsDiff
+	for _, bd := range checkpointConfig.BlockDrives {
+		if bd.BlockDriveID == "" || bd.File == "" {
+			return nil, fmt.Errorf("restore checkpoint metadata %s has incomplete block drive entry %+v", configPath, bd)
+		}
+		rootfsDiffs = append(rootfsDiffs, virtcontainers.RootfsDiff{
+			BlockDriveID: bd.BlockDriveID,
+			Slot:         bd.Slot,
+			ImagePath:    filepath.Join(restorePath, bd.File),
+		})
+	}
 
 	return &restoreMetadata{
 		checkpointPath:   restorePath,
 		guestContainerID: checkpointConfig.ID,
+		blockDrives:      rootfsDiffs,
+		source:           checkpointConfig.Source,
 	}, nil
+}
+
+func validateRestoreRequest(containerType virtcontainers.ContainerType, checkpoint string, restoreMarked bool) error {
+	hasCheckpoint := strings.TrimSpace(checkpoint) != ""
+	if !hasCheckpoint && !restoreMarked {
+		return nil
+	}
+	if !hasCheckpoint {
+		return fmt.Errorf("%s=true requires a checkpoint path", restoreIntentAnnotation)
+	}
+
+	switch containerType {
+	case virtcontainers.PodSandbox:
+		if restoreMarked {
+			return fmt.Errorf("PodSandbox phase-one VM restore must not set %s=true", restoreIntentAnnotation)
+		}
+	case virtcontainers.PodContainer:
+		if !restoreMarked {
+			return fmt.Errorf("PodContainer phase-two restore requires %s=true", restoreIntentAnnotation)
+		}
+	case virtcontainers.SingleContainer:
+		if !restoreMarked {
+			return fmt.Errorf("legacy single-container VM restore requires %s=true", restoreIntentAnnotation)
+		}
+	default:
+		return fmt.Errorf("VM restore is unsupported for container type %q", containerType)
+	}
+	return nil
 }
 
 func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*container, error) {
@@ -132,8 +186,9 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 	if err != nil {
 		return nil, err
 	}
-	if r.Checkpoint != "" && isVMRestoreSpec(*ociSpec) {
-		containerType = virtcontainers.SingleContainer
+	restoreMarked := isVMRestoreSpec(*ociSpec)
+	if err := validateRestoreRequest(containerType, r.Checkpoint, restoreMarked); err != nil {
+		return nil, err
 	}
 
 	disableOutput := noNeedForOutput(detach, ociSpec.Process.Terminal)
@@ -150,6 +205,9 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		return nil, err
 	}
 	if restore != nil {
+		if containerType != virtcontainers.SingleContainer && restore.source == nil {
+			return nil, fmt.Errorf("missing source identity for CRI VM restore")
+		}
 		shimLog.WithFields(logrus.Fields{
 			"container":      r.ID,
 			"containerType":  containerType,
@@ -157,11 +215,6 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 			"phase":          "create",
 		}).Info("restore checkpoint metadata accepted")
 	}
-	if restore != nil && containerType == virtcontainers.PodContainer {
-		shimLog.WithField("container", r.ID).Warn("rejecting restore on workload container; restore must create sandbox")
-		return nil, fmt.Errorf("restore is only supported when creating the sandbox container")
-	}
-
 	switch containerType {
 	case virtcontainers.PodSandbox, virtcontainers.SingleContainer:
 		if s.sandbox != nil {
@@ -259,8 +312,11 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		var restoreConfig *virtcontainers.VMRestoreConfig
 		if restore != nil {
 			restoreConfig = &virtcontainers.VMRestoreConfig{
-				SourcePath:       restore.checkpointPath,
-				GuestContainerID: restore.guestContainerID,
+				SourcePath:             restore.checkpointPath,
+				PendingWorkloadGuestID: restore.guestContainerID,
+				Source:                 restore.source,
+				DeferWorkloadAdoption:  containerType == virtcontainers.PodSandbox,
+				RootfsDiffs:            restore.blockDrives,
 			}
 		}
 		sandbox, _, err := katautils.CreateSandbox(s.ctx, vci, *ociSpec, *s.config, rootFs, r.ID, bundlePath, disableOutput, false, restoreConfig)
@@ -292,18 +348,31 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		if s.sandbox == nil {
 			return nil, fmt.Errorf("BUG: Cannot start the container, since the sandbox hasn't been created")
 		}
-
-		if rootFs.Mounted, err = checkAndMount(s, r); err != nil {
-			return nil, err
+		if restore != nil {
+			validator, ok := s.sandbox.(interface {
+				ValidateRestoreSource(*virtcontainers.RestoreSource) error
+			})
+			if !ok {
+				return nil, fmt.Errorf("sandbox cannot validate source identity")
+			}
+			if err := validator.ValidateRestoreSource(restore.source); err != nil {
+				return nil, err
+			}
 		}
 
-		defer func() {
-			if err != nil && rootFs.Mounted {
-				if err2 := mount.UnmountAll(rootfs, 0); err2 != nil {
-					shimLog.WithField("container-type", containerType).WithError(err2).Warn("failed to cleanup rootfs mount")
-				}
+		if restore == nil {
+			if rootFs.Mounted, err = checkAndMount(s, r); err != nil {
+				return nil, err
 			}
-		}()
+
+			defer func() {
+				if err != nil && rootFs.Mounted {
+					if err2 := mount.UnmountAll(rootfs, 0); err2 != nil {
+						shimLog.WithField("container-type", containerType).WithError(err2).Warn("failed to cleanup rootfs mount")
+					}
+				}
+			}()
+		}
 
 		// CDI annotations have been processed during PodSandbox creation
 		// and cold-plug. CDI annotations referencing device kinds that
@@ -311,7 +380,11 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		// during device attachment.
 		removeCDIAnnotations(ociSpec.Annotations)
 
-		_, err = katautils.CreateContainer(ctx, s.sandbox, *ociSpec, rootFs, r.ID, bundlePath, disableOutput, runtimeConfig.DisableGuestEmptyDir)
+		if restore != nil {
+			_, err = katautils.AdoptRestoredContainer(ctx, s.sandbox, *ociSpec, r.ID, bundlePath, disableOutput, restore.guestContainerID)
+		} else {
+			_, err = katautils.CreateContainer(ctx, s.sandbox, *ociSpec, rootFs, r.ID, bundlePath, disableOutput, runtimeConfig.DisableGuestEmptyDir)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -323,7 +396,16 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 	}
 	container.restored = restore != nil
 	if restore != nil {
-		container.guestProcessID = restore.guestContainerID
+		if restore.source != nil {
+			identity := restore.source.Workload
+			if containerType == virtcontainers.PodSandbox {
+				identity = restore.source.Infra
+			}
+			container.guestProcessID = identity.GuestID
+			container.guestInitExecToken = identity.InitExecToken
+		} else if containerType == virtcontainers.SingleContainer {
+			container.guestProcessID = restore.guestContainerID
+		}
 	}
 
 	return container, nil

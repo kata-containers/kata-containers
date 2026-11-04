@@ -13,6 +13,12 @@ func w7ManifestFixture() map[string]interface{} {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	return map[string]interface{}{
 		"schema_version": 1,
+			"logical_template": "firecracker-x86-v1",
+			"profile_id": "intel-t2-v1",
+			"architecture": "amd64",
+			"cpu_template": "T2",
+			"status": "verified",
+			"evidence": "sha256:evidence",
 		"bom":            map[string]interface{}{"firecracker": digest, "jailer": digest, "kernel": digest, "rootfs": digest, "shim": digest, "agent": digest},
 		"resources":      map[string]interface{}{"vcpus": 2, "memory_mib": 2080},
 		"memory":         map[string]interface{}{"name": "memory", "digest": digest, "size": 2181038080},
@@ -119,12 +125,12 @@ func TestW7ManifestDigestAndStrictJSON(t *testing.T) {
 	}
 }
 
-func TestW7ManifestRestoreNotEnabled(t *testing.T) {
+func TestW7ManifestRestoreUsesConsumerPath(t *testing.T) {
 	raw, _ := json.Marshal(w7ManifestFixture())
 	cfg := w7ConfigForBytes(t, raw)
 	s := &Sandbox{config: &SandboxConfig{HypervisorType: FirecrackerHypervisor, RestoreConfig: cfg}}
 	err := s.restoreVM(context.Background(), nil)
-	if err == nil || !strings.Contains(err.Error(), "manifest restore consumer is not enabled") {
-		t.Fatalf("manifest request not explicitly gated: %v", err)
+	if err == nil || strings.Contains(err.Error(), "manifest restore consumer is not enabled") {
+		t.Fatalf("manifest request still uses the disabled-consumer guard: %v", err)
 	}
 }

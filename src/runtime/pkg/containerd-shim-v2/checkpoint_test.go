@@ -25,7 +25,12 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func checkpointService(sandbox *vcmock.Sandbox) (*service, error) {
+func checkpointService(t *testing.T, sandbox *vcmock.Sandbox) (*service, error) {
+	t.Helper()
+	criRoot := t.TempDir()
+	previous := checkpointCRIPath
+	checkpointCRIPath = func(id string) string { return filepath.Join(criRoot, id) }
+	t.Cleanup(func() { checkpointCRIPath = previous })
 	s := &service{
 		id:         testSandboxID,
 		sandbox:    sandbox,
@@ -114,7 +119,7 @@ func TestCheckpointSavesSandboxVM(t *testing.T) {
 	checkpointDir := t.TempDir()
 	workDir := t.TempDir()
 
-	s, err := checkpointService(sandbox)
+	s, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 	prepareCheckpointVMSnapshot(t, s)
 	s.hpid = 1234
@@ -159,7 +164,7 @@ func TestCheckpointSavesSandboxVM(t *testing.T) {
 // only to a CRI-side directory and silently omitted from the descriptor payload.
 func TestCheckpointFormalArtifactContainsRestoreMetadata(t *testing.T) {
 	sandbox := newCheckpointSandbox()
-	s, err := checkpointService(sandbox)
+	s, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 	prepareCheckpointVMSnapshot(t, s)
 
@@ -202,6 +207,36 @@ func newCheckpointSandbox() *vcmock.Sandbox {
 	}
 }
 
+func TestCheckpointStatsFailureDoesNotFailSnapshot(t *testing.T) {
+	statsErr := errors.New("agent reconnecting")
+	sandbox := &vcmock.Sandbox{
+		MockID:     testSandboxID,
+		PauseFunc:  func() error { return nil },
+		SaveFunc:   func() error { return nil },
+		ResumeFunc: func() error { return nil },
+		StatusContainerFunc: func(contID string) (vc.ContainerStatus, error) {
+			return vc.ContainerStatus{
+				ID:        contID,
+				StartTime: time.Unix(1700000000, 0),
+				State:     vctypes.ContainerState{State: vctypes.StateRunning},
+			}, nil
+		},
+		StatsContainerFunc: func(contID string) (vc.ContainerStats, error) {
+			return vc.ContainerStats{}, statsErr
+		},
+	}
+	s, err := checkpointService(t, sandbox)
+	assert.NoError(t, err)
+	prepareCheckpointVMSnapshot(t, s)
+
+	checkpointDir := t.TempDir()
+	_, err = s.Checkpoint(context.Background(), checkpointRequest(t, checkpointDir, t.TempDir()))
+	assert.NoError(t, err)
+	assert.FileExists(t, filepath.Join(checkpointDir, "memory"))
+	assert.FileExists(t, filepath.Join(checkpointDir, "state"))
+	assert.NoFileExists(t, filepath.Join(checkpointDir, checkpointStatsDumpFile))
+}
+
 func TestCheckpointSaveFailureResumesVM(t *testing.T) {
 	saveErr := errors.New("snapshot save failed")
 	var resumeCalls int
@@ -215,7 +250,7 @@ func TestCheckpointSaveFailureResumesVM(t *testing.T) {
 			return nil
 		},
 	}
-	s, err := checkpointService(sandbox)
+	s, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 
 	_, err = s.Checkpoint(context.Background(), checkpointRequest(t, t.TempDir(), t.TempDir()))
@@ -263,7 +298,7 @@ func TestCheckpointRejectsUnsupportedHypervisorBeforeSnapshot(t *testing.T) {
 			return nil
 		},
 	}
-	service, err := checkpointService(sandbox)
+	service, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 	service.config.HypervisorType = vc.QemuHypervisor
 
@@ -290,7 +325,7 @@ func TestCheckpointRejectsWritableRootfsBeforeSnapshot(t *testing.T) {
 			return nil
 		},
 	}
-	s, err := checkpointService(sandbox)
+	s, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 	s.containers[testContainerID].spec = &specs.Spec{
 		Root: &specs.Root{Readonly: false},
@@ -319,7 +354,7 @@ func TestCheckpointFallsBackToRequestPath(t *testing.T) {
 			return vc.ContainerStats{}, nil
 		},
 	}
-	s, err := checkpointService(sandbox)
+	s, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 	prepareCheckpointVMSnapshot(t, s)
 
@@ -347,7 +382,7 @@ func TestCheckpointWritesCRIContainerMetadata(t *testing.T) {
 			return vc.ContainerStats{}, nil
 		},
 	}
-	s, err := checkpointService(sandbox)
+	s, err := checkpointService(t, sandbox)
 	assert.NoError(t, err)
 	prepareCheckpointVMSnapshot(t, s)
 

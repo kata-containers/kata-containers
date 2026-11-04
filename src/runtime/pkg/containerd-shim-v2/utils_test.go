@@ -113,6 +113,12 @@ func TestIsVMRestoreSpec(t *testing.T) {
 	assert.True(t, isVMRestoreSpec(specs.Spec{Annotations: map[string]string{restoreIntentAnnotation: "true"}}))
 }
 
+func TestPodContainersAlwaysRouteToSandboxShim(t *testing.T) {
+	assert.True(t, shouldRouteToSandbox(vc.PodContainer))
+	assert.False(t, shouldRouteToSandbox(vc.PodSandbox))
+	assert.False(t, shouldRouteToSandbox(vc.SingleContainer))
+}
+
 func TestNoNeedForOutput(t *testing.T) {
 	assert := assert.New(t)
 

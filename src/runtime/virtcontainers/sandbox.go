@@ -140,9 +140,36 @@ type VMRestoreConfig struct {
 	// SourcePath is the host-side checkpoint directory containing the VM snapshot files.
 	SourcePath string
 
-	// GuestContainerID is the container ID retained by the kata-agent in the
-	// restored VM snapshot. It can differ from the new containerd task ID.
-	GuestContainerID string
+	// PendingWorkloadGuestID is the workload container ID retained by the
+	// kata-agent in the restored VM snapshot. It can differ from the new host
+	// task ID.
+	PendingWorkloadGuestID string
+
+	// Source carries guest identities independently of the new host task IDs.
+	// It is metadata, not proof of snapshot or device ownership.
+	Source *RestoreSource
+
+	// DeferWorkloadAdoption keeps the restored workload detached from the infra
+	// host object until a later CRI PodContainer task adopts it.
+	DeferWorkloadAdoption bool
+
+	// RootfsDiffs are exported writable rootfs images that must replace the
+	// jailed drive placeholders before the snapshot is loaded. Slot matches the
+	// BlockDrive slot recorded in the checkpoint config.dump.
+	RootfsDiffs []RootfsDiff
+
+	// Target fields are resolved by the trusted runtime/profile selector before
+	// restore. Empty values preserve legacy non-manifest restore behavior.
+	TargetArchitecture string
+	TargetCPUTemplate  string
+	TargetBOM          RestoreBOM
+}
+
+// RootfsDiff binds an exported rootfs image to a Firecracker drive slot.
+type RootfsDiff struct {
+	BlockDriveID string
+	Slot         string
+	ImagePath    string
 }
 
 // SandboxConfig is a Sandbox configuration.
@@ -265,6 +292,13 @@ type Sandbox struct {
 	overheadController resCtrl.ResourceController
 
 	containers map[string]*Container
+
+	// pendingWorkloadGuestID identifies the restored guest workload waiting for
+	// its new host task. adoptedWorkloadGuestID records the one-time adoption.
+	guestSandboxID               string
+	pendingWorkloadGuestID       string
+	pendingWorkloadInitExecToken string
+	adoptedWorkloadGuestID       string
 
 	id string
 
@@ -438,6 +472,59 @@ func (s *Sandbox) GetContainer(containerID string) VCContainer {
 		return c
 	}
 	return nil
+}
+
+// ContainerBlockDrive pairs a container's workload rootfs block drive with the
+// container identity, for Firecracker checkpoint/restore. The drive File is
+// the host-side thin device (devmapper) backing the container writable layer;
+// exporting it with dd conv=sparse is the cross-generational rootfs-diff.
+type ContainerBlockDrive struct {
+	ContainerID  string
+	GuestID      string
+	BlockDriveID string
+	DriveFile    string
+	Slot         string
+}
+
+// GetContainerBlockDrives returns the workload rootfs block drives currently
+// attached to sandbox containers. The rootfs drive is registered by
+// plugDevice under the container state (state.BlockDeviceID), not under the
+// OCI volume device list. Read-only drives (read-only rootfs) are skipped:
+// they carry no diff and can be re-provisioned on the target.
+func (s *Sandbox) GetContainerBlockDrives() []ContainerBlockDrive {
+	s.Lock()
+	defer s.Unlock()
+
+	var drives []ContainerBlockDrive
+	for _, c := range s.containers {
+		rootfsDevID := c.state.BlockDeviceID
+		if rootfsDevID == "" {
+			// Rootfs not block-backed (overlay/9p): no exportable drive.
+			continue
+		}
+		dev := s.devManager.GetDeviceByID(rootfsDevID)
+		if dev == nil {
+			continue
+		}
+		blockDev, ok := dev.(*drivers.BlockDevice)
+		if !ok || blockDev.BlockDrive == nil || blockDev.BlockDrive.ReadOnly {
+			continue
+		}
+		// Firecracker knows this drive by its pool slot (drive_N); the
+		// devManager's BlockDrive.ID is an internal name the restore side
+		// cannot map back to a jailed placeholder. hotplugBlockDevice jails
+		// the device under fcDriveIndexToID(Index), so checkpoint and
+		// restore agree on that spelling for both BlockDriveID and Slot.
+		slot := fcDriveIndexToID(blockDev.BlockDrive.Index)
+		drives = append(drives, ContainerBlockDrive{
+			ContainerID:  c.id,
+			GuestID:      c.agentContainerID(),
+			BlockDriveID: slot,
+			DriveFile:    blockDev.BlockDrive.File,
+			Slot:         slot,
+		})
+	}
+	return drives
 }
 
 // Release closes the agent connection.
@@ -1683,8 +1770,17 @@ func (s *Sandbox) restoreContainerStates() error {
 			return err
 		}
 
-		if s.config.RestoreConfig != nil && s.config.RestoreConfig.GuestContainerID != "" {
-			c.guestID = s.config.RestoreConfig.GuestContainerID
+		if restore := s.config.RestoreConfig; restore != nil {
+			if restore.Source != nil {
+				identity := restore.Source.Workload
+				if restore.DeferWorkloadAdoption {
+					identity = restore.Source.Infra
+				}
+				c.guestID = identity.GuestID
+				c.process = Process{Token: identity.InitExecToken, Pid: -1, StartTime: time.Now().UTC()}
+			} else if !restore.DeferWorkloadAdoption {
+				c.guestID = restore.PendingWorkloadGuestID
+			}
 		}
 
 		if c.process.Token == "" {
@@ -1728,11 +1824,52 @@ func ResolveVMRestoreSnapshotPaths(sourcePath string) (memoryPath, devicesStateP
 	return memoryPath, devicesStatePath, nil
 }
 
+// resolveRootfsDiffs turns the restore declarations into host image paths.
+// Every declared drive must resolve to an existing file: a checkpoint that
+// exported a writable rootfs cannot be restored without it.
+func resolveRootfsDiffs(rc *VMRestoreConfig) ([]RootfsDiff, error) {
+	if rc == nil || len(rc.RootfsDiffs) == 0 {
+		return nil, nil
+	}
+	diffs := make([]RootfsDiff, 0, len(rc.RootfsDiffs))
+	for _, d := range rc.RootfsDiffs {
+		if d.BlockDriveID == "" || d.ImagePath == "" {
+			return nil, fmt.Errorf("incomplete rootfs diff declaration for drive %q", d.BlockDriveID)
+		}
+		if _, statErr := os.Stat(d.ImagePath); statErr != nil {
+			return nil, fmt.Errorf("rootfs diff for drive %s unavailable: %w", d.BlockDriveID, statErr)
+		}
+		diffs = append(diffs, RootfsDiff(d))
+	}
+	return diffs, nil
+}
+
 // restoreTargetHypervisor starts a fresh VM process that is ready to receive a
 // snapshot, but has not booted a guest. It is deliberately narrower than the
 // public Hypervisor interface because this lifecycle is Firecracker-specific.
 type restoreTargetHypervisor interface {
 	StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) error
+}
+
+// guestPersonalizer rewrites source-baked guest identity after a VM snapshot
+// restore. Only the kata agent implements it; other agents skip
+// personalization (restored guests then keep the source identity).
+type guestPersonalizer interface {
+	PersonalizeRestoredSandbox(ctx context.Context, s *Sandbox) error
+}
+
+// personalizeRestoredGuest rewrites the hostname and machine-id baked into the
+// restored snapshot so concurrent instances restored from the same snapshot do
+// not share host identity. Network identity (MAC/IP) is already fresh: the
+// restore target is created in a new netns with new veth endpoints, and the
+// guest interfaces are reconfigured from those endpoints.
+func (s *Sandbox) personalizeRestoredGuest(ctx context.Context) error {
+	personalizer, ok := s.agent.(guestPersonalizer)
+	if !ok {
+		s.Logger().Warn("agent cannot personalize restored guest; keeping snapshot identity")
+		return nil
+	}
+	return personalizer.PersonalizeRestoredSandbox(ctx, s)
 }
 
 // startRestoreTarget performs only the pre-LoadSnapshot half of Firecracker
@@ -1777,17 +1914,35 @@ func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.C
 		return fmt.Errorf("missing restore configuration")
 	}
 
-	if s.config.RestoreConfig.ManifestDigest != "" {
-		return fmt.Errorf("manifest restore consumer is not enabled")
-	}
-
 	if s.config.HypervisorType != FirecrackerHypervisor {
 		return fmt.Errorf("VM restore is not supported for hypervisor %q", s.config.HypervisorType)
+	}
+
+	if source := s.config.RestoreConfig.Source; source != nil {
+		if err := source.Validate(); err != nil {
+			return err
+		}
+		if source.Workload.GuestID != s.config.RestoreConfig.PendingWorkloadGuestID {
+			return fmt.Errorf("source identity does not match pending workload")
+		}
 	}
 
 	memoryPath, devicesStatePath, err := ResolveVMRestoreSnapshotPaths(s.config.RestoreConfig.SourcePath)
 	if err != nil {
 		return err
+	}
+
+	// Stage exported writable rootfs images (rootfs-diff.<driveID>) into the
+	// restore target's drive pool. Missing files are only fatal when the
+	// checkpoint declared them: a read-only-rootfs checkpoint has none.
+	// The hypervisor config was copied at CreateVM time, so re-apply it.
+	if diffs, diffsErr := resolveRootfsDiffs(s.config.RestoreConfig); diffsErr != nil {
+		return diffsErr
+	} else if len(diffs) > 0 {
+		s.config.HypervisorConfig.RestoreRootfsDiffs = diffs
+		if err := s.hypervisor.setConfig(&s.config.HypervisorConfig); err != nil {
+			return err
+		}
 	}
 
 	restoreTarget, ok := s.hypervisor.(restoreTargetHypervisor)
@@ -1818,14 +1973,36 @@ func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.C
 		return fmt.Errorf("restore guest details query failed: %w", err)
 	}
 
+	guestID := strings.TrimSpace(s.config.RestoreConfig.PendingWorkloadGuestID)
+	if guestID == "" {
+		return fmt.Errorf("missing restored workload guest ID")
+	}
+	if source := s.config.RestoreConfig.Source; source != nil {
+		s.guestSandboxID = source.SandboxID
+	}
+	if s.config.RestoreConfig.DeferWorkloadAdoption {
+		s.pendingWorkloadGuestID = guestID
+		if source := s.config.RestoreConfig.Source; source != nil {
+			s.pendingWorkloadInitExecToken = source.Workload.InitExecToken
+		}
+	}
 	if err := s.restoreContainerStates(); err != nil {
 		return fmt.Errorf("restore container state reconstruction failed: %w", err)
 	}
-	for _, c := range s.containers {
-		if err := s.agent.resumeContainer(ctx, s, *c); err != nil {
-			return fmt.Errorf("restore guest container resume failed: %w", err)
+	if !s.config.RestoreConfig.DeferWorkloadAdoption {
+		for _, c := range s.containers {
+			if err := s.agent.resumeContainer(ctx, s, *c); err != nil {
+				return fmt.Errorf("restore guest container resume failed: %w", err)
+			}
+			c.state.State = types.StateRunning
 		}
-		c.state.State = types.StateRunning
+	}
+
+	// ctr pauses the guest container before checkpointing. Thaw it before
+	// personalization execs join its cgroup, or their startup handshake blocks.
+	// Deferred CRI adoption must not resume the pending workload here.
+	if err := s.personalizeRestoredGuest(ctx); err != nil {
+		return fmt.Errorf("restored guest identity rewrite failed: %w", err)
 	}
 
 	if err := s.setSandboxState(types.StateRunning); err != nil {
@@ -2067,6 +2244,58 @@ func (s *Sandbox) CreateContainer(ctx context.Context, contConfig ContainerConfi
 		return nil, err
 	}
 
+	return c, nil
+}
+
+// AdoptRestoredContainer adds the host-side representation of the single
+// workload already present in a restored VM. It deliberately bypasses guest
+// creation and rootfs/device setup.
+func (s *Sandbox) AdoptRestoredContainer(ctx context.Context, contConfig ContainerConfig, guestID string) (VCContainer, error) {
+	s.Lock()
+	defer s.Unlock()
+
+	guestID = strings.TrimSpace(guestID)
+	if guestID == "" || s.pendingWorkloadGuestID == "" {
+		return nil, fmt.Errorf("no restored workload is pending adoption")
+	}
+	if s.adoptedWorkloadGuestID != "" {
+		return nil, fmt.Errorf("restored workload %q has already been adopted", s.adoptedWorkloadGuestID)
+	}
+	if guestID != s.pendingWorkloadGuestID {
+		return nil, fmt.Errorf("restored workload guest ID mismatch: got %q, want %q", guestID, s.pendingWorkloadGuestID)
+	}
+	if _, exists := s.containers[contConfig.ID]; exists {
+		return nil, fmt.Errorf("Duplicated container: %s", contConfig.ID)
+	}
+
+	initToken := s.pendingWorkloadInitExecToken
+	if initToken == "" {
+		initToken = guestID
+	}
+	c := &Container{
+		ctx:       s.ctx,
+		config:    &contConfig,
+		sandbox:   s,
+		id:        contConfig.ID,
+		sandboxID: s.id,
+		guestID:   guestID,
+		rootFs:    contConfig.RootFs,
+		mounts:    contConfig.Mounts,
+		state:     types.ContainerState{State: types.StateRunning},
+		process:   Process{Token: initToken, Pid: -1, StartTime: time.Now().UTC()},
+	}
+	if err := s.addContainer(c); err != nil {
+		return nil, err
+	}
+
+	s.config.Containers = append(s.config.Containers, contConfig)
+	s.adoptedWorkloadGuestID = guestID
+	if err := s.storeSandbox(ctx); err != nil {
+		s.removeContainer(c.id)
+		s.config.Containers = s.config.Containers[:len(s.config.Containers)-1]
+		s.adoptedWorkloadGuestID = ""
+		return nil, err
+	}
 	return c, nil
 }
 

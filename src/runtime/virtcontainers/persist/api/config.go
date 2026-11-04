@@ -30,8 +30,11 @@ type HypervisorConfig struct {
 	// MachineAccelerators are machine specific accelerators
 	MachineAccelerators string
 
-	// CPUFeatures are cpu specific features
+	// CPUFeatures are cpu specific features used by QEMU.
 	CPUFeatures string
+
+	// CPUTemplate is the Firecracker CPU template.
+	CPUTemplate string
 
 	// HypervisorPath is the hypervisor executable host path.
 	HypervisorPath string

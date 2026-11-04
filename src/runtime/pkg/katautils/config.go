@@ -91,6 +91,7 @@ type hypervisor struct {
 	FirmwareVolume                 string                    `toml:"firmware_volume"`
 	MachineAccelerators            string                    `toml:"machine_accelerators"`
 	CPUFeatures                    string                    `toml:"cpu_features"`
+	CPUTemplate                    string                    `toml:"cpu_template"`
 	KernelParams                   string                    `toml:"kernel_params"`
 	KernelVerityParams             string                    `toml:"kernel_verity_params"`
 	MachineType                    string                    `toml:"machine_type"`
@@ -880,43 +881,40 @@ func newFirecrackerHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 	txRateLimiterMaxRate := h.getTxRateLimiterCfg()
 
 	return vc.HypervisorConfig{
-		HypervisorPath:           hypervisor,
-		HypervisorPathList:       h.HypervisorPathList,
-		JailerPath:               jailer,
-		JailerPathList:           h.JailerPathList,
-		KernelPath:               kernel,
-		InitrdPath:               initrd,
-		ImagePath:                image,
-		RootfsType:               rootfsType,
-		FirmwarePath:             firmware,
-		KernelParams:             vc.DeserializeParams(vc.KernelParamFields(kernelParams)),
-		KernelVerityParams:       h.kernelVerityParams(),
-		NumVCPUsF:                h.defaultVCPUs(vc.FirecrackerHypervisor),
-		DefaultMaxVCPUs:          h.defaultMaxVCPUs(vc.FirecrackerHypervisor),
-		MemorySize:               h.defaultMemSz(),
-		MemSlots:                 h.defaultMemSlots(),
-		DefaultMaxMemorySize:     h.defaultMaxMemSz(),
-		EntropySource:            h.GetEntropySource(),
-		EntropySourceList:        h.EntropySourceList,
-		DefaultBridges:           h.defaultBridges(),
-		DisableBlockDeviceUse:    false, // shared fs is not supported in Firecracker,
-		HugePages:                h.HugePages,
-		Debug:                    h.Debug,
-		DisableNestingChecks:     h.DisableNestingChecks,
-		BlockDeviceDriver:        blockDriver,
-		BlockDeviceReadOnlySlots: readOnlySlots,
-		EnableIOThreads:          h.EnableIOThreads,
-		IndepIOThreads:           h.indepiothreads(),
-		DisableVhostNet:          true, // vhost-net backend is not supported in Firecracker
-		GuestHookPath:            h.guestHookPath(),
-		RxRateLimiterMaxRate:     rxRateLimiterMaxRate,
-		TxRateLimiterMaxRate:     txRateLimiterMaxRate,
-		EnableAnnotations:        h.EnableAnnotations,
-		DisableSeLinux:           h.DisableSeLinux,
-		DisableGuestSeLinux:      true, // Guest SELinux is not supported in Firecracker
-		// Firecracker has no shared fs; files are copied into the guest
-		// and must be kept in sync by the file event watcher.
-		SharedFS: config.NoSharedFS,
+		HypervisorPath:        hypervisor,
+		HypervisorPathList:    h.HypervisorPathList,
+		JailerPath:            jailer,
+		JailerPathList:        h.JailerPathList,
+		KernelPath:            kernel,
+		InitrdPath:            initrd,
+		ImagePath:             image,
+		RootfsType:            rootfsType,
+		FirmwarePath:          firmware,
+		CPUTemplate:           h.CPUTemplate,
+		KernelParams:          vc.DeserializeParams(vc.KernelParamFields(kernelParams)),
+		KernelVerityParams:    h.kernelVerityParams(),
+		NumVCPUsF:             h.defaultVCPUs(),
+		DefaultMaxVCPUs:       h.defaultMaxVCPUs(),
+		MemorySize:            h.defaultMemSz(),
+		MemSlots:              h.defaultMemSlots(),
+		DefaultMaxMemorySize:  h.defaultMaxMemSz(),
+		EntropySource:         h.GetEntropySource(),
+		EntropySourceList:     h.EntropySourceList,
+		DefaultBridges:        h.defaultBridges(),
+		DisableBlockDeviceUse: false, // shared fs is not supported in Firecracker,
+		HugePages:             h.HugePages,
+		Debug:                 h.Debug,
+		DisableNestingChecks:  h.DisableNestingChecks,
+		BlockDeviceDriver:     blockDriver,
+		EnableIOThreads:       h.EnableIOThreads,
+		IndepIOThreads:        h.indepiothreads(),
+		DisableVhostNet:       true, // vhost-net backend is not supported in Firecracker
+		GuestHookPath:         h.guestHookPath(),
+		RxRateLimiterMaxRate:  rxRateLimiterMaxRate,
+		TxRateLimiterMaxRate:  txRateLimiterMaxRate,
+		EnableAnnotations:     h.EnableAnnotations,
+		DisableSeLinux:        h.DisableSeLinux,
+		DisableGuestSeLinux:   true, // Guest SELinux is not supported in Firecracker
 	}, nil
 }
 

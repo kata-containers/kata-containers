@@ -528,8 +528,15 @@ type HypervisorConfig struct {
 	// MachineAccelerators are machine specific accelerators
 	MachineAccelerators string
 
-	// CPUFeatures are cpu specific features
+	// CPUFeatures are cpu specific features used by QEMU.
 	CPUFeatures string
+
+	// CPUTemplate is the Firecracker CPU template.
+	CPUTemplate string
+
+	// RestoreRootfsDiffs are exported writable rootfs images staged into the
+	// jailed drive pool slots before a Firecracker snapshot load.
+	RestoreRootfsDiffs []RootfsDiff
 
 	// HypervisorPath is the hypervisor executable host path.
 	HypervisorPath string

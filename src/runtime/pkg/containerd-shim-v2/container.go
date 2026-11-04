@@ -20,31 +20,35 @@ import (
 )
 
 type container struct {
-	s              *service
-	ttyio          *ttyIO
-	spec           *specs.Spec
-	exitTime       time.Time
-	execsMu        sync.RWMutex
-	execs          map[string]*exec
-	exitIOch       chan struct{}
-	stdinPipe      io.WriteCloser
-	stdinCloser    chan struct{}
-	exitCh         chan uint32
-	id             string
-	stdin          string
-	stdout         string
-	stderr         string
-	bundle         string
-	cType          vc.ContainerType
-	exit           uint32
-	status         task.Status
-	terminal       bool
-	mounted        bool
-	restored       bool
-	guestProcessID string
+	s                  *service
+	ttyio              *ttyIO
+	spec               *specs.Spec
+	exitTime           time.Time
+	execsMu            sync.RWMutex
+	execs              map[string]*exec
+	exitIOch           chan struct{}
+	stdinPipe          io.WriteCloser
+	stdinCloser        chan struct{}
+	exitCh             chan uint32
+	id                 string
+	stdin              string
+	stdout             string
+	stderr             string
+	bundle             string
+	cType              vc.ContainerType
+	exit               uint32
+	status             task.Status
+	terminal           bool
+	mounted            bool
+	restored           bool
+	guestProcessID     string
+	guestInitExecToken string
 }
 
 func (c *container) initProcessID() string {
+	if c.guestInitExecToken != "" {
+		return c.guestInitExecToken
+	}
 	if c.guestProcessID != "" {
 		return c.guestProcessID
 	}

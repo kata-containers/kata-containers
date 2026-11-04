@@ -7,6 +7,7 @@ package virtcontainers
 
 import (
 	"context"
+	"crypto/sha256"
 	b64 "encoding/base64"
 	"encoding/json"
 	"errors"
@@ -826,6 +827,85 @@ func (k *kataAgent) getDNS(sandbox *Sandbox) ([]string, error) {
 	}
 	k.Logger().Debug("DNS file not present in ociMounts. Sandbox DNS will not be set.")
 	return nil, nil
+}
+
+// PersonalizeRestoredSandbox rewrites hostname and /etc/machine-id inside a
+// guest restored from a VM snapshot. The snapshot bakes the source sandbox's
+// identity; two sandboxes restored concurrently from the same snapshot would
+// otherwise report the same hostname and machine-id.
+//
+// The commands exec inside the restored workload container (its guest ID
+// survived the snapshot) as UID 0. exec does not carry an OCI capabilities
+// list, so the process keeps the agent's full capability set -- sethostname(2)
+// and writing /etc/machine-id both succeed even when the container spec
+// bind-mounts /proc/sys and /etc read-only (sethostname(2) acts on the shared
+// UTS namespace, not the filesystem view).
+func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *Sandbox) error {
+	guestID := strings.TrimSpace(sandbox.config.RestoreConfig.PendingWorkloadGuestID)
+	if guestID == "" {
+		return fmt.Errorf("cannot personalize restored guest: missing workload guest ID")
+	}
+
+	hostname := strings.TrimSpace(sandbox.config.Hostname)
+	if len(hostname) > maxHostnameLen {
+		hostname = hostname[:maxHostnameLen]
+	}
+	if hostname == "" {
+		// A pod with hostname unset still must not keep the source's.
+		hostname = sandbox.id
+	}
+	// hostname(1) rejects anything but the first whitespace-separated word.
+	hostname = strings.Fields(hostname)[0]
+
+	// machine-id is derived from the new sandbox ID: 32 hex chars (128-bit),
+	// the systemd /etc/machine-id format, distinct per restored instance.
+	machineIDSum := sha256.Sum256([]byte("kata-restore-machine-id:" + sandbox.id))
+	machineID := fmt.Sprintf("%032x", machineIDSum[:16])
+
+	// The stub container only carries the guest ID: every agent request in
+	// this window (exec, waitProcess) addresses containers by that ID.
+	target := Container{guestID: guestID}
+	// The agent clears inherited environment before resolving exec commands.
+	envs := []types.EnvVar{{Var: "PATH", Value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}}
+
+	commands := []types.Cmd{
+		{
+			// `hostname <name>` calls sethostname(2) for the shared UTS
+			// namespace and updates /etc/hostname when writable.
+			User: "0:0",
+			Args: []string{"hostname", hostname},
+			Envs: envs,
+		},
+		{
+			// /etc/machine-id feeds DHCP client identifiers and systemd
+			// instance seeding; write-then-truncate keeps it a plain file
+			// even if the source snapshot left a symlink.
+			User: "0:0",
+			Args: []string{"sh", "-c", fmt.Sprintf("rm -f /etc/machine-id && printf %%s '%s' > /etc/machine-id", machineID)},
+			Envs: envs,
+		},
+	}
+
+	for _, cmd := range commands {
+		process, err := sandbox.agent.exec(ctx, sandbox, target, cmd)
+		if err != nil {
+			return fmt.Errorf("identity rewrite exec %q failed: %w", cmd.Args[0], err)
+		}
+		status, err := sandbox.agent.waitProcess(ctx, &target, process.Token)
+		if err != nil {
+			return fmt.Errorf("identity rewrite wait %q failed: %w", cmd.Args[0], err)
+		}
+		if status != 0 {
+			return fmt.Errorf("identity rewrite %q exited with status %d", strings.Join(cmd.Args, " "), status)
+		}
+	}
+
+	k.Logger().WithFields(logrus.Fields{
+		"sandbox":   sandbox.id,
+		"hostname":  hostname,
+		"machineID": machineID,
+	}).Info("restored guest personalized")
+	return nil
 }
 
 func (k *kataAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {

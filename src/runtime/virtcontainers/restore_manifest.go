@@ -21,13 +21,19 @@ var restoreIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$`
 // IDs are assigned after RunPodSandbox and belong to a separate session binding.
 // All identities below are declarations, NOT proof of device/lease ownership.
 type RestoreManifest struct {
-	SchemaVersion int              `json:"schema_version"`
-	BOM           RestoreBOM       `json:"bom"`
-	Resources     RestoreResources `json:"resources"`
-	Memory        RestoreObject    `json:"memory"`
-	State         RestoreObject    `json:"state"`
-	Source        RestoreSource    `json:"source"`
-	Disks         []RestoreDisk    `json:"disks"`
+	SchemaVersion   int              `json:"schema_version"`
+	LogicalTemplate string           `json:"logical_template"`
+	ProfileID       string           `json:"profile_id"`
+	Architecture    string           `json:"architecture"`
+	CPUTemplate     string           `json:"cpu_template"`
+	ProfileStatus   string           `json:"status"`
+	ProfileEvidence string           `json:"evidence"`
+	BOM             RestoreBOM       `json:"bom"`
+	Resources       RestoreResources `json:"resources"`
+	Memory          RestoreObject    `json:"memory"`
+	State           RestoreObject    `json:"state"`
+	Source          RestoreSource    `json:"source"`
+	Disks           []RestoreDisk    `json:"disks"`
 }
 type RestoreBOM struct {
 	Firecracker string `json:"firecracker"`
@@ -55,6 +61,23 @@ type RestoreSource struct {
 	Infra     RestoreGuest `json:"infra"`
 	Workload  RestoreGuest `json:"workload"`
 }
+
+// Validate checks source identity declarations, not snapshot or device ownership.
+func (s *RestoreSource) Validate() error {
+	if s == nil {
+		return fmt.Errorf("missing source identity")
+	}
+	for _, id := range []string{s.SandboxID, s.Infra.GuestID, s.Workload.GuestID, s.Infra.InitExecToken, s.Workload.InitExecToken} {
+		if !restoreIDPattern.MatchString(id) {
+			return fmt.Errorf("invalid source identity")
+		}
+	}
+	if s.Infra.GuestID == s.Workload.GuestID {
+		return fmt.Errorf("duplicate source identity")
+	}
+	return nil
+}
+
 type RestoreDeviceDeclaration struct {
 	Major  uint32 `json:"major"`
 	Minor  uint32 `json:"minor"`
@@ -110,6 +133,9 @@ func (c *VMRestoreConfig) decodeManifestDeclaration(raw []byte) (*RestoreManifes
 	if err := manifest.validateDeclaration(); err != nil {
 		return nil, err
 	}
+	if err := manifest.validateTargetCompatibility(c); err != nil {
+		return nil, err
+	}
 	return &manifest, nil
 }
 
@@ -152,6 +178,9 @@ func (m *RestoreManifest) validateDeclaration() error {
 	if m.SchemaVersion != restoreManifestVersion {
 		return fmt.Errorf("unsupported manifest schema")
 	}
+	if m.LogicalTemplate == "" || m.ProfileID == "" || m.Architecture == "" || m.CPUTemplate == "" || m.ProfileStatus != "verified" || m.ProfileEvidence == "" {
+		return fmt.Errorf("incomplete or unverified profile admission")
+	}
 	if m.Resources.VCPUs == 0 || m.Resources.MemoryMiB == 0 {
 		return fmt.Errorf("missing VM resources")
 	}
@@ -174,6 +203,32 @@ func (m *RestoreManifest) validateDeclaration() error {
 		return fmt.Errorf("duplicate source guest identity")
 	}
 	return m.validateDiskDeclarations()
+}
+
+func (m *RestoreManifest) validateTargetCompatibility(c *VMRestoreConfig) error {
+	if c == nil || c.TargetArchitecture == "" {
+		return nil
+	}
+	if m.Architecture != c.TargetArchitecture {
+		return fmt.Errorf("manifest architecture %q does not match target %q", m.Architecture, c.TargetArchitecture)
+	}
+	if c.TargetCPUTemplate != "" && m.CPUTemplate != c.TargetCPUTemplate {
+		return fmt.Errorf("manifest CPU template %q does not match target %q", m.CPUTemplate, c.TargetCPUTemplate)
+	}
+	for name, pair := range map[string][2]string{
+		"firecracker": {m.BOM.Firecracker, c.TargetBOM.Firecracker},
+		"jailer":      {m.BOM.Jailer, c.TargetBOM.Jailer},
+		"kernel":      {m.BOM.Kernel, c.TargetBOM.Kernel},
+		"rootfs":      {m.BOM.Rootfs, c.TargetBOM.Rootfs},
+		"shim":        {m.BOM.Shim, c.TargetBOM.Shim},
+		"agent":       {m.BOM.Agent, c.TargetBOM.Agent},
+	} {
+		declared, target := pair[0], pair[1]
+		if target != "" && declared != target {
+			return fmt.Errorf("manifest BOM %s does not match target", name)
+		}
+	}
+	return nil
 }
 
 func (m *RestoreManifest) validateDiskDeclarations() error {
