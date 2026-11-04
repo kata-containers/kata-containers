@@ -143,6 +143,10 @@ var (
 	localDirOptions                  = []string{"mode=0777"}
 	maxHostnameLen                   = 64
 	GuestDNSFile                     = "/etc/resolv.conf"
+	// machineIDUnwritableStatus is the exit status the machine-id rewrite
+	// command reports when /etc is not writable (read-only rootfs). The
+	// runtime degrades that case to a warning instead of failing restore.
+	machineIDUnwritableStatus int32 = 42
 )
 
 const (
@@ -583,6 +587,16 @@ func cmdToKataProcess(cmd types.Cmd) (process *grpc.Process, err error) {
 		NoNewPrivileges: cmd.NoNewPrivileges,
 	}
 
+	if cmd.Capabilities != nil {
+		process.Capabilities = &grpc.LinuxCapabilities{
+			Bounding:    cmd.Capabilities.Bounding,
+			Effective:   cmd.Capabilities.Effective,
+			Inheritable: cmd.Capabilities.Inheritable,
+			Permitted:   cmd.Capabilities.Permitted,
+			Ambient:     cmd.Capabilities.Ambient,
+		}
+	}
+
 	return process, nil
 }
 
@@ -875,18 +889,41 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 			User: "0:0",
 			Args: []string{"hostname", hostname},
 			Envs: envs,
+			// rustjail inherits the container init spec's capabilities when
+			// the exec request carries none; a default CRI workload set has
+			// no CAP_SYS_ADMIN, and sethostname(2) would fail with EPERM
+			// (run-6 rerun evidence). Request it explicitly instead.
+			Capabilities: &specs.LinuxCapabilities{
+				Bounding:    []string{"CAP_SYS_ADMIN"},
+				Effective:   []string{"CAP_SYS_ADMIN"},
+				Permitted:   []string{"CAP_SYS_ADMIN"},
+				Inheritable: []string{},
+				Ambient:     []string{},
+			},
 		},
 		{
 			// /etc/machine-id feeds DHCP client identifiers and systemd
 			// instance seeding; write-then-truncate keeps it a plain file
-			// even if the source snapshot left a symlink.
+			// even if the source snapshot left a symlink. On a read-only
+			// rootfs the write cannot succeed; the command reports exit 42
+			// so restore degrades to a warning instead of failing.
 			User: "0:0",
-			Args: []string{"sh", "-c", fmt.Sprintf("rm -f /etc/machine-id && printf %%s '%s' > /etc/machine-id", machineID)},
+			Args: []string{"sh", "-c", fmt.Sprintf("rm -f /etc/machine-id && printf %%s '%s' > /etc/machine-id; [ ! -w /etc ] && [ ! -e /etc/machine-id ] && exit %d || true", machineID, machineIDUnwritableStatus)},
 			Envs: envs,
 		},
 	}
 
-	for _, cmd := range commands {
+	// The snapshot's guest RAM carries the source's kernel netdev state: a
+	// restored eth0 still holds the source's IP/MAC, so every instance
+	// restored from one template announces the source's identity on the
+	// network (gate-5 evidence: two concurrent restores + the source all
+	// announced 10.250.0.5 / fa:b0:00:a6:1e:46). Retarget each in-guest link
+	// to THIS sandbox's endpoint identity — the same source of truth
+	// fcAddNetDevice uses for the host side (HardwareAddr = tap MAC = guest
+	// MAC; Properties().Addrs = the pod's IPs).
+	commands = append(commands, networkIdentityCommands(sandbox)...)
+
+	for i, cmd := range commands {
 		process, err := sandbox.agent.exec(ctx, sandbox, target, cmd)
 		if err != nil {
 			return fmt.Errorf("identity rewrite exec %q failed: %w", cmd.Args[0], err)
@@ -896,6 +933,13 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 			return fmt.Errorf("identity rewrite wait %q failed: %w", cmd.Args[0], err)
 		}
 		if status != 0 {
+			if i == 1 && status == machineIDUnwritableStatus {
+				k.Logger().WithFields(logrus.Fields{
+					"sandbox": sandbox.id,
+					"status":  status,
+				}).Warn("machine-id rewrite skipped: /etc not writable in restored guest")
+				continue
+			}
 			return fmt.Errorf("identity rewrite %q exited with status %d", strings.Join(cmd.Args, " "), status)
 		}
 	}
@@ -906,6 +950,63 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 		"machineID": machineID,
 	}).Info("restored guest personalized")
 	return nil
+}
+
+// networkIdentityCommands builds one guest-side exec per sandbox endpoint
+// that retargets the restored link to this instance's identity: MAC from the
+// endpoint's HardwareAddr (the tap MAC the hypervisor already configured as
+// the guest MAC), addresses from Properties().Addrs (the pod IPs assigned by
+// the network plugin). Endpoints carrying no usable identity are skipped —
+// rewriting them would only wipe whatever the guest already has.
+func networkIdentityCommands(sandbox *Sandbox) []types.Cmd {
+	envs := []types.EnvVar{{Var: "PATH", Value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}}
+
+	if sandbox.network == nil {
+		return nil
+	}
+	var cmds []types.Cmd
+	for _, endpoint := range sandbox.network.Endpoints() {
+		name := endpoint.Name()
+		mac := strings.ToLower(strings.TrimSpace(endpoint.HardwareAddr()))
+		var addrs []string
+		for _, a := range endpoint.Properties().Addrs {
+			if a.IPNet == nil || a.IPNet.IP == nil || a.IPNet.IP.IsLoopback() {
+				continue
+			}
+			addrs = append(addrs, a.IPNet.String())
+		}
+		if name == "" || mac == "" || len(addrs) == 0 {
+			sandbox.Logger().WithFields(logrus.Fields{
+				"endpoint": name,
+				"mac":      mac,
+				"addrs":    len(addrs),
+			}).Warn("restored guest network identity rewrite skipped: endpoint has no identity")
+			continue
+		}
+		script := fmt.Sprintf(
+			"ip link set dev %s down && "+
+				"ip link set dev %s address %s && "+
+				"ip addr flush dev %s && "+
+				"ip link set dev %s up",
+			name, name, mac, name, name)
+		for _, a := range addrs {
+			script += " && ip addr add " + a + " dev " + name
+		}
+		cmds = append(cmds, types.Cmd{
+			User: "0:0",
+			Args: []string{"sh", "-c", script},
+			Envs: envs,
+			// CAP_NET_ADMIN + CAP_NET_RAW govern link/address changes.
+			Capabilities: &specs.LinuxCapabilities{
+				Bounding:    []string{"CAP_NET_ADMIN", "CAP_NET_RAW"},
+				Effective:   []string{"CAP_NET_ADMIN", "CAP_NET_RAW"},
+				Permitted:   []string{"CAP_NET_ADMIN", "CAP_NET_RAW"},
+				Inheritable: []string{},
+				Ambient:     []string{},
+			},
+		})
+	}
+	return cmds
 }
 
 func (k *kataAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {
@@ -2366,7 +2467,15 @@ func (k *kataAgent) resumeContainer(ctx context.Context, sandbox *Sandbox, c Con
 		ContainerId: c.agentContainerID(),
 	}
 
+	// Unlike long-lived stream requests, Resume must not retry indefinitely
+	// while the shim holds its service lock. Heal at most one transport reset.
+	gen := k.clientGen.Load()
 	_, err := k.sendReq(ctx, req)
+	if isConnResetErr(err) {
+		if reconnectErr := k.reconnectAtGen(ctx, gen); reconnectErr == nil {
+			_, err = k.sendReq(ctx, req)
+		}
+	}
 	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
 		return grpcStatus.Errorf(codes.DeadlineExceeded, "ResumeContainerRequest timed out")
 	}

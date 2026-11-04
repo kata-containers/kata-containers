@@ -204,6 +204,29 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		shimLog.WithError(err).WithField("container", r.ID).Error("restore checkpoint metadata rejected")
 		return nil, err
 	}
+	// A workload restore reaching its own shim with CRI pod-container
+	// annotations is the legacy direct-CRI protocol (historically ea60b32f6c):
+	// the checkpoint VM itself carries the workload, so create a standalone
+	// single-container VM restore instead of adopting into a sandbox that was
+	// never restored. Checkpoint() embeds RestoreSource identity in every
+	// PodContainer checkpoint (the same export serves both protocols), so the
+	// dispatch must DISCARD it: standalone restore adopts nothing to validate,
+	// and the host task binds via config.dump id. Inside a sandbox shim
+	// (phase two) the request keeps its adoption dispatch and its source.
+	if containerType == virtcontainers.PodContainer && restore != nil && s.sandbox == nil {
+		if restore.source != nil {
+			shimLog.WithFields(logrus.Fields{
+				"container": r.ID,
+				"phase":     "create",
+			}).Info("discarding two-phase source identity from standalone VM restore dispatch")
+			restore.source = nil
+		}
+		shimLog.WithFields(logrus.Fields{
+			"container": r.ID,
+			"phase":     "create",
+		}).Info("legacy direct-CRI workload restore dispatched as standalone VM restore")
+		containerType = virtcontainers.SingleContainer
+	}
 	if restore != nil {
 		if containerType != virtcontainers.SingleContainer && restore.source == nil {
 			return nil, fmt.Errorf("missing source identity for CRI VM restore")

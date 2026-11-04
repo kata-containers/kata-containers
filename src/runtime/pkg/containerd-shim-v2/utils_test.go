@@ -114,9 +114,40 @@ func TestIsVMRestoreSpec(t *testing.T) {
 }
 
 func TestPodContainersAlwaysRouteToSandboxShim(t *testing.T) {
-	assert.True(t, shouldRouteToSandbox(vc.PodContainer))
-	assert.False(t, shouldRouteToSandbox(vc.PodSandbox))
-	assert.False(t, shouldRouteToSandbox(vc.SingleContainer))
+	assert.True(t, shouldRouteToSandbox(vc.PodContainer, specs.Spec{}))
+	assert.False(t, shouldRouteToSandbox(vc.PodSandbox, specs.Spec{}))
+	assert.False(t, shouldRouteToSandbox(vc.SingleContainer, specs.Spec{}))
+}
+
+// Run-5 evidence (21-rerun2-routing-proof.json): containerd routes a legacy
+// VM checkpoint restore task to a fresh shim by clearing opts.SandboxID, but
+// the shim binary's own StartShim->getAddress re-routed the pod-container spec
+// back to the sandbox socket, handing the task to the sandbox shim, whose cold
+// VM can never satisfy ValidateRestoreSource. The VM-restore marker on the
+// spec means the task is a standalone VM restore regardless of its CRI
+// container-type annotation; it must not join a sandbox socket.
+func TestVMRestoreMarkerSuppressesSandboxRouting(t *testing.T) {
+	marked := specs.Spec{Annotations: map[string]string{restoreIntentAnnotation: "true"}}
+	assert.False(t, shouldRouteToSandbox(vc.PodContainer, marked))
+	// Only the exact marker value means a VM restore; anything else keeps
+	// ordinary pod-container routing to the sandbox shim.
+	assert.True(t, shouldRouteToSandbox(vc.PodContainer, specs.Spec{Annotations: map[string]string{restoreIntentAnnotation: "false"}}))
+}
+
+// A trusted two-phase workload restore (containerd WithTrustedVMRestore) carries
+// io.containerd.restore.phase=workload on its spec, set by CRI after the sandbox
+// admitted the manifest digest. It runs INSIDE the restored sandbox's shim: the
+// phase-1 VM already holds the workload, and the create dispatch must adopt it.
+// Only the legacy direct-CRI restore (no phase marker) runs standalone.
+func TestTrustedPhaseTwoWorkloadRoutesToSandboxShim(t *testing.T) {
+	trusted := specs.Spec{Annotations: map[string]string{
+		restoreIntentAnnotation:  "true",
+		restorePhaseAnnotation:   "workload",
+	}}
+	assert.True(t, shouldRouteToSandbox(vc.PodContainer, trusted))
+	// A phase marker on a non-restore spec is meaningless for routing.
+	phaseOnly := specs.Spec{Annotations: map[string]string{restorePhaseAnnotation: "workload"}}
+	assert.True(t, shouldRouteToSandbox(vc.PodContainer, phaseOnly))
 }
 
 func TestNoNeedForOutput(t *testing.T) {

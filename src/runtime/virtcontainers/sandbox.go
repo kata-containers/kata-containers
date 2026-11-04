@@ -1996,6 +1996,16 @@ func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.C
 			}
 			c.state.State = types.StateRunning
 		}
+	} else if source := s.config.RestoreConfig.Source; source != nil {
+		// The deferred path still must thaw the frozen-in-snapshot workload:
+		// the stub containers carry the INFRA guest ID (restoreContainerStates),
+		// so locate the paused guest container by the workload declaration and
+		// resume it directly. Personalization execs below join its cgroup and
+		// block on the startup handshake while it stays FROZEN.
+		workload := Container{guestID: source.Workload.GuestID}
+		if err := s.agent.resumeContainer(ctx, s, workload); err != nil {
+			return fmt.Errorf("restore frozen source workload resume failed: %w", err)
+		}
 	}
 
 	// ctr pauses the guest container before checkpointing. Thaw it before
