@@ -11,6 +11,7 @@ import (
 	"context"
 	b64 "encoding/base64"
 	"encoding/hex"
+	stderrors "errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -64,17 +65,21 @@ func resolveRootDirWithBase(base string) string {
 	if base == "" {
 		base = defaultKubernetesRootDir
 	}
-	rootDir, err := os.Readlink(base)
+	rootDir, err := filepath.EvalSymlinks(base)
 	if err != nil {
-		return base
-	}
-	if !filepath.IsAbs(rootDir) {
-		rootDir, err = filepath.Abs(filepath.Join(filepath.Dir(base), rootDir))
-		if err != nil {
-			return base
-		}
+		return filepath.Clean(base)
 	}
 	return rootDir
+}
+
+// resolveWatchPath normalizes parent aliases for matching only. Keep the last
+// component intact: ..data is a symlink and REMOVE events name deleted paths.
+func resolveWatchPath(path string) string {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return path
+	}
+	return filepath.Join(parent, filepath.Base(path))
 }
 
 type FilesystemShare struct {
@@ -96,6 +101,10 @@ type FilesystemShare struct {
 	watcherDoneChannel   chan bool
 	sync.Mutex
 	prepared bool
+
+	vsockFSMu       sync.Mutex
+	vsockFSNextPort uint32
+	vsockFSExports  map[string]map[string]*vsockFSExport
 }
 
 func NewFilesystemShare(s *Sandbox) (*FilesystemShare, error) {
@@ -260,7 +269,9 @@ func (f *FilesystemShare) Prepare(ctx context.Context) error {
 	return nil
 }
 
-func (f *FilesystemShare) Cleanup(ctx context.Context) error {
+func (f *FilesystemShare) Cleanup(ctx context.Context) (retErr error) {
+	exportErr := f.cleanupVsockFS(ctx)
+	defer func() { retErr = stderrors.Join(retErr, exportErr) }()
 	var err error
 
 	f.Lock()
@@ -270,7 +281,7 @@ func (f *FilesystemShare) Cleanup(ctx context.Context) error {
 	// and without modifying the filesystem state after the first call.
 	if !f.prepared {
 		f.Logger().Warn("Calling Cleanup() on an already cleaned up filesystem")
-		return nil
+		return f.cleanupRecoveredVsockFS()
 	}
 
 	// Toggle prepared to false if everything went fine.
@@ -325,6 +336,9 @@ func (f *FilesystemShare) ShareFile(ctx context.Context, c *Container, m *Mount)
 	mustCopyEmptyDir := !caps.IsFsSharingSupported() && IsDiskEmptyDir(m.Source)
 
 	filename := shareFileName(c.id, m.Source, m.Destination, randHex, mustCopyEmptyDir)
+	if shared, selected, err := f.shareVsockFS(ctx, c, m, filename); selected || err != nil {
+		return shared, err
+	}
 	var guestPath string
 
 	// copy file to container's rootfs if filesystem sharing is not supported, otherwise
@@ -381,14 +395,15 @@ func (f *FilesystemShare) ShareFile(ctx context.Context, c *Container, m *Mount)
 				return err
 			}
 
-			if f.configVolRegex.MatchString(srcPath) {
+			watchPath := resolveWatchPath(srcPath)
+			if f.configVolRegex.MatchString(watchPath) {
 				// fsNotify doesn't add watcher recursively.
 				// So we need to add the watcher for directories under kubernetes.io~configmap, kubernetes.io~secret,
 				// kubernetes.io~downward-api and kubernetes.io~projected
 
 				// Add watcher only to the timestamped directory containing secrets to prevent
 				// multiple events received from also watching the parent directory.
-				if info.Mode().IsDir() && f.timestampDirRegex.MatchString(srcPath) {
+				if info.Mode().IsDir() && f.timestampDirRegex.MatchString(watchPath) {
 					// The cm dir is of the form /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~configmap/foo/{..data, key1, key2,...}
 					// The secret dir is of the form /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~secret/foo/{..data, key1, key2,...}
 					// The projected dir is of the form /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~projected/foo/{..data, key1, key2,...}
@@ -926,7 +941,7 @@ func (f *FilesystemShare) StartFileEventWatcher(ctx context.Context) error {
 
 				source := event.Name
 				f.Logger().Infof("StartFileEventWatcher: source for the event: %s", source)
-				if f.timestampDirRegex.FindString(source) != "" {
+				if f.timestampDirRegex.MatchString(resolveWatchPath(source)) {
 					// This block will be entered when the timestamped directory is removed.
 					// This also indicates that foo/..data contains the updated info
 

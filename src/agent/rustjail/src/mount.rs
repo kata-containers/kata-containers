@@ -807,7 +807,13 @@ fn mount_from(
 
     let mount_source = m.source().as_ref().unwrap().display().to_string();
     let src = if mount_typ == "bind" {
-        let src = fs::canonicalize(&mount_source)?;
+        let src = fs::canonicalize(&mount_source).with_context(|| {
+            format!(
+                "canonicalize bind mount source {} for destination {}",
+                mount_source,
+                m.destination().display()
+            )
+        })?;
         let dir = if src.is_dir() {
             Path::new(&dest)
         } else {
@@ -1652,6 +1658,30 @@ mod tests {
     }
 
     #[test]
+    fn test_bind_mount_missing_source_reports_paths() {
+        let root = tempdir().unwrap();
+        let source = root.path().join("missing-export");
+        let mut mount = oci::Mount::default();
+        mount.set_destination("/shared".into());
+        mount.set_typ(Some("bind".into()));
+        mount.set_source(Some(source.clone()));
+        mount.set_options(Some(vec![]));
+        let error = mount_from(
+            -1,
+            &mount,
+            root.path().to_str().unwrap(),
+            MsFlags::MS_BIND,
+            "",
+            "",
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(source.to_str().unwrap()), "{}", message);
+        assert!(message.contains("/shared"), "{}", message);
+        assert!(message.contains("No such file or directory"), "{}", message);
+    }
+
+    #[test]
     fn test_mount_from() {
         #[derive(Debug)]
         #[allow(dead_code)]
@@ -1747,7 +1777,7 @@ mod tests {
             } else {
                 assert!(result.is_err(), "{}", msg);
 
-                let error_msg = format!("{}", result.unwrap_err());
+                let error_msg = format!("{:#}", result.unwrap_err());
                 assert!(error_msg.contains(d.error_contains), "{}", msg);
             }
         }

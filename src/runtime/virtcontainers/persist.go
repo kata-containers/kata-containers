@@ -197,6 +197,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		DisableGuestSeccomp: sconfig.DisableGuestSeccomp,
 		EnableVCPUsPinning:  sconfig.EnableVCPUsPinning,
 		GuestSeLinuxLabel:   sconfig.GuestSeLinuxLabel,
+		KubeletRootDir:      sconfig.KubeletRootDir,
 	}
 
 	ss.Config.SandboxBindMounts = append(ss.Config.SandboxBindMounts, sconfig.SandboxBindMounts...)
@@ -234,6 +235,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		EntropySource:                 sconfig.HypervisorConfig.EntropySource,
 		EntropySourceList:             sconfig.HypervisorConfig.EntropySourceList,
 		SharedFS:                      sconfig.HypervisorConfig.SharedFS,
+		VsockFSDaemon:                 sconfig.HypervisorConfig.VsockFSDaemon,
 		VirtioFSDaemon:                sconfig.HypervisorConfig.VirtioFSDaemon,
 		VirtioFSDaemonList:            sconfig.HypervisorConfig.VirtioFSDaemonList,
 		VirtioFSCache:                 sconfig.HypervisorConfig.VirtioFSCache,
@@ -445,6 +447,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		DisableGuestSeccomp: savedConf.DisableGuestSeccomp,
 		EnableVCPUsPinning:  savedConf.EnableVCPUsPinning,
 		GuestSeLinuxLabel:   savedConf.GuestSeLinuxLabel,
+		KubeletRootDir:      savedConf.KubeletRootDir,
 	}
 	sconfig.SandboxBindMounts = append(sconfig.SandboxBindMounts, savedConf.SandboxBindMounts...)
 
@@ -482,6 +485,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		EntropySource:                 hconf.EntropySource,
 		EntropySourceList:             hconf.EntropySourceList,
 		SharedFS:                      hconf.SharedFS,
+		VsockFSDaemon:                 hconf.VsockFSDaemon,
 		VirtioFSDaemon:                hconf.VirtioFSDaemon,
 		VirtioFSDaemonList:            hconf.VirtioFSDaemonList,
 		VirtioFSCache:                 hconf.VirtioFSCache,

@@ -1910,6 +1910,9 @@ func (s *Sandbox) startRestoreTarget(ctx context.Context, prestartHookFunc func(
 }
 
 func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.Context) error) (err error) {
+	if err := s.checkVsockFSSnapshot(); err != nil {
+		return err
+	}
 	if s.config.RestoreConfig == nil {
 		return fmt.Errorf("missing restore configuration")
 	}
@@ -2582,8 +2585,19 @@ func (s *Sandbox) ResumeContainer(ctx context.Context, containerID string) error
 	return nil
 }
 
+func (s *Sandbox) checkVsockFSSnapshot() error {
+	if s.config != nil && s.config.HypervisorType == FirecrackerHypervisor &&
+		s.config.HypervisorConfig.VsockFSDaemon != "" {
+		return fmt.Errorf("snapshot is not supported with vsock filesystem sharing")
+	}
+	return nil
+}
+
 // PauseVM pauses the sandbox VM for a hypervisor snapshot.
 func (s *Sandbox) PauseVM(ctx context.Context) error {
+	if err := s.checkVsockFSSnapshot(); err != nil {
+		return err
+	}
 	return s.hypervisor.PauseVM(ctx)
 }
 
@@ -2607,6 +2621,9 @@ func (s *Sandbox) ensureCheckpointSnapshotPaths() {
 
 // SaveVM saves the sandbox VM snapshot through the configured hypervisor.
 func (s *Sandbox) SaveVM() error {
+	if err := s.checkVsockFSSnapshot(); err != nil {
+		return err
+	}
 	s.ensureCheckpointSnapshotPaths()
 	if s != nil && s.config != nil {
 		if err := s.hypervisor.setConfig(&s.config.HypervisorConfig); err != nil {

@@ -40,6 +40,33 @@ func TestHypervisorConfigCPUTemplatePersistenceMapping(t *testing.T) {
 	assert.Equal(t, cpuTemplate, loaded.CPUTemplate)
 }
 
+func TestVsockFSConfigPersistence(t *testing.T) {
+	id := "vsockfs-" + t.Name()
+	sandbox := Sandbox{config: &SandboxConfig{
+		KubeletRootDir: "/custom/kubelet",
+		HypervisorConfig: HypervisorConfig{
+			VsockFSDaemon: "/opt/kata/diod",
+		},
+	}}
+	var state persistapi.SandboxState
+	sandbox.dumpConfig(&state)
+	state.SandboxContainer = id
+	store, err := persist.GetDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Destroy(id)
+	if err := store.ToDisk(state, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadSandboxConfig(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "/opt/kata/diod", loaded.HypervisorConfig.VsockFSDaemon)
+	assert.Equal(t, "/custom/kubelet", loaded.KubeletRootDir)
+}
+
 func TestSandboxRestore(t *testing.T) {
 	var err error
 	assert := assert.New(t)

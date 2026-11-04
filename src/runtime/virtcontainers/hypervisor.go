@@ -576,6 +576,9 @@ type HypervisorConfig struct {
 	// Path for filesystem sharing
 	SharedPath string
 
+	// Firecracker directory exports over hybrid-vsock; an empty daemon disables sharing.
+	VsockFSDaemon string
+
 	// VirtioFSDaemon is the virtio-fs vhost-user daemon path
 	VirtioFSDaemon string
 

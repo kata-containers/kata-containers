@@ -522,6 +522,7 @@ func (c *Container) mountSharedDirMounts(ctx context.Context, sharedDirMounts, i
 			ignoredMounts[m.Source] = Mount{Source: m.Source}
 			continue
 		}
+		storages = append(storages, sharedFile.volumeStorages...)
 		sharedDirMount := Mount{
 			Source:      sharedFile.guestPath,
 			Destination: m.Destination,
@@ -572,10 +573,20 @@ func (c *Container) mountSharedDirMounts(ctx context.Context, sharedDirMounts, i
 	return storages, nil
 }
 
-func (c *Container) unmountHostMounts(ctx context.Context) error {
+func (c *Container) unmountHostMounts(ctx context.Context) (retErr error) {
 	span, ctx := katatrace.Trace(ctx, c.Logger(), "unmountHostMounts", containerTracingTags, map[string]string{"container_id": c.id})
 	defer span.End()
 
+	if sharer, ok := c.sandbox.fsShare.(interface {
+		UnshareContainer(context.Context, string) error
+	}); ok {
+		defer func() {
+			if err := sharer.UnshareContainer(ctx, c.id); err != nil {
+				c.Logger().WithError(err).Warn("failed to stop vsock fs exports")
+				retErr = errors.Join(retErr, err)
+			}
+		}()
+	}
 	unmountFunc := func(m Mount) (err error) {
 		span, _ := katatrace.Trace(ctx, c.Logger(), "unmount", containerTracingTags, map[string]string{"container_id": c.id, "host-path": m.HostPath})
 		defer func() {

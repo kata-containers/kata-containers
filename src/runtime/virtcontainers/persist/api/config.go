@@ -71,6 +71,8 @@ type HypervisorConfig struct {
 	//   - virtio-fs
 	SharedFS string
 
+	VsockFSDaemon string
+
 	// VirtioFSDaemon is the virtio-fs vhost-user daemon path
 	VirtioFSDaemon string
 
@@ -275,6 +277,9 @@ type SandboxConfig struct {
 
 	// SandboxBindMounts - list of paths to mount into guest
 	SandboxBindMounts []string
+
+	// KubeletRootDir preserves system-volume exclusion after shim reconstruction.
+	KubeletRootDir string
 
 	// Experimental enables experimental features
 	Experimental []string

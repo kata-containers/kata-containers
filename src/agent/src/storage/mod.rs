@@ -46,6 +46,7 @@ mod ephemeral_handler;
 mod fs_handler;
 mod image_pull_handler;
 mod local_handler;
+mod vsock_fs_handler;
 pub mod multi_layer_erofs;
 
 const RW_MASK: u32 = 0o660;
@@ -196,6 +197,7 @@ lazy_static! {
             Arc::new(OverlayfsHandler {}),
             Arc::new(ScsiHandler {}),
             Arc::new(VirtioFsHandler {}),
+            Arc::new(vsock_fs_handler::VsockFsHandler),
             Arc::new(BindWatcherHandler {}),
             #[cfg(target_arch = "s390x")]
             Arc::new(self::block_handler::VirtioBlkCcwHandler {}),
