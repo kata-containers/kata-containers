@@ -72,6 +72,28 @@ func TestKataAgentConnect(t *testing.T) {
 	assert.NotNil(k.client)
 }
 
+func TestWaitProcessRequestUsesGuestContainerIdentity(t *testing.T) {
+	container := &Container{id: "new-task-id", guestID: "checkpoint-container-id"}
+
+	req := waitProcessRequest(container, "checkpoint-container-id")
+
+	assert.Equal(t, "checkpoint-container-id", req.ContainerId)
+	assert.Equal(t, "checkpoint-container-id", req.ExecId)
+}
+
+func TestRestoredContainerUsesGuestProcessTokenForStopWait(t *testing.T) {
+	container := &Container{
+		id:      "new-task-id",
+		guestID: "checkpoint-container-id",
+		process: Process{Token: "checkpoint-container-id"},
+	}
+
+	req := waitProcessRequest(container, container.process.Token)
+
+	assert.Equal(t, "checkpoint-container-id", req.ContainerId)
+	assert.Equal(t, "checkpoint-container-id", req.ExecId)
+}
+
 func TestKataAgentDisconnect(t *testing.T) {
 	assert := assert.New(t)
 

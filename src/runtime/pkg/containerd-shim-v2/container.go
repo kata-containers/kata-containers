@@ -20,31 +20,35 @@ import (
 )
 
 type container struct {
-	s           *service
-	ttyio       *ttyIO
-	spec        *specs.Spec
-	exitTime    time.Time
-	execsMu     sync.RWMutex
-	execs       map[string]*exec
-	exitIOch    chan struct{}
-	stdinPipe   io.WriteCloser
-	stdinCloser chan struct{}
-	exitCh      chan uint32
-	id          string
-	stdin       string
-	stdout      string
-	stderr      string
-	bundle      string
-	cType       vc.ContainerType
-	exit        uint32
-	status      task.Status
-	terminal    bool
-	mounted     bool
+	s              *service
+	ttyio          *ttyIO
+	spec           *specs.Spec
+	exitTime       time.Time
+	execsMu        sync.RWMutex
+	execs          map[string]*exec
+	exitIOch       chan struct{}
+	stdinPipe      io.WriteCloser
+	stdinCloser    chan struct{}
+	exitCh         chan uint32
+	id             string
+	stdin          string
+	stdout         string
+	stderr         string
+	bundle         string
+	cType          vc.ContainerType
+	exit           uint32
+	status         task.Status
+	terminal       bool
+	mounted        bool
+	restored       bool
+	guestProcessID string
+}
 
-	// teardownMu is held by wait() from publishing the exit of the init
-	// process until StopContainer has finished, and taken by Delete, so
-	// Delete never acts on a container that is still being stopped.
-	teardownMu sync.Mutex
+func (c *container) initProcessID() string {
+	if c.guestProcessID != "" {
+		return c.guestProcessID
+	}
+	return c.id
 }
 
 func newContainer(s *service, r *taskAPI.CreateTaskRequest, containerType vc.ContainerType, spec *specs.Spec, mounted bool) (*container, error) {

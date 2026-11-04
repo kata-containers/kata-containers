@@ -7,6 +7,7 @@ package virtcontainers
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 
 	deviceApi "github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
@@ -60,6 +61,9 @@ func createSandboxFromConfig(ctx context.Context, sandboxConfig SandboxConfig, f
 	// Create the sandbox.
 	s, err := createSandbox(ctx, sandboxConfig, factory)
 	if err != nil {
+		if sandboxConfig.RestoreConfig != nil {
+			return nil, fmt.Errorf("restore sandbox initialization failed: %w", err)
+		}
 		return nil, err
 	}
 
@@ -80,12 +84,25 @@ func createSandboxFromConfig(ctx context.Context, sandboxConfig SandboxConfig, f
 
 	// Create the sandbox network
 	if err = s.createNetwork(ctx); err != nil {
+		if s.config.RestoreConfig != nil {
+			return nil, fmt.Errorf("restore sandbox network setup failed: %w", err)
+		}
 		return nil, err
 	}
 
 	// Set the sandbox host cgroups.
 	if err := s.setupResourceController(); err != nil {
+		if s.config.RestoreConfig != nil {
+			return nil, fmt.Errorf("restore sandbox resource controller setup failed: %w", err)
+		}
 		return nil, err
+	}
+
+	if s.config.RestoreConfig != nil {
+		if err = s.restoreVM(ctx, prestartHookFunc); err != nil {
+			return nil, fmt.Errorf("restore VM failed: %w", err)
+		}
+		return s, nil
 	}
 
 	// Start the VM

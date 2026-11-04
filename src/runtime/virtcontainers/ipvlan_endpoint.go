@@ -29,7 +29,7 @@ type IPVlanEndpoint struct {
 	TxRateLimiter      bool
 }
 
-func createIPVlanNetworkEndpoint(idx int, ifName string) (*IPVlanEndpoint, error) {
+func createIPVlanNetworkEndpoint(idx int, ifName, networkID string) (*IPVlanEndpoint, error) {
 	if idx < 0 {
 		return &IPVlanEndpoint{}, fmt.Errorf("invalid network endpoint index: %d", idx)
 	}
@@ -37,7 +37,7 @@ func createIPVlanNetworkEndpoint(idx int, ifName string) (*IPVlanEndpoint, error
 	// Use tc filtering for ipvlan, since the other inter networking models will
 	// not work for ipvlan.
 	interworkingModel := NetXConnectTCFilterModel
-	netPair, err := createNetworkInterfacePair(idx, ifName, interworkingModel)
+	netPair, err := createNetworkInterfacePair(idx, ifName, networkID, interworkingModel)
 	if err != nil {
 		return nil, err
 	}

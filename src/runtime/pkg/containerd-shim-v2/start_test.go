@@ -11,7 +11,8 @@ import (
 	"testing"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
-	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/api/types/task"
+	"github.com/containerd/containerd/namespaces"
 
 	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
 	vcAnnotations "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/annotations"
@@ -69,6 +70,38 @@ func TestStartStartSandboxSuccess(t *testing.T) {
 	ctx := namespaces.WithNamespace(context.Background(), "UnitTest")
 	_, err = s.Start(ctx, reqStart)
 	assert.NoError(err)
+}
+
+func TestRestoreStartSkipsSecondSandboxStart(t *testing.T) {
+	assert := assert.New(t)
+
+	s := &service{containers: make(map[string]*container)}
+	normal, err := newContainer(s, &taskAPI.CreateTaskRequest{ID: testSandboxID}, vc.PodSandbox, nil, false)
+	assert.NoError(err)
+	assert.True(shouldStartSandbox(normal))
+
+	restored, err := newContainer(s, &taskAPI.CreateTaskRequest{ID: testSandboxID}, vc.PodSandbox, nil, false)
+	assert.NoError(err)
+	restored.restored = true
+	assert.False(shouldStartSandbox(restored))
+}
+
+func TestRestoreDuplicateStartIsIdempotent(t *testing.T) {
+	assert := assert.New(t)
+	s := &service{
+		id:         testSandboxID,
+		containers: make(map[string]*container),
+	}
+	restored, err := newContainer(s, &taskAPI.CreateTaskRequest{ID: testSandboxID}, vc.PodSandbox, nil, false)
+	assert.NoError(err)
+	restored.restored = true
+	restored.status = task.Status_RUNNING
+	s.containers[testSandboxID] = restored
+
+	response, err := s.Start(context.Background(), &taskAPI.StartRequest{ID: testSandboxID})
+	assert.NoError(err)
+	assert.NotNil(response)
+	assert.Equal(uint32(0), response.Pid)
 }
 
 func TestStartMissingAnnotation(t *testing.T) {

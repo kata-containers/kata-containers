@@ -29,12 +29,12 @@ type MacvlanEndpoint struct {
 	TxRateLimiter      bool
 }
 
-func createMacvlanNetworkEndpoint(idx int, ifName string, interworkingModel NetInterworkingModel) (*MacvlanEndpoint, error) {
+func createMacvlanNetworkEndpoint(idx int, ifName, networkID string, interworkingModel NetInterworkingModel) (*MacvlanEndpoint, error) {
 	if idx < 0 {
 		return &MacvlanEndpoint{}, fmt.Errorf("invalid network endpoint index: %d", idx)
 	}
 
-	netPair, err := createNetworkInterfacePair(idx, ifName, interworkingModel)
+	netPair, err := createNetworkInterfacePair(idx, ifName, networkID, interworkingModel)
 	if err != nil {
 		return nil, err
 	}

@@ -21,6 +21,29 @@ func TestNewContainer(t *testing.T) {
 	assert.Error(err)
 }
 
+func TestContainerInitProcessID(t *testing.T) {
+	c := &container{id: "new-task-id"}
+	assert.Equal(t, "new-task-id", c.initProcessID())
+
+	c.guestProcessID = "checkpoint-container-id"
+	assert.Equal(t, "checkpoint-container-id", c.initProcessID())
+}
+
+func TestTaskContainerIDForGuestID(t *testing.T) {
+	const (
+		taskID  = "restore-task-id"
+		guestID = "checkpoint-container-id"
+	)
+
+	s := &service{containers: map[string]*container{
+		taskID: {id: taskID, guestProcessID: guestID},
+	}}
+
+	assert.Equal(t, taskID, taskContainerIDForGuestID(s, guestID))
+	assert.Equal(t, taskID, taskContainerIDForGuestID(s, taskID))
+	assert.Equal(t, "unknown-id", taskContainerIDForGuestID(s, "unknown-id"))
+}
+
 func TestGetExec(t *testing.T) {
 	assert := assert.New(t)
 

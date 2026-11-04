@@ -39,6 +39,7 @@ type Sandbox struct {
 	StartFunc                func() error
 	StopFunc                 func(force bool) error
 	PauseFunc                func() error
+	SaveFunc                 func() error
 	ResumeFunc               func() error
 	DeleteFunc               func() error
 	CreateContainerFunc      func(conf vc.ContainerConfig) (vc.VCContainer, error)

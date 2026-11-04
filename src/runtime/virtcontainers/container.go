@@ -356,6 +356,10 @@ type Container struct {
 
 	process Process
 
+	// guestID is the kata-agent container ID. During VM restore it remains the
+	// checkpoint ID while id is the new containerd task ID.
+	guestID string
+
 	rootFs RootFs
 
 	systemMountsInfo SystemMountsInfo
@@ -363,6 +367,16 @@ type Container struct {
 
 // ID returns the container identifier string.
 func (c *Container) ID() string {
+	return c.id
+}
+
+// agentContainerID returns the identity understood by the kata-agent. A VM
+// restore may receive a new containerd task ID while the restored agent keeps
+// the container ID captured in the VM snapshot.
+func (c *Container) agentContainerID() string {
+	if c.guestID != "" {
+		return c.guestID
+	}
 	return c.id
 }
 
@@ -1591,6 +1605,10 @@ func (c *Container) start(ctx context.Context) error {
 		return err
 	}
 
+	if c.state.State == types.StateRunning {
+		return nil
+	}
+
 	if c.state.State != types.StateReady &&
 		c.state.State != types.StateStopped {
 		return fmt.Errorf("Container not ready or stopped, impossible to start")
@@ -1644,13 +1662,13 @@ func (c *Container) stop(ctx context.Context, force bool) error {
 	// wait the process here to make sure the process has exited before to
 	// issue stopContainer, otherwise the RemoveContainerRequest in it will
 	// get failed if the process hasn't exited.
-	c.sandbox.agent.waitProcess(ctx, c, c.id)
+	c.sandbox.agent.waitProcess(ctx, c, c.process.Token)
 
 	if c.sandbox.config.HypervisorConfig.SharedFS == config.NoSharedFS &&
 		c.config.Annotations["io.kubernetes.container.terminationMessagePolicy"] == "File" {
 		terminationMessagePath := c.config.Annotations["io.kubernetes.container.terminationMessagePath"]
 		if terminationMessagePath != "" {
-			data, err := c.sandbox.agent.getDiagnosticData(ctx, "termination_log", c.id)
+			data, err := c.sandbox.agent.getDiagnosticData(ctx, "termination_log", c.agentContainerID())
 			if err != nil {
 				c.Logger().WithError(err).Warn("Failed to get termination message from guest")
 			} else if data != "" {
@@ -1743,8 +1761,11 @@ func (c *Container) enter(ctx context.Context, cmd types.Cmd) (*Process, error) 
 }
 
 func (c *Container) wait(ctx context.Context, processID string) (int32, error) {
+	// Pausing execution is not process termination. The outer checkpoint owner
+	// may still hold the guest frozen after the VM transport has resumed.
 	if c.state.State != types.StateReady &&
-		c.state.State != types.StateRunning {
+		c.state.State != types.StateRunning &&
+		c.state.State != types.StatePaused {
 		return 0, fmt.Errorf("Container not ready or running, " +
 			"impossible to wait")
 	}

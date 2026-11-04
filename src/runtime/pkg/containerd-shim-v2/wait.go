@@ -25,7 +25,7 @@ func wait(ctx context.Context, s *service, c *container, execID string) (int32, 
 	var execs *exec
 	var err error
 
-	processID := c.id
+	processID := c.initProcessID()
 
 	if execID == "" {
 		//wait until the io closed, then wait the container
@@ -210,6 +210,24 @@ func watchSandbox(ctx context.Context, s *service) {
 	// No need to send async events here.
 }
 
+// taskContainerIDForGuestID maps an agent-reported container ID to the task
+// identity owned by this shim. After VM restore, the kata-agent retains the
+// checkpoint container ID while containerd creates a new task ID.
+func taskContainerIDForGuestID(s *service, guestID string) string {
+	if s == nil {
+		return guestID
+	}
+	if _, ok := s.containers[guestID]; ok {
+		return guestID
+	}
+	for taskID, c := range s.containers {
+		if c != nil && c.guestProcessID == guestID {
+			return taskID
+		}
+	}
+	return guestID
+}
+
 func watchOOMEvents(ctx context.Context, s *service) {
 	if s.sandbox == nil {
 		return
@@ -220,7 +238,7 @@ func watchOOMEvents(ctx context.Context, s *service) {
 		case <-s.ctx.Done():
 			return
 		default:
-			containerID, err := s.sandbox.GetOOMEvent(ctx)
+			guestContainerID, err := s.sandbox.GetOOMEvent(ctx)
 			if err != nil {
 				if err.Error() == "ttrpc: closed" || err.Error() == "Dead agent" {
 					shimLog.WithError(err).Info("agent has shutdown, return from watching of OOM events")
@@ -230,6 +248,8 @@ func watchOOMEvents(ctx context.Context, s *service) {
 				time.Sleep(defaultCheckInterval)
 				continue
 			}
+
+			containerID := taskContainerIDForGuestID(s, guestContainerID)
 
 			// write oom file for CRI-O
 			if c, ok := s.containers[containerID]; ok && oci.IsCRIOContainerManager(c.spec) {

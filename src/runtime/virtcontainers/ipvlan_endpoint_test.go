@@ -37,7 +37,7 @@ func TestCreateIPVlanEndpoint(t *testing.T) {
 		EndpointType: IPVlanEndpointType,
 	}
 
-	result, err := createIPVlanNetworkEndpoint(5, "")
+	result, err := createIPVlanNetworkEndpoint(5, "", "")
 	assert.NoError(err)
 
 	// the resulting ID  will be random - so let's overwrite to test the rest of the flow

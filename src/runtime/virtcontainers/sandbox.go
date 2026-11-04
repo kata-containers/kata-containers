@@ -131,6 +131,20 @@ type SandboxResourceSizing struct {
 	BaseMemMB uint32
 }
 
+// VMRestoreConfig carries snapshot restore inputs for a fresh sandbox create.
+type VMRestoreConfig struct {
+	// ManifestDigest is a sha256 content reference, never a host path. The
+	// versioned CRI restore consumer is not enabled yet; requests fail closed.
+	ManifestDigest string
+
+	// SourcePath is the host-side checkpoint directory containing the VM snapshot files.
+	SourcePath string
+
+	// GuestContainerID is the container ID retained by the kata-agent in the
+	// restored VM snapshot. It can differ from the new containerd task ID.
+	GuestContainerID string
+}
+
 // SandboxConfig is a Sandbox configuration.
 type SandboxConfig struct {
 	// Annotations keys must be unique strings and must be name-spaced
@@ -197,6 +211,9 @@ type SandboxConfig struct {
 
 	// ForceGuestPull enforces guest pull independent of snapshotter annotations.
 	ForceGuestPull bool
+
+	// RestoreConfig requests a VM snapshot restore during sandbox create.
+	RestoreConfig *VMRestoreConfig
 
 	// KubeletRootDir is the kubelet root directory (e.g. /var/lib/kubelet or
 	// /var/lib/k0s/kubelet for k0s). If empty, the runtime uses the default
@@ -453,11 +470,16 @@ func (s *Sandbox) Status() SandboxStatus {
 		})
 	}
 
+	hypervisorConfig := s.config.HypervisorConfig
+	if s.hypervisor != nil {
+		hypervisorConfig = s.hypervisor.HypervisorConfig()
+	}
+
 	return SandboxStatus{
 		ID:               s.id,
 		State:            s.state,
 		Hypervisor:       s.config.HypervisorType,
-		HypervisorConfig: s.config.HypervisorConfig,
+		HypervisorConfig: hypervisorConfig,
 		ContainersStatus: contStatusList,
 		Annotations:      s.config.Annotations,
 		EmptyDirMode:     s.config.EmptyDirMode,
@@ -1654,6 +1676,169 @@ func (s *Sandbox) runPrestartHooks(ctx context.Context, prestartHookFunc func(co
 	return nil
 }
 
+func (s *Sandbox) restoreContainerStates() error {
+	for i := range s.config.Containers {
+		c, err := newContainer(s.ctx, s, &s.config.Containers[i])
+		if err != nil {
+			return err
+		}
+
+		if s.config.RestoreConfig != nil && s.config.RestoreConfig.GuestContainerID != "" {
+			c.guestID = s.config.RestoreConfig.GuestContainerID
+		}
+
+		if c.process.Token == "" {
+			c.process = Process{
+				Token:     c.agentContainerID(),
+				StartTime: time.Now().UTC(),
+				Pid:       -1,
+			}
+		}
+
+		if c.state.State == "" {
+			c.state.State = types.StateRunning
+		}
+
+		if err := s.addContainer(c); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ResolveVMRestoreSnapshotPaths validates the VM-state artifact contract shared
+// by shim checkpoint output and Firecracker restore input.
+func ResolveVMRestoreSnapshotPaths(sourcePath string) (memoryPath, devicesStatePath string, err error) {
+	if strings.TrimSpace(sourcePath) == "" {
+		return "", "", fmt.Errorf("missing restore source path")
+	}
+
+	memoryPath = filepath.Join(sourcePath, "memory")
+	devicesStatePath = filepath.Join(sourcePath, "state")
+
+	if _, statErr := os.Stat(memoryPath); statErr != nil {
+		return "", "", fmt.Errorf("restore snapshot memory file %s unavailable: %w", memoryPath, statErr)
+	}
+
+	if _, statErr := os.Stat(devicesStatePath); statErr != nil {
+		return "", "", fmt.Errorf("restore snapshot state file %s unavailable: %w", devicesStatePath, statErr)
+	}
+
+	return memoryPath, devicesStatePath, nil
+}
+
+// restoreTargetHypervisor starts a fresh VM process that is ready to receive a
+// snapshot, but has not booted a guest. It is deliberately narrower than the
+// public Hypervisor interface because this lifecycle is Firecracker-specific.
+type restoreTargetHypervisor interface {
+	StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) error
+}
+
+// startRestoreTarget performs only the pre-LoadSnapshot half of Firecracker
+// startup. In particular, it does not call the normal StartVM path, because
+// that path supplies --config-file and boots a guest before LoadSnapshot.
+func (s *Sandbox) startRestoreTarget(ctx context.Context, prestartHookFunc func(context.Context) error, restoreTarget restoreTargetHypervisor, memoryPath, devicesStatePath string) (err error) {
+	caps := s.hypervisor.Capabilities(ctx)
+	if !caps.IsNetworkDeviceHotplugSupported() && prestartHookFunc != nil {
+		if err := s.runPrestartHooks(ctx, prestartHookFunc); err != nil {
+			return err
+		}
+		if !s.config.NetworkConfig.DisableNewNetwork {
+			if _, err := s.network.AddEndpoints(ctx, s, nil, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	defer func() {
+		if err != nil {
+			s.hypervisor.StopVM(ctx, false)
+		}
+	}()
+
+	if err := s.network.Run(ctx, func() error {
+		return restoreTarget.StartVMForRestore(ctx, VmStartTimeout, memoryPath, devicesStatePath)
+	}); err != nil {
+		return err
+	}
+
+	if caps.IsNetworkDeviceHotplugSupported() && prestartHookFunc != nil {
+		if err := s.runPrestartHooks(ctx, prestartHookFunc); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.Context) error) (err error) {
+	if s.config.RestoreConfig == nil {
+		return fmt.Errorf("missing restore configuration")
+	}
+
+	if s.config.RestoreConfig.ManifestDigest != "" {
+		return fmt.Errorf("manifest restore consumer is not enabled")
+	}
+
+	if s.config.HypervisorType != FirecrackerHypervisor {
+		return fmt.Errorf("VM restore is not supported for hypervisor %q", s.config.HypervisorType)
+	}
+
+	memoryPath, devicesStatePath, err := ResolveVMRestoreSnapshotPaths(s.config.RestoreConfig.SourcePath)
+	if err != nil {
+		return err
+	}
+
+	restoreTarget, ok := s.hypervisor.(restoreTargetHypervisor)
+	if !ok {
+		return fmt.Errorf("firecracker restore target does not support pre-boot restore")
+	}
+
+	if err := s.startRestoreTarget(ctx, prestartHookFunc, restoreTarget, memoryPath, devicesStatePath); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			s.hypervisor.StopVM(ctx, false)
+		}
+	}()
+
+	if err := s.hypervisor.RestoreVM(ctx, true); err != nil {
+		return fmt.Errorf("load VM snapshot failed: %w", err)
+	}
+
+	s.postCreatedNetwork(ctx)
+
+	if err := s.agent.setAgentURL(); err != nil {
+		return fmt.Errorf("restore agent URL setup failed: %w", err)
+	}
+
+	if err := s.getAndStoreGuestDetails(ctx); err != nil {
+		return fmt.Errorf("restore guest details query failed: %w", err)
+	}
+
+	if err := s.restoreContainerStates(); err != nil {
+		return fmt.Errorf("restore container state reconstruction failed: %w", err)
+	}
+	for _, c := range s.containers {
+		if err := s.agent.resumeContainer(ctx, s, *c); err != nil {
+			return fmt.Errorf("restore guest container resume failed: %w", err)
+		}
+		c.state.State = types.StateRunning
+	}
+
+	if err := s.setSandboxState(types.StateRunning); err != nil {
+		return fmt.Errorf("restore sandbox state update failed: %w", err)
+	}
+
+	if err := s.storeSandbox(ctx); err != nil {
+		return fmt.Errorf("restore sandbox persistence failed: %w", err)
+	}
+
+	return nil
+}
+
 // startVM starts the VM.
 func (s *Sandbox) startVM(ctx context.Context, prestartHookFunc func(context.Context) error) (err error) {
 	span, ctx := katatrace.Trace(ctx, s.Logger(), "startVM", sandboxTracingTags, map[string]string{"sandbox_id": s.id})
@@ -1747,6 +1932,18 @@ func (s *Sandbox) startVM(ctx context.Context, prestartHookFunc func(context.Con
 	}
 
 	s.Logger().Info("VM started")
+
+	if s.cw != nil {
+		s.Logger().Debug("console watcher starts")
+		if err := s.cw.start(s); err != nil {
+			s.cw.stop()
+			return err
+		}
+	}
+
+	if s.config.RestoreConfig != nil {
+		return nil
+	}
 
 	// Once the hypervisor is done starting the sandbox,
 	// we want to guarantee that it is manageable.
@@ -2144,6 +2341,45 @@ func (s *Sandbox) ResumeContainer(ctx context.Context, containerID string) error
 		return err
 	}
 	return nil
+}
+
+// PauseVM pauses the sandbox VM for a hypervisor snapshot.
+func (s *Sandbox) PauseVM(ctx context.Context) error {
+	return s.hypervisor.PauseVM(ctx)
+}
+
+func (s *Sandbox) ensureCheckpointSnapshotPaths() {
+	if s == nil || s.config == nil {
+		return
+	}
+
+	if s.config.HypervisorType != FirecrackerHypervisor {
+		return
+	}
+
+	if s.config.HypervisorConfig.MemoryPath != "" && s.config.HypervisorConfig.DevicesStatePath != "" {
+		return
+	}
+
+	baseDir := filepath.Join(s.store.RunVMStoragePath(), s.id)
+	s.config.HypervisorConfig.MemoryPath = filepath.Join(baseDir, "memory")
+	s.config.HypervisorConfig.DevicesStatePath = filepath.Join(baseDir, "state")
+}
+
+// SaveVM saves the sandbox VM snapshot through the configured hypervisor.
+func (s *Sandbox) SaveVM() error {
+	s.ensureCheckpointSnapshotPaths()
+	if s != nil && s.config != nil {
+		if err := s.hypervisor.setConfig(&s.config.HypervisorConfig); err != nil {
+			return err
+		}
+	}
+	return s.hypervisor.SaveVM()
+}
+
+// ResumeVM resumes the sandbox VM after a hypervisor snapshot.
+func (s *Sandbox) ResumeVM(ctx context.Context) error {
+	return s.hypervisor.ResumeVM(ctx)
 }
 
 // createContainers registers all containers, create the

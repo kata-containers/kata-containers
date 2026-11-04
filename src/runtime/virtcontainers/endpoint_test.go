@@ -87,6 +87,32 @@ func TestIncorrectEndpointTypeString(t *testing.T) {
 	testEndpointTypeString(t, &endpointType, "")
 }
 
+func TestMakeNetworkInterfaceName(t *testing.T) {
+	assert.Equal(t, "tap4_kata", makeNetworkInterfaceName("tap", 4, ""))
+	assert.Equal(t, "br4_kata", makeNetworkInterfaceName("br", 4, ""))
+
+	name1 := makeNetworkInterfaceName("tap", 4, "/var/run/netns/cni-12345678")
+	name2 := makeNetworkInterfaceName("tap", 4, "/var/run/netns/cni-87654321")
+
+	assert.NotEqual(t, "tap4_kata", name1)
+	assert.NotEqual(t, name1, name2)
+	assert.Regexp(t, `^tap4_[0-9a-f]+$`, name1)
+	assert.Regexp(t, `^tap4_[0-9a-f]+$`, name2)
+	assert.LessOrEqual(t, len(name1), maxNetworkInterfaceNameLength)
+	assert.LessOrEqual(t, len(name2), maxNetworkInterfaceNameLength)
+
+	longIndexName := makeNetworkInterfaceName("tap", 123456789012345, "/var/run/netns/cni-12345678")
+	assert.Len(t, longIndexName, maxNetworkInterfaceNameLength)
+	assert.Regexp(t, `^[0-9a-f]+$`, longIndexName)
+}
+
+func TestCreateNetworkInterfacePairUsesNetworkID(t *testing.T) {
+	pair, err := createNetworkInterfacePair(4, "", "/var/run/netns/cni-12345678", DefaultNetInterworkingModel)
+	assert.NoError(t, err)
+	assert.Equal(t, makeNetworkInterfaceName("br", 4, "/var/run/netns/cni-12345678"), pair.Name)
+	assert.Equal(t, makeNetworkInterfaceName("tap", 4, "/var/run/netns/cni-12345678"), pair.TAPIface.Name)
+}
+
 func TestSaveLoadIfPair(t *testing.T) {
 	macAddr := net.HardwareAddr{0x02, 0x00, 0xCA, 0xFE, 0x00, 0x04}
 

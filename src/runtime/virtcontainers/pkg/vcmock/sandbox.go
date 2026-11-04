@@ -161,8 +161,35 @@ func (s *Sandbox) ResumeContainer(ctx context.Context, contID string) error {
 	return nil
 }
 
+// PauseVM implements the VCSandbox function of the same name.
+func (s *Sandbox) PauseVM(ctx context.Context) error {
+	if s.PauseFunc != nil {
+		return s.PauseFunc()
+	}
+	return nil
+}
+
+// SaveVM implements the VCSandbox function of the same name.
+func (s *Sandbox) SaveVM() error {
+	if s.SaveFunc != nil {
+		return s.SaveFunc()
+	}
+	return nil
+}
+
+// ResumeVM implements the VCSandbox function of the same name.
+func (s *Sandbox) ResumeVM(ctx context.Context) error {
+	if s.ResumeFunc != nil {
+		return s.ResumeFunc()
+	}
+	return nil
+}
+
 // Status implements the VCSandbox function of the same name.
 func (s *Sandbox) Status() vc.SandboxStatus {
+	if s.StatusFunc != nil {
+		return s.StatusFunc()
+	}
 	return vc.SandboxStatus{}
 }
 

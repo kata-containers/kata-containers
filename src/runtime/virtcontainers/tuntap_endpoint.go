@@ -154,12 +154,12 @@ func (endpoint *TuntapEndpoint) HotDetach(ctx context.Context, s *Sandbox, netNs
 	return nil
 }
 
-func createTuntapNetworkEndpoint(idx int, ifName string, hwName net.HardwareAddr, internetworkingModel NetInterworkingModel) (*TuntapEndpoint, error) {
+func createTuntapNetworkEndpoint(idx int, ifName, networkID string, hwName net.HardwareAddr, internetworkingModel NetInterworkingModel) (*TuntapEndpoint, error) {
 	if idx < 0 {
 		return &TuntapEndpoint{}, fmt.Errorf("invalid network endpoint index: %d", idx)
 	}
 
-	netPair, err := createNetworkInterfacePair(idx, ifName, internetworkingModel)
+	netPair, err := createNetworkInterfacePair(idx, ifName, networkID, internetworkingModel)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func createTuntapNetworkEndpoint(idx int, ifName string, hwName net.HardwareAddr
 		TuntapInterface: TuntapInterface{
 			Name: fmt.Sprintf("eth%d", idx),
 			TAPIface: NetworkInterface{
-				Name:     fmt.Sprintf("tap%d_kata", idx),
+				Name:     makeNetworkInterfaceName("tap", idx, networkID),
 				HardAddr: hwName.String(),
 			},
 		},

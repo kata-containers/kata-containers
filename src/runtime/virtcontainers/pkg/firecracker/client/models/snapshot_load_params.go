@@ -28,6 +28,9 @@ type SnapshotLoadParams struct {
 	// Path to the file that contains the guest memory to be loaded. This parameter has been deprecated and is only allowed if `mem_backend` is not present.
 	MemFilePath string `json:"mem_file_path,omitempty"`
 
+	// Network interface host device replacements (Firecracker v1.12.1).
+	NetworkOverrides []*NetworkOverride `json:"network_overrides,omitempty"`
+
 	// When set to true, the vm is also resumed if the snapshot load is successful.
 	ResumeVM bool `json:"resume_vm,omitempty"`
 
@@ -41,6 +44,10 @@ func (m *SnapshotLoadParams) Validate(formats strfmt.Registry) error {
 	var res []error
 
 	if err := m.validateMemBackend(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := ValidateNetworkOverrides(m.NetworkOverrides, formats); err != nil {
 		res = append(res, err)
 	}
 

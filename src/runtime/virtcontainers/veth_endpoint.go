@@ -29,12 +29,12 @@ type VethEndpoint struct {
 	TxRateLimiter      bool
 }
 
-func createVethNetworkEndpoint(idx int, ifName string, interworkingModel NetInterworkingModel) (*VethEndpoint, error) {
+func createVethNetworkEndpoint(idx int, ifName, networkID string, interworkingModel NetInterworkingModel) (*VethEndpoint, error) {
 	if idx < 0 {
 		return &VethEndpoint{}, fmt.Errorf("invalid network endpoint index: %d", idx)
 	}
 
-	netPair, err := createNetworkInterfacePair(idx, ifName, interworkingModel)
+	netPair, err := createNetworkInterfacePair(idx, ifName, networkID, interworkingModel)
 	if err != nil {
 		return nil, err
 	}

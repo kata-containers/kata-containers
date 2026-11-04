@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"testing"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
@@ -236,6 +237,69 @@ func TestCreateSandboxConfigFail(t *testing.T) {
 	_, err = s.Create(ctx, req)
 	assert.Error(err)
 	assert.True(vcmock.IsMockError(err))
+}
+
+func TestParseRestoreMetadata(t *testing.T) {
+	assert := assert.New(t)
+
+	metadata, err := parseRestoreMetadata(&taskAPI.CreateTaskRequest{})
+	assert.NoError(err)
+	assert.Nil(metadata)
+
+	checkpointDir := t.TempDir()
+	checkpointID := "checkpoint-container-id"
+	configData := []byte(`{"id":"` + checkpointID + `"}`)
+	assert.NoError(os.WriteFile(filepath.Join(checkpointDir, checkpointConfigDumpFile), configData, 0o600))
+
+	metadata, err = parseRestoreMetadata(&taskAPI.CreateTaskRequest{Checkpoint: " " + checkpointDir + " "})
+	assert.NoError(err)
+	assert.NotNil(metadata)
+	assert.Equal(checkpointDir, metadata.checkpointPath)
+	assert.Equal(checkpointID, metadata.guestContainerID)
+}
+
+func TestParseRestoreMetadataRejectsMissingGuestContainerIdentity(t *testing.T) {
+	checkpointDir := t.TempDir()
+	assert.NoError(t, os.WriteFile(filepath.Join(checkpointDir, checkpointConfigDumpFile), []byte(`{}`), 0o600))
+
+	_, err := parseRestoreMetadata(&taskAPI.CreateTaskRequest{Checkpoint: checkpointDir})
+
+	assert.ErrorContains(t, err, "has no container ID")
+}
+
+func TestCreateRejectsUnmarkedRestoreForPodContainer(t *testing.T) {
+	assert := assert.New(t)
+
+	tmpdir, bundlePath, ociConfigFile := ktu.SetupOCIConfigFile(t)
+	runtimeConfig, err := newTestRuntimeConfig(tmpdir, true)
+	assert.NoError(err)
+
+	spec, err := compatoci.ParseConfigJSON(bundlePath)
+	assert.NoError(err)
+	spec.Annotations = make(map[string]string)
+	spec.Annotations[testContainerTypeAnnotation] = testContainerTypeContainer
+	spec.Annotations[testSandboxIDAnnotation] = testSandboxID
+	err = ktu.WriteOCIConfigFile(spec, ociConfigFile)
+	assert.NoError(err)
+
+	s := &service{
+		id:         testContainerID,
+		containers: make(map[string]*container),
+		config:     &runtimeConfig,
+		ctx:        context.Background(),
+	}
+
+	req := &taskAPI.CreateTaskRequest{
+		ID:         testContainerID,
+		Bundle:     bundlePath,
+		Terminal:   true,
+		Checkpoint: "/tmp/checkpoint",
+	}
+
+	ctx := namespaces.WithNamespace(context.Background(), "UnitTest")
+	_, err = s.Create(ctx, req)
+	assert.Error(err)
+	assert.Contains(err.Error(), "restore is only supported when creating the sandbox container")
 }
 
 func TestCreateContainerSuccess(t *testing.T) {

@@ -19,6 +19,8 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/oci"
 	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/compatoci"
+	"github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/sirupsen/logrus"
 )
 
 func cReap(s *service, status int, id, execid string, exitat time.Time) {
@@ -78,6 +80,12 @@ func validBundle(containerID, bundlePath string) (string, error) {
 	return resolved, nil
 }
 
+const restoreIntentAnnotation = "io.containerd.checkpoint.restore"
+
+func isVMRestoreSpec(ociSpec specs.Spec) bool {
+	return ociSpec.Annotations[restoreIntentAnnotation] == "true"
+}
+
 func getAddress(ctx context.Context, bundlePath, address, id string) (string, error) {
 	var err error
 
@@ -96,20 +104,19 @@ func getAddress(ctx context.Context, bundlePath, address, id string) (string, er
 		return "", err
 	}
 
-	if containerType == vc.PodContainer {
+	if containerType == vc.PodContainer && !isVMRestoreSpec(ociSpec) {
 		sandboxID, err := oci.SandboxID(ociSpec)
 		if err != nil {
 			return "", err
 		}
-		// This must return the same address the sandbox's own
-		// "shim start" computed (see the matching comment in
-		// shimManager.start): the non-debug hash under the default
-		// state directory. The callers that reach this path — those
-		// that re-run "shim start" for every container joining a
-		// sandbox (CRI-O, and containerd without the podsandbox
-		// sandboxer) — never provide a SocketDir, so they and the
-		// creation side always meet at the default /run/containerd/s.
-		address, err := cdshim.SocketAddress(ctx, address, sandboxID, false)
+		shimLog.WithFields(logrus.Fields{
+			"phase":         "start-address",
+			"container":     id,
+			"containerType": containerType,
+			"sandbox":       sandboxID,
+			"address":       address,
+		}).Info("routing workload shim to sandbox TTRPC address")
+		address, err := cdshim.SocketAddress(ctx, address, sandboxID)
 		if err != nil {
 			return "", err
 		}

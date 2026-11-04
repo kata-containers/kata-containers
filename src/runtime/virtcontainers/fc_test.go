@@ -114,27 +114,162 @@ func TestFCDriveIndexToID(t *testing.T) {
 func TestFCPauseVM(t *testing.T) {
 	assert := assert.New(t)
 
+	// No VMM socket: the API call must fail instead of silently succeeding.
 	fc := firecracker{}
 	ctx := context.Background()
 	err := fc.PauseVM(ctx)
-	assert.NoError(err)
+	assert.Error(err)
 }
 
-func TestFCSaveVM(t *testing.T) {
+func TestFCSaveVMMissingPaths(t *testing.T) {
+	assert := assert.New(t)
+
+	// Without MemoryPath/DevicesStatePath SaveVM must refuse to run rather
+	// than pretend the VM was saved.
+	fc := firecracker{}
+	err := fc.SaveVM()
+	assert.Error(err)
+	assert.Contains(err.Error(), "Missing MemoryPath/DevicesStatePath")
+}
+
+func TestFCSnapshotPaths(t *testing.T) {
+	assert := assert.New(t)
+
+	tmpDir := t.TempDir()
+
+	fc := firecracker{}
+	fc.id = "snaptest"
+	fc.config.MemoryPath = filepath.Join(tmpDir, "memory")
+	fc.config.DevicesStatePath = filepath.Join(tmpDir, "state")
+
+	// Non-jailed: jailed paths equal the host paths.
+	memHost, memJailed, stateHost, stateJailed, err := fc.fcSnapshotPaths()
+	assert.NoError(err)
+	assert.Equal(memHost, filepath.Join(tmpDir, "memory"))
+	assert.Equal(memJailed, memHost)
+	assert.Equal(stateHost, filepath.Join(tmpDir, "state"))
+	assert.Equal(stateJailed, stateHost)
+
+	// Jailed: host paths are rebased onto the jailer root, API paths onto /.
+	fc.jailed = true
+	fc.jailerRoot = filepath.Join(tmpDir, "root")
+	memHost, memJailed, stateHost, stateJailed, err = fc.fcSnapshotPaths()
+	assert.NoError(err)
+	assert.Equal(memHost, filepath.Join(fc.jailerRoot, "memory"))
+	assert.Equal(memJailed, "/memory")
+	assert.Equal(stateHost, filepath.Join(fc.jailerRoot, "state"))
+	assert.Equal(stateJailed, "/state")
+}
+
+func TestFCStageRestoreDriveLayout(t *testing.T) {
+	assert := assert.New(t)
+	jailerRoot := t.TempDir()
+	fc := firecracker{jailed: true, jailerRoot: jailerRoot, fcConfig: &types.FcConfig{}}
+
+	assert.NoError(fc.stageRestoreDriveLayout(context.Background()))
+	for i := 0; i < fcDiskPoolSize; i++ {
+		path := filepath.Join(jailerRoot, fcDriveIndexToID(i))
+		info, err := os.Stat(path)
+		assert.NoError(err)
+		assert.True(info.Mode().IsRegular())
+	}
+	assert.Len(fc.fcConfig.Drives, fcDiskPoolSize)
+	assert.Equal("/drive_7", *fc.fcConfig.Drives[fcDiskPoolSize-1].PathOnHost)
+}
+
+func TestFCStageRestoreDriveLayoutForUnjailedTarget(t *testing.T) {
+	assert := assert.New(t)
+	jailerRoot := t.TempDir()
+	fc := firecracker{jailerRoot: jailerRoot, fcConfig: &types.FcConfig{}}
+
+	assert.NoError(fc.stageRestoreDriveLayout(context.Background()))
+	for i := 0; i < fcDiskPoolSize; i++ {
+		path := filepath.Join(jailerRoot, fcDriveIndexToID(i))
+		info, err := os.Stat(path)
+		assert.NoError(err)
+		assert.True(info.Mode().IsRegular())
+	}
+	assert.Len(fc.fcConfig.Drives, fcDiskPoolSize)
+	assert.Equal(filepath.Join(jailerRoot, "drive_7"), *fc.fcConfig.Drives[fcDiskPoolSize-1].PathOnHost)
+}
+
+func TestFCStageRestoreRootfsRejectsMissingImage(t *testing.T) {
+	assert := assert.New(t)
+	fc := firecracker{
+		jailerRoot: t.TempDir(),
+		config:     HypervisorConfig{ImagePath: filepath.Join(t.TempDir(), "missing-rootfs")},
+	}
+
+	err := fc.stageRestoreRootfs(context.Background())
+	assert.Error(err)
+	assert.Contains(err.Error(), "stage Firecracker restore rootfs")
+}
+
+func TestFCStageRestoreSnapshotIntoJail(t *testing.T) {
+	assert := assert.New(t)
+
+	sourceDir := t.TempDir()
+	jailerRoot := filepath.Join(t.TempDir(), "root")
+	assert.NoError(os.MkdirAll(jailerRoot, 0o750))
+
+	memoryPath := filepath.Join(sourceDir, "memory")
+	statePath := filepath.Join(sourceDir, "state")
+	assert.NoError(os.WriteFile(memoryPath, []byte("memory snapshot"), 0o600))
+	assert.NoError(os.WriteFile(statePath, []byte("state snapshot"), 0o600))
+
+	fc := firecracker{
+		jailed:     true,
+		jailerRoot: jailerRoot,
+		config: HypervisorConfig{
+			MemoryPath:       memoryPath,
+			DevicesStatePath: statePath,
+		},
+	}
+
+	assert.NoError(fc.stageRestoreSnapshot())
+	memoryContents, err := os.ReadFile(filepath.Join(jailerRoot, "memory"))
+	assert.NoError(err)
+	assert.Equal([]byte("memory snapshot"), memoryContents)
+	stateContents, err := os.ReadFile(filepath.Join(jailerRoot, "state"))
+	assert.NoError(err)
+	assert.Equal([]byte("state snapshot"), stateContents)
+}
+
+func TestFCStageRestoreSnapshotRejectsMissingSource(t *testing.T) {
+	assert := assert.New(t)
+
+	fc := firecracker{
+		jailed:     true,
+		jailerRoot: t.TempDir(),
+		config: HypervisorConfig{
+			MemoryPath:       filepath.Join(t.TempDir(), "memory"),
+			DevicesStatePath: filepath.Join(t.TempDir(), "state"),
+		},
+	}
+
+	err := fc.stageRestoreSnapshot()
+	assert.Error(err)
+	assert.Contains(err.Error(), "restore snapshot file")
+}
+
+func TestFCRestoreVMRejectsBootedTarget(t *testing.T) {
 	assert := assert.New(t)
 
 	fc := firecracker{}
-	err := fc.SaveVM()
-	assert.NoError(err)
+	fc.state.set(vmReady)
+	err := fc.RestoreVM(context.Background(), true)
+	assert.Error(err)
+	assert.Contains(err.Error(), "API-ready and unbooted")
 }
 
 func TestFCResumeVM(t *testing.T) {
 	assert := assert.New(t)
 
+	// No VMM socket: the API call must fail instead of silently succeeding.
 	fc := firecracker{}
 	ctx := context.Background()
 	err := fc.ResumeVM(ctx)
-	assert.NoError(err)
+	assert.Error(err)
 }
 
 func TestFCGetVirtioFsPid(t *testing.T) {

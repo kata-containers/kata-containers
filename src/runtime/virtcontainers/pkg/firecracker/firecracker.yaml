@@ -1181,6 +1181,21 @@ definitions:
           The microVM version for which we want to create the snapshot.
           It is optional and it defaults to the current version.
 
+  # Selective v1.12.1 API backport from src/vmm/src/vmm_config/snapshot.rs.
+  # No vsock_override exists. Name constraints below are Kata client policy.
+  NetworkOverride:
+    type: object
+    required:
+      - iface_id
+      - host_dev_name
+    properties:
+      iface_id:
+        type: string
+        minLength: 1
+      host_dev_name:
+        type: string
+        pattern: '^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,14}$'
+
   SnapshotLoadParams:
     type: object
     description:
@@ -1189,6 +1204,11 @@ definitions:
     required:
       - snapshot_path
     properties:
+      network_overrides:
+        type: array
+        items:
+          $ref: "#/definitions/NetworkOverride"
+        description: Overrides restored host taps only. Kata additionally requires one-to-one IDs and taps.
       enable_diff_snapshots:
         type: boolean
         description:

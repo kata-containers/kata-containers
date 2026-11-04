@@ -202,6 +202,10 @@ func (rh *remoteHypervisor) ResumeVM(ctx context.Context) error {
 	return notImplemented("ResumeVM")
 }
 
+func (rh *remoteHypervisor) RestoreVM(ctx context.Context, resume bool) error {
+	return notImplemented("RestoreVM")
+}
+
 func (rh *remoteHypervisor) AddDevice(ctx context.Context, devInfo interface{}, devType DeviceType) error {
 	// TODO should we return notImplemented("AddDevice"), rather than nil and ignoring it?
 	hvLogger.Infof("addDevice: deviceType=%v devInfo=%#v", devType, devInfo)

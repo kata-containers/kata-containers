@@ -15,6 +15,10 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils"
 )
 
+func shouldStartSandbox(c *container) bool {
+	return !c.restored
+}
+
 func startContainer(ctx context.Context, s *service, c *container) (retErr error) {
 	shimLog.WithField("container", c.id).Debug("start container")
 	defer func() {
@@ -35,11 +39,15 @@ func startContainer(ctx context.Context, s *service, c *container) (retErr error
 	}
 
 	if c.cType.IsSandbox() {
-		err := s.sandbox.Start(ctx)
-		if err != nil {
-			return err
+		var err error
+		if shouldStartSandbox(c) {
+			err = s.sandbox.Start(ctx)
+			if err != nil {
+				return err
+			}
 		}
-		// Start monitor after starting sandbox
+		// The snapshot has already resumed the guest. Start monitor only after
+		// the containerd-required Start handoff, without starting it twice.
 		s.monitor, err = s.sandbox.Monitor(ctx)
 		if err != nil {
 			return err
@@ -81,7 +89,7 @@ func startContainer(ctx context.Context, s *service, c *container) (retErr error
 
 	c.status = task.Status_RUNNING
 
-	stdin, stdout, stderr, err := s.sandbox.IOStream(c.id, c.id)
+	stdin, stdout, stderr, err := s.sandbox.IOStream(c.id, c.initProcessID())
 	if err != nil {
 		return err
 	}

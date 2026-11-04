@@ -10,9 +10,11 @@ import (
 	"context"
 	cryptoRand "crypto/rand"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
 	"runtime"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
@@ -348,7 +350,42 @@ func generateVCNetworkStructures(ctx context.Context, endpoints []Endpoint) ([]*
 	return ifaces, routes, neighs, nil
 }
 
-func createNetworkInterfacePair(idx int, ifName string, interworkingModel NetInterworkingModel) (NetworkInterfacePair, error) {
+const maxNetworkInterfaceNameLength = 15
+
+func networkInterfaceSuffix(networkID string, length int) string {
+	networkID = strings.TrimSpace(networkID)
+	if networkID == "" || length <= 0 {
+		return ""
+	}
+
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(networkID))
+	suffix := fmt.Sprintf("%016x", h.Sum64())
+	if length >= len(suffix) {
+		return suffix
+	}
+
+	return suffix[:length]
+}
+
+func makeNetworkInterfaceName(prefix string, idx int, networkID string) string {
+	if strings.TrimSpace(networkID) == "" {
+		return fmt.Sprintf("%s%d_kata", prefix, idx)
+	}
+
+	base := fmt.Sprintf("%s%d_", prefix, idx)
+	remainingLength := maxNetworkInterfaceNameLength - len(base)
+	if remainingLength > 0 {
+		return base + networkInterfaceSuffix(networkID, remainingLength)
+	}
+
+	// Large endpoint indexes leave no room for the readable base name. Hash the
+	// complete name seed so the fallback remains deterministic and unique across
+	// network namespaces while always satisfying Linux's IFNAMSIZ limit.
+	return networkInterfaceSuffix(fmt.Sprintf("%s:%d:%s", prefix, idx, networkID), maxNetworkInterfaceNameLength)
+}
+
+func createNetworkInterfacePair(idx int, ifName, networkID string, interworkingModel NetInterworkingModel) (NetworkInterfacePair, error) {
 	uniqueID := uuid.Generate().String()
 
 	randomMacAddr, err := generateRandomPrivateMacAddr()
@@ -359,9 +396,9 @@ func createNetworkInterfacePair(idx int, ifName string, interworkingModel NetInt
 	netPair := NetworkInterfacePair{
 		TapInterface: TapInterface{
 			ID:   uniqueID,
-			Name: fmt.Sprintf("br%d_kata", idx),
+			Name: makeNetworkInterfaceName("br", idx, networkID),
 			TAPIface: NetworkInterface{
-				Name: fmt.Sprintf("tap%d_kata", idx),
+				Name: makeNetworkInterfaceName("tap", idx, networkID),
 			},
 		},
 		VirtIface: NetworkInterface{

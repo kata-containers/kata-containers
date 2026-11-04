@@ -3046,6 +3046,13 @@ func (q *qemu) ResumeVM(ctx context.Context) error {
 	return q.togglePauseSandbox(ctx, false)
 }
 
+// RestoreVM is not supported by the QEMU backend: consuming an incoming
+// migration snapshot requires driving the QMP migrate-incoming flow, which the
+// runtime does not orchestrate today.
+func (q *qemu) RestoreVM(ctx context.Context, resume bool) error {
+	return fmt.Errorf("RestoreVM is not implemented for qemu")
+}
+
 // AddDevice will add extra devices to Qemu command line.
 func (q *qemu) AddDevice(ctx context.Context, devInfo interface{}, devType DeviceType) error {
 	var err error

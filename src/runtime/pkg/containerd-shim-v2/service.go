@@ -7,13 +7,14 @@ package containerdshim
 
 import (
 	"context"
-	"flag"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	sysexec "os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,7 +22,7 @@ import (
 	eventstypes "github.com/containerd/containerd/api/events"
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
-	containerdtypes "github.com/containerd/containerd/api/types"
+	runcoptions "github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/containerd/api/types/task"
 	cdruntime "github.com/containerd/containerd/v2/core/runtime"
 	"github.com/containerd/containerd/v2/defaults"
@@ -49,6 +50,7 @@ import (
 	"golang.org/x/sys/unix"
 	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	criruntime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 // shimTracingTags defines tags for the trace span
@@ -66,47 +68,27 @@ const (
 	chSize      = 128
 	exitCode255 = 255
 
-	// shimVersion is the version reported in the BootstrapResult. For
-	// containerd >= 2.2 it gates supportSandboxAPIVersion (core/runtime/
-	// v2/shim_manager.go): shims reporting >= 3 are assumed to serve the
-	// v3 task service and the sandbox API with streaming I/O, so
-	// containerd reuses the sandbox shim's connection for containers
-	// without invoking "shim start", and relies on the sandbox API
-	// instead of the shim-binary "delete" for cleanup. This shim serves
-	// containerd.task.v2.Task and none of that, so it must report 2 —
-	// the same value the legacy JSON path reports to CRI-O and
-	// containerd <= 2.2, and what the pre-migration shim reported. Bump
-	// only when the shim actually serves the v3 task service and the
-	// sandbox API.
-	shimVersion = 2
+	checkpointConfigDumpFile = "config.dump"
+	checkpointSpecDumpFile   = "spec.dump"
+	checkpointStatusDumpFile = "status.dump"
+	checkpointStatusFile     = "status"
+	checkpointStatsDumpFile  = "stats-dump"
 )
 
-func init() {
-	registry.Register(&plugin.Registration{
-		Type: plugins.TTRPCPlugin,
-		ID:   "task",
-		Requires: []plugin.Type{
-			plugins.EventPlugin,
-			plugins.InternalPlugin,
-		},
-		InitFn: func(ic *plugin.InitContext) (any, error) {
-			pp, err := ic.GetByID(plugins.EventPlugin, "publisher")
-			if err != nil {
-				return nil, err
-			}
-			ss, err := ic.GetByID(plugins.InternalPlugin, "shutdown")
-			if err != nil {
-				return nil, err
-			}
-			// The SDK only sets Opts.BundlePath for the "delete" action, so
-			// the sandbox ID has to come from the "-id" flag it registers.
-			idFlag := flag.Lookup("id")
-			if idFlag == nil || idFlag.Value.String() == "" {
-				return nil, fmt.Errorf("shim id flag is not set")
-			}
-			return New(ic.Context, idFlag.Value.String(), pp.(cdshim.Publisher), ss.(shutdown.Service).Shutdown)
-		},
-	})
+type checkpointConfigDump struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	CheckpointedAt time.Time `json:"checkpointedTime"`
+}
+
+type checkpointContainerdStatus struct {
+	CreatedAt  int64  `json:"CreatedAt"`
+	StartedAt  int64  `json:"StartedAt"`
+	FinishedAt int64  `json:"FinishedAt"`
+	ExitCode   int32  `json:"ExitCode"`
+	Pid        uint32 `json:"Pid"`
+	Reason     string `json:"Reason"`
+	Message    string `json:"Message"`
 }
 
 var (
@@ -364,6 +346,7 @@ func New(ctx context.Context, id string, publisher cdshim.Publisher, shutdown fu
 
 	ns, found := namespaces.Namespace(ctx)
 	if !found {
+		shimLog.WithField("phase", "namespace").Error("kata shim initialization failed: namespace missing")
 		return nil, fmt.Errorf("shim namespace cannot be empty")
 	}
 
@@ -383,6 +366,11 @@ func New(ctx context.Context, id string, publisher cdshim.Publisher, shutdown fu
 	forwarder := s.newEventsForwarder(ctx, publisher)
 	go forwarder.forward()
 
+	shimLog.WithFields(logrus.Fields{
+		"phase":     "new",
+		"namespace": ns,
+		"sandbox":   id,
+	}).Info("kata shim initialization completed")
 	return s, nil
 }
 
@@ -517,6 +505,108 @@ func setupMntNs() error {
 	return nil
 }
 
+// StartShim is a binary call that starts a kata shimv2 service which will
+// implement the ShimV2 APIs such as create/start/update etc containers.
+func (s *service) StartShim(ctx context.Context, opts cdshim.StartOpts) (_ string, retErr error) {
+	bundlePath, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+
+	address, err := getAddress(ctx, bundlePath, opts.Address, opts.ID)
+	if err != nil {
+		return "", err
+	}
+	if address != "" {
+		if err := cdshim.WriteAddress("address", address); err != nil {
+			return "", err
+		}
+		return address, nil
+	}
+
+	cmd, err := newCommand(ctx, opts.ID, opts.ContainerdBinary, opts.Address)
+	if err != nil {
+		return "", err
+	}
+
+	address, err = cdshim.SocketAddress(ctx, opts.Address, opts.ID)
+	if err != nil {
+		return "", err
+	}
+
+	socket, err := cdshim.NewSocket(address)
+
+	if err != nil {
+		if !cdshim.SocketEaddrinuse(err) {
+			return "", err
+		}
+		if err := cdshim.RemoveSocket(address); err != nil {
+			return "", errors.Wrap(err, "remove already used socket")
+		}
+		if socket, err = cdshim.NewSocket(address); err != nil {
+			return "", err
+		}
+	}
+
+	defer func() {
+		if retErr != nil {
+			socket.Close()
+			_ = cdshim.RemoveSocket(address)
+		}
+	}()
+
+	f, err := socket.File()
+	if err != nil {
+		return "", err
+	}
+
+	cmd.ExtraFiles = append(cmd.ExtraFiles, f)
+
+	goruntime.LockOSThread()
+	if os.Getenv("SCHED_CORE") != "" {
+		if err := utils.Create(utils.ProcessGroup); err != nil {
+			return "", errors.Wrap(err, "enable sched core support")
+		}
+	}
+
+	if err := setupMntNs(); err != nil {
+		return "", err
+	}
+
+	shimLog.WithFields(logrus.Fields{
+		"phase":   "start-process",
+		"sandbox": opts.ID,
+		"address": address,
+	}).Info("starting kata shim child process")
+	if err := cmd.Start(); err != nil {
+		shimLog.WithError(err).WithField("phase", "start-process").Error("failed to start kata shim child process")
+		return "", err
+	}
+
+	shimLog.WithFields(logrus.Fields{
+		"phase":   "start-process",
+		"sandbox": opts.ID,
+		"pid":     cmd.Process.Pid,
+		"address": address,
+	}).Info("kata shim child process started")
+
+	goruntime.UnlockOSThread()
+
+	defer func() {
+		if retErr != nil {
+			cmd.Process.Kill()
+		}
+	}()
+
+	if err = cdshim.WritePidFile("shim.pid", cmd.Process.Pid); err != nil {
+		return "", err
+	}
+	if err = cdshim.WriteAddress("address", address); err != nil {
+		return "", err
+	}
+	return address, nil
+}
+
 func (s *service) send(evt interface{}) {
 	// for unit test, it will not initialize s.events
 	if s.events != nil {
@@ -596,6 +686,9 @@ func cleanupBundle(ctx context.Context, id string) (_ *taskAPI.DeleteResponse, e
 	if err != nil {
 		return nil, err
 	}
+	if isVMRestoreSpec(ociSpec) {
+		containerType = vc.SingleContainer
+	}
 
 	switch containerType {
 	case vc.PodSandbox, vc.SingleContainer:
@@ -623,7 +716,13 @@ func cleanupBundle(ctx context.Context, id string) (_ *taskAPI.DeleteResponse, e
 
 // Create a new sandbox or container with the underlying OCI runtime
 func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *taskAPI.CreateTaskResponse, err error) {
-	shimLog.WithField("container", r.ID).Debug("Create() start")
+	shimLog.WithFields(logrus.Fields{
+		"container":          r.ID,
+		"checkpoint_present": r.Checkpoint != "",
+		"checkpoint_path":    r.Checkpoint,
+		"bundle":             r.Bundle,
+		"phase":              "create-rpc",
+	}).Info("kata shim Create RPC received")
 	defer shimLog.WithField("container", r.ID).Debug("Create() end")
 	start := time.Now()
 	defer func() {
@@ -657,6 +756,11 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 		return nil, errors.Errorf("create container timeout: %v", r.ID)
 	case res := <-ch:
 		if res.err != nil {
+			shimLog.WithFields(logrus.Fields{
+				"container":  r.ID,
+				"phase":      "create-rpc",
+				"checkpoint": r.Checkpoint,
+			}).WithError(res.err).Error("kata shim Create RPC failed")
 			return nil, res.err
 		}
 		container := res.container
@@ -705,8 +809,12 @@ func (s *service) Start(ctx context.Context, r *taskAPI.StartRequest) (_ *taskAP
 		return nil, err
 	}
 
-	if err = s.checkSandboxLive(); err != nil {
-		return nil, err
+	// A restored VM is already running when the first Start handoff completes.
+	// Do not create a second IO copier and WaitProcess waiter if containerd
+	// repeats that handoff.
+	if r.ExecID == "" && c.restored && c.status == task.Status_RUNNING {
+		shimLog.WithField("container", c.id).Info("Ignoring duplicate Start for restored container")
+		return &taskAPI.StartResponse{Pid: s.hpid}, nil
 	}
 
 	// hold the send lock so that the start events are sent before any exit events in the error case
@@ -881,11 +989,7 @@ func (s *service) ResizePty(ctx context.Context, r *taskAPI.ResizePtyRequest) (_
 		return nil, err
 	}
 
-	if err = s.checkSandboxLive(); err != nil {
-		return nil, err
-	}
-
-	processID := c.id
+	processID := c.initProcessID()
 	if r.ExecID != "" {
 		execs, err := c.getExec(r.ExecID)
 		if err != nil {
@@ -1073,7 +1177,7 @@ func (s *service) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ *emptypb.
 	}
 
 	processStatus := c.status
-	processID := c.id
+	processID := c.initProcessID()
 	if r.ExecID != "" {
 		execs, err := c.getExec(r.ExecID)
 		if err != nil {
@@ -1193,11 +1297,21 @@ func (s *service) CloseIO(ctx context.Context, r *taskAPI.CloseIORequest) (_ *em
 	return empty, nil
 }
 
-// Checkpoint the container
+// Checkpoint saves a Firecracker VM-state artifact for a container with a
+// read-only rootfs. Writable rootfs checkpoint and restore are not supported.
 func (s *service) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskRequest) (_ *emptypb.Empty, err error) {
-	shimLog.WithField("container", r.ID).Debug("Checkpoint() start")
-	defer shimLog.WithField("container", r.ID).Debug("Checkpoint() end")
-	span, _ := katatrace.Trace(s.rootCtx, shimLog, "Checkpoint", shimTracingTags)
+	shimLog.WithFields(logrus.Fields{
+		"container": r.ID,
+		"phase":     "checkpoint",
+	}).Info("checkpoint request started")
+	defer func() {
+		shimLog.WithFields(logrus.Fields{
+			"container": r.ID,
+			"phase":     "checkpoint",
+			"outcome":   map[bool]string{true: "failed", false: "succeeded"}[err != nil],
+		}).Info("checkpoint request finished")
+	}()
+	span, spanCtx := katatrace.Trace(s.rootCtx, shimLog, "Checkpoint", shimTracingTags)
 	defer span.End()
 
 	start := time.Now()
@@ -1206,7 +1320,316 @@ func (s *service) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskReque
 		rpcDurationsHistogram.WithLabelValues("checkpoint").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	return nil, errgrpc.ToGRPCf(errdefs.ErrNotImplemented, "service Checkpoint")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c, err := s.getContainer(r.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	checkpointPaths, err := checkpointPathsFromRequest(r)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.ensureCheckpointBackendSupported(); err != nil {
+		return nil, err
+	}
+	if err := s.ensureCheckpointRootfsSupported(c); err != nil {
+		return nil, err
+	}
+
+	if err := s.sandbox.PauseVM(spanCtx); err != nil {
+		return nil, err
+	}
+
+	if err := s.sandbox.SaveVM(); err != nil {
+		if resumeErr := s.sandbox.ResumeVM(spanCtx); resumeErr != nil {
+			return nil, errors.Wrapf(err, "resume VM after checkpoint failure: %v", resumeErr)
+		}
+		return nil, err
+	}
+
+	if err := s.sandbox.ResumeVM(spanCtx); err != nil {
+		return nil, err
+	}
+
+	if err := s.writeCheckpointArtifacts(spanCtx, c, checkpointPaths); err != nil {
+		return nil, err
+	}
+
+	s.sendL(&eventstypes.TaskCheckpointed{ContainerID: r.ID, Checkpoint: checkpointPaths.ImagePath})
+
+	return empty, nil
+}
+
+type checkpointPaths struct {
+	ImagePath string
+	WorkPath  string
+}
+
+func (s *service) checkpointHypervisorType() vc.HypervisorType {
+	if s != nil && s.config != nil && s.config.HypervisorType != "" {
+		return s.config.HypervisorType
+	}
+	if s != nil && s.sandbox != nil {
+		return s.sandbox.Status().Hypervisor
+	}
+	return ""
+}
+
+func (s *service) ensureCheckpointBackendSupported() error {
+	hypervisorType := s.checkpointHypervisorType()
+	if hypervisorType != vc.FirecrackerHypervisor {
+		return fmt.Errorf("checkpoint is not supported for hypervisor %q", hypervisorType)
+	}
+	return nil
+}
+
+// ensureCheckpointRootfsSupported prevents producing an artifact that claims to
+// be a full checkpoint while silently omitting writable rootfs state. The
+// current Firecracker restore lane reloads VM memory and device state only.
+func (s *service) ensureCheckpointRootfsSupported(c *container) error {
+	if c == nil || c.spec == nil || c.spec.Root == nil || c.spec.Root.Readonly {
+		return nil
+	}
+
+	return fmt.Errorf("checkpoint with writable rootfs is not supported: VM restore artifacts contain memory and device state only")
+}
+
+func checkpointPathsFromRequest(r *taskAPI.CheckpointTaskRequest) (checkpointPaths, error) {
+	if r == nil {
+		return checkpointPaths{}, fmt.Errorf("missing checkpoint request")
+	}
+
+	imagePath := r.Path
+	workPath := r.Path
+
+	if r.Options != nil {
+		var opts runcoptions.CheckpointOptions
+		if err := typeurl.UnmarshalTo(r.Options, &opts); err != nil {
+			return checkpointPaths{}, err
+		}
+		if opts.ImagePath != "" {
+			imagePath = opts.ImagePath
+		}
+		if opts.WorkPath != "" {
+			workPath = opts.WorkPath
+		}
+	}
+
+	if imagePath == "" {
+		return checkpointPaths{}, fmt.Errorf("missing checkpoint image path")
+	}
+	if workPath == "" {
+		workPath = imagePath
+	}
+
+	return checkpointPaths{
+		ImagePath: imagePath,
+		WorkPath:  workPath,
+	}, nil
+}
+
+func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, paths checkpointPaths) error {
+	criPath := checkpointCRIPath(c.id)
+	for _, dir := range []string{paths.ImagePath, paths.WorkPath, criPath} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+
+	for _, dir := range []string{paths.ImagePath, criPath} {
+		if err := s.writeCheckpointVMSnapshot(dir); err != nil {
+			return err
+		}
+	}
+
+	for _, dir := range []string{paths.ImagePath, criPath} {
+		if err := writeCheckpointConfigDump(dir, c.id); err != nil {
+			return err
+		}
+		if err := writeCheckpointSpecDump(dir, c.spec); err != nil {
+			return err
+		}
+		if err := s.writeCheckpointStatusDump(dir, c.id); err != nil {
+			return err
+		}
+		if err := s.writeContainerdStatusFile(dir, c.id); err != nil {
+			return err
+		}
+	}
+	for _, dir := range []string{paths.WorkPath, criPath} {
+		if err := s.writeCheckpointStatsDump(ctx, dir, c.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *service) writeCheckpointVMSnapshot(checkpointPath string) error {
+	if s == nil || s.sandbox == nil {
+		return fmt.Errorf("missing sandbox for checkpoint VM snapshot")
+	}
+
+	hypervisorConfig := s.sandbox.Status().HypervisorConfig
+	snapshotPaths := map[string]string{
+		"memory": hypervisorConfig.MemoryPath,
+		"state":  hypervisorConfig.DevicesStatePath,
+	}
+	for name, sourcePath := range snapshotPaths {
+		if strings.TrimSpace(sourcePath) == "" {
+			return fmt.Errorf("missing %s VM snapshot source path", name)
+		}
+		if err := copyCheckpointFile(sourcePath, filepath.Join(checkpointPath, name)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func copyCheckpointFile(sourcePath, destinationPath string) (retErr error) {
+	// Do not follow a replaced symlink or block while opening a special file.
+	source, err := os.OpenFile(sourcePath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open checkpoint source %s: %w", sourcePath, err)
+	}
+	defer source.Close()
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return fmt.Errorf("stat checkpoint source %s: %w", sourcePath, err)
+	}
+	if !sourceInfo.Mode().IsRegular() || sourceInfo.Size() == 0 {
+		return fmt.Errorf("checkpoint source %s must be a nonempty regular file", sourcePath)
+	}
+	if destinationInfo, err := os.Lstat(destinationPath); err == nil && os.SameFile(sourceInfo, destinationInfo) {
+		return nil
+	}
+
+	destination, err := os.CreateTemp(filepath.Dir(destinationPath), ".checkpoint-*")
+	if err != nil {
+		return fmt.Errorf("create checkpoint destination %s: %w", destinationPath, err)
+	}
+	defer func() {
+		if err := os.Remove(destination.Name()); err != nil && !os.IsNotExist(err) {
+			retErr = fmt.Errorf("checkpoint temporary cleanup failed: %w (copy result: %v)", err, retErr)
+		}
+	}()
+	n, copyErr := io.Copy(destination, source)
+	closeErr := destination.Close()
+	if copyErr != nil {
+		return fmt.Errorf("copy checkpoint source %s to %s: %w", sourcePath, destinationPath, copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close checkpoint destination %s: %w", destinationPath, closeErr)
+	}
+	if n != sourceInfo.Size() {
+		return fmt.Errorf("checkpoint source %s changed size during copy", sourcePath)
+	}
+	if err := os.Rename(destination.Name(), destinationPath); err != nil {
+		return fmt.Errorf("publish checkpoint destination %s: %w", destinationPath, err)
+	}
+	return nil
+}
+
+var checkpointCRIPath = func(containerID string) string {
+	return filepath.Join("/var/lib/containerd/io.containerd.grpc.v1.cri/containers", containerID)
+}
+
+func writeCheckpointConfigDump(checkpointPath, containerID string) error {
+	cfg := checkpointConfigDump{
+		ID:             containerID,
+		Name:           containerID,
+		CheckpointedAt: time.Now(),
+	}
+	return writeCheckpointJSONFile(checkpointPath, checkpointConfigDumpFile, &cfg)
+}
+
+func writeCheckpointSpecDump(checkpointPath string, spec *specs.Spec) error {
+	if spec == nil {
+		spec = &specs.Spec{}
+	}
+	return writeCheckpointJSONFile(checkpointPath, checkpointSpecDumpFile, spec)
+}
+
+func (s *service) writeCheckpointStatusDump(checkpointPath, containerID string) error {
+	status, err := s.sandbox.StatusContainer(containerID)
+	if err != nil {
+		return err
+	}
+
+	dump := &criruntime.ContainerStatus{
+		Id:        containerID,
+		Metadata:  &criruntime.ContainerMetadata{Name: containerID},
+		State:     checkpointContainerState(status.State.State),
+		StartedAt: status.StartTime.UnixNano(),
+		Annotations: func() map[string]string {
+			if status.Annotations == nil {
+				return map[string]string{}
+			}
+			return status.Annotations
+		}(),
+	}
+	return writeCheckpointJSONFile(checkpointPath, checkpointStatusDumpFile, dump)
+}
+
+func checkpointContainerState(state types.StateString) criruntime.ContainerState {
+	switch state {
+	case types.StateRunning:
+		return criruntime.ContainerState_CONTAINER_RUNNING
+	case types.StateStopped:
+		return criruntime.ContainerState_CONTAINER_EXITED
+	case types.StateReady:
+		return criruntime.ContainerState_CONTAINER_CREATED
+	default:
+		return criruntime.ContainerState_CONTAINER_UNKNOWN
+	}
+}
+
+func (s *service) writeContainerdStatusFile(checkpointPath, containerID string) error {
+	status, err := s.sandbox.StatusContainer(containerID)
+	if err != nil {
+		return err
+	}
+
+	containerdStatus := checkpointContainerdStatus{
+		Pid: s.hpid,
+	}
+	if !status.StartTime.IsZero() {
+		containerdStatus.StartedAt = status.StartTime.UnixNano()
+	}
+	if status.State.State == types.StateStopped {
+		containerdStatus.FinishedAt = time.Now().UnixNano()
+	}
+
+	return writeCheckpointJSONFile(checkpointPath, checkpointStatusFile, &containerdStatus)
+}
+
+func (s *service) writeCheckpointStatsDump(ctx context.Context, checkpointPath, containerID string) error {
+	containerStats, err := s.sandbox.StatsContainer(ctx, containerID)
+	if err != nil {
+		return err
+	}
+
+	statsDump := map[string]uint64{}
+	if containerStats.CgroupStats != nil {
+		statsDump["memory_usage"] = containerStats.CgroupStats.MemoryStats.Usage.Usage
+		statsDump["memory_limit"] = containerStats.CgroupStats.MemoryStats.Usage.Limit
+		statsDump["cpu_total_usage"] = containerStats.CgroupStats.CPUStats.CPUUsage.TotalUsage
+	}
+
+	return writeCheckpointJSONFile(checkpointPath, checkpointStatsDumpFile, statsDump)
+}
+
+func writeCheckpointJSONFile(checkpointPath, fileName string, value interface{}) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	return os.WriteFile(filepath.Join(checkpointPath, fileName), data, 0o600)
 }
 
 // Connect returns shim information such as the shim's pid

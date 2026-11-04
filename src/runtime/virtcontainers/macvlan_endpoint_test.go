@@ -35,7 +35,7 @@ func TestCreateMacvlanEndpoint(t *testing.T) {
 		EndpointType: MacvlanEndpointType,
 	}
 
-	result, err := createMacvlanNetworkEndpoint(4, "", DefaultNetInterworkingModel)
+	result, err := createMacvlanNetworkEndpoint(4, "", "", DefaultNetInterworkingModel)
 	assert.NoError(t, err)
 
 	// the resulting ID  will be random - so let's overwrite to test the rest of the flow

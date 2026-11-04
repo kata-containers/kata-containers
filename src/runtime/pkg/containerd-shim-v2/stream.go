@@ -149,7 +149,11 @@ func ioCopy(shimLog *logrus.Entry, exitch, stdinCloser chan struct{}, tty *ttyIO
 
 	wg.Wait()
 	tty.close()
-	close(exitch)
+	select {
+	case <-exitch:
+	default:
+		close(exitch)
+	}
 	shimLog.Debug("all io stream copy goroutines exited")
 }
 

@@ -1590,6 +1590,13 @@ func (clh *cloudHypervisor) ResumeVM(ctx context.Context) error {
 	return nil
 }
 
+// RestoreVM is not supported by the CLH backend: the CLH restore flow is
+// driven by the VM configuration at launch (vm.restore() on a sandbox created
+// from a snapshot template), not by a post-launch API call.
+func (clh *cloudHypervisor) RestoreVM(ctx context.Context, resume bool) error {
+	return fmt.Errorf("RestoreVM is not implemented for cloud-hypervisor")
+}
+
 // StopVM will stop the Sandbox's VM.
 func (clh *cloudHypervisor) StopVM(ctx context.Context, waitOnly bool) (err error) {
 	clh.mu.Lock()

@@ -12,6 +12,7 @@ import (
 	"path"
 	"testing"
 
+	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 
 	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
@@ -104,6 +105,12 @@ func newTestRuntimeConfig(dir string, create bool) (oci.RuntimeConfig, error) {
 		HypervisorType:   vc.QemuHypervisor,
 		HypervisorConfig: hypervisorConfig,
 	}, nil
+}
+
+func TestIsVMRestoreSpec(t *testing.T) {
+	assert.False(t, isVMRestoreSpec(specs.Spec{}))
+	assert.False(t, isVMRestoreSpec(specs.Spec{Annotations: map[string]string{restoreIntentAnnotation: "false"}}))
+	assert.True(t, isVMRestoreSpec(specs.Spec{Annotations: map[string]string{restoreIntentAnnotation: "true"}}))
 }
 
 func TestNoNeedForOutput(t *testing.T) {

@@ -10,6 +10,7 @@ package containerdshim
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -72,6 +73,42 @@ func copyLayersToMounts(rootFs *virtcontainers.RootFs, spec *specs.Spec) error {
 	return nil
 }
 
+type restoreMetadata struct {
+	checkpointPath   string
+	guestContainerID string
+}
+
+func parseRestoreMetadata(r *taskAPI.CreateTaskRequest) (*restoreMetadata, error) {
+	if r == nil {
+		return nil, nil
+	}
+
+	restorePath := strings.TrimSpace(r.Checkpoint)
+	if restorePath == "" {
+		return nil, nil
+	}
+
+	configPath := filepath.Join(restorePath, checkpointConfigDumpFile)
+	configFile, err := os.Open(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("open restore checkpoint metadata %s: %w", configPath, err)
+	}
+	defer configFile.Close()
+
+	var checkpointConfig checkpointConfigDump
+	if err := json.NewDecoder(configFile).Decode(&checkpointConfig); err != nil {
+		return nil, fmt.Errorf("decode restore checkpoint metadata %s: %w", configPath, err)
+	}
+	if checkpointConfig.ID == "" {
+		return nil, fmt.Errorf("restore checkpoint metadata %s has no container ID", configPath)
+	}
+
+	return &restoreMetadata{
+		checkpointPath:   restorePath,
+		guestContainerID: checkpointConfig.ID,
+	}, nil
+}
+
 func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*container, error) {
 	rootFs := virtcontainers.RootFs{}
 	if len(r.Rootfs) == 1 {
@@ -95,6 +132,9 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 	if err != nil {
 		return nil, err
 	}
+	if r.Checkpoint != "" && isVMRestoreSpec(*ociSpec) {
+		containerType = virtcontainers.SingleContainer
+	}
 
 	disableOutput := noNeedForOutput(detach, ociSpec.Process.Terminal)
 	rootfs := filepath.Join(r.Bundle, "rootfs")
@@ -102,6 +142,24 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 	runtimeConfig, err := loadRuntimeConfig(s, r)
 	if err != nil {
 		return nil, err
+	}
+
+	restore, err := parseRestoreMetadata(r)
+	if err != nil {
+		shimLog.WithError(err).WithField("container", r.ID).Error("restore checkpoint metadata rejected")
+		return nil, err
+	}
+	if restore != nil {
+		shimLog.WithFields(logrus.Fields{
+			"container":      r.ID,
+			"containerType":  containerType,
+			"guestContainer": restore.guestContainerID,
+			"phase":          "create",
+		}).Info("restore checkpoint metadata accepted")
+	}
+	if restore != nil && containerType == virtcontainers.PodContainer {
+		shimLog.WithField("container", r.ID).Warn("rejecting restore on workload container; restore must create sandbox")
+		return nil, fmt.Errorf("restore is only supported when creating the sandbox container")
 	}
 
 	switch containerType {
@@ -126,6 +184,9 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		}
 		_, err = katatrace.CreateTracer("kata", jaegerConfig)
 		if err != nil {
+			if restore != nil {
+				return nil, fmt.Errorf("restore tracer setup failed: %w", err)
+			}
 			return nil, err
 		}
 
@@ -155,6 +216,9 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		}
 
 		if rootFs.Mounted, err = checkAndMount(s, r); err != nil {
+			if restore != nil {
+				return nil, fmt.Errorf("restore rootfs setup failed: %w", err)
+			}
 			return nil, err
 		}
 
@@ -192,14 +256,27 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 		// ctx will be canceled after this rpc service call, but the sandbox will live
 		// across multiple rpc service calls.
 		//
-		sandbox, _, err := katautils.CreateSandbox(s.ctx, vci, *ociSpec, *s.config, rootFs, r.ID, bundlePath, disableOutput, false)
+		var restoreConfig *virtcontainers.VMRestoreConfig
+		if restore != nil {
+			restoreConfig = &virtcontainers.VMRestoreConfig{
+				SourcePath:       restore.checkpointPath,
+				GuestContainerID: restore.guestContainerID,
+			}
+		}
+		sandbox, _, err := katautils.CreateSandbox(s.ctx, vci, *ociSpec, *s.config, rootFs, r.ID, bundlePath, disableOutput, false, restoreConfig)
 		if err != nil {
+			if restore != nil {
+				return nil, fmt.Errorf("restore sandbox creation failed: %w", err)
+			}
 			return nil, err
 		}
 		s.sandbox = sandbox
 		rollbackRootlessSetup = nil
 		pid, err := s.sandbox.GetHypervisorPid()
 		if err != nil {
+			if restore != nil {
+				return nil, fmt.Errorf("restore hypervisor pid lookup failed: %w", err)
+			}
 			return nil, err
 		}
 		s.hpid = uint32(pid)
@@ -243,6 +320,10 @@ func create(ctx context.Context, s *service, r *taskAPI.CreateTaskRequest) (*con
 	container, err := newContainer(s, r, containerType, ociSpec, rootFs.Mounted)
 	if err != nil {
 		return nil, err
+	}
+	container.restored = restore != nil
+	if restore != nil {
+		container.guestProcessID = restore.guestContainerID
 	}
 
 	return container, nil
