@@ -171,8 +171,7 @@ mod tests {
         // this test has to run as root, so has to manually cleanup afterwards
         skip_if_not_root!();
 
-        // create KATA_DIRECT_VOLUME_ROOT_PATH first as safe_path::scoped_join
-        // requires prefix dir to exist
+        // Create the direct-volume root first because scoped_join requires it.
         fs::create_dir_all(KATA_DIRECT_VOLUME_ROOT_PATH)
             .expect("create kata direct volume root path failed");
 
