@@ -1409,9 +1409,9 @@ Includes:
 - `qemu-nvidia-gpu-snp` and `qemu-nvidia-gpu-snp-runtime-rs` - GPU with AMD SEV-SNP (amd64)
 - `qemu-nvidia-gpu-tdx` and `qemu-nvidia-gpu-tdx-runtime-rs` - GPU with Intel TDX (amd64)
 
-The RuntimeClasses select on `nvidia.com/cc.ready.state`, the label the NVIDIA GPU
-Operator sets, so a node serves either the plain or the confidential handlers
-depending on the mode its GPUs are in. See
+The RuntimeClasses select on `nvidia.com/cc.ready.state`, the label
+kata-device-provisioner sets, so a node serves either the plain or the
+confidential handlers depending on the mode its GPUs are in. See
 [NVIDIA GPU passthrough and Kata QEMU](use-cases/NVIDIA-GPU-passthrough-and-Kata-QEMU.md)
 for the full setup.
 
@@ -1577,8 +1577,7 @@ Use `affinity` when you need more granular scheduling controls than
 `nodeSelector` alone. `nodeSelector` only matches exact key/value pairs on a
 node; affinity gives you `matchExpressions` (e.g. `In`, `NotIn`) and rules
 about other pods on the same node. For example, you might want kata-deploy on
-nodes reserved for your platform team but *not* on nodes that run the GPU
-operator.
+nodes reserved for your platform team.
 
 !!! info "`nodeAffinity` selects nodes in both modes; pod affinity only in `daemonset` mode"
     `affinity.nodeAffinity` is the match-expression form of `nodeSelector` and, like
@@ -1608,15 +1607,6 @@ affinity:
               operator: In
               values:
                 - platform-team
-  podAntiAffinity:
-    requiredDuringSchedulingIgnoredDuringExecution:
-      - labelSelector:
-          matchExpressions:
-            - key: app
-              operator: In
-              values:
-                - gpu-operator
-        topologyKey: kubernetes.io/hostname
 ```
 
 When `node-feature-discovery.enabled=true`, the chart also merges in a
