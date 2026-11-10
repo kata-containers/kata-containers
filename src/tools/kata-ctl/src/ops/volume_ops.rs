@@ -6,7 +6,6 @@
 use crate::args::{DirectVolSubcommand, DirectVolumeCommand};
 
 use anyhow::{anyhow, Ok, Result};
-use futures::executor;
 use hyper::StatusCode;
 use kata_types::mount::{
     get_volume_mount_info, join_path, DirectVolumeMountInfo, KATA_DIRECT_VOLUME_ROOT_PATH,
@@ -33,6 +32,13 @@ macro_rules! sl {
     };
 }
 
+fn run_async<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(future)
+}
+
 pub fn handle_direct_volume(vol_cmd: DirectVolumeCommand) -> Result<()> {
     if !nix::unistd::Uid::effective().is_root() {
         return Err(anyhow!(
@@ -44,9 +50,9 @@ pub fn handle_direct_volume(vol_cmd: DirectVolumeCommand) -> Result<()> {
         DirectVolSubcommand::Add(args) => add(&args.volume_path, &args.mount_info)?,
         DirectVolSubcommand::Remove(args) => remove(&args.volume_path)?,
         DirectVolSubcommand::Stats(args) => {
-            executor::block_on(stats(&args.volume_path, args.sandbox_id.as_deref()))?
+            run_async(stats(&args.volume_path, args.sandbox_id.as_deref()))?
         }
-        DirectVolSubcommand::Resize(args) => executor::block_on(resize(
+        DirectVolSubcommand::Resize(args) => run_async(resize(
             &args.volume_path,
             args.resize_size,
             args.sandbox_id.as_deref(),
