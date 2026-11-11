@@ -91,6 +91,20 @@ pub trait K8sResource {
         panic!("Unsupported");
     }
 
+    fn get_pod_spec(&self) -> &pod::PodSpec {
+        panic!("Unsupported");
+    }
+
+    /// Anchored regex of the CreateSandboxRequest hostname. A pod gets its
+    /// name as hostname unless its spec, or its controller, says otherwise.
+    fn get_sandbox_hostname(&self, any_name: &str) -> String {
+        self.get_pod_spec().sandbox_hostname(
+            self.get_sandbox_name(),
+            self.get_namespace().as_deref(),
+            any_name,
+        )
+    }
+
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {
         panic!("Unsupported");
     }

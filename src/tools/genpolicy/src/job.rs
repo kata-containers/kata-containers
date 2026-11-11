@@ -133,6 +133,19 @@ impl yaml::K8sResource for Job {
         &self.spec.template.spec.containers
     }
 
+    fn get_pod_spec(&self) -> &pod::PodSpec {
+        &self.spec.template.spec
+    }
+
+    fn get_sandbox_hostname(&self, any_name: &str) -> String {
+        self.spec.sandbox_hostname(
+            yaml::name_regex_from_meta(&self.metadata),
+            self.get_sandbox_name(),
+            self.get_namespace().as_deref(),
+            any_name,
+        )
+    }
+
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {
         if let Some(metadata) = &self.spec.template.metadata {
             return &metadata.annotations;
@@ -187,5 +200,26 @@ impl yaml::K8sResource for Job {
 impl JobSpec {
     pub fn is_indexed(&self) -> bool {
         self.completionMode.as_deref() == Some("Indexed")
+    }
+
+    // The Job controller gives the pods of an Indexed Job the hostname
+    // <job>-<index>, which is their name without its random suffix.
+    pub fn sandbox_hostname(
+        &self,
+        job_name: Option<String>,
+        pod_name: Option<String>,
+        namespace: Option<&str>,
+        any_name: &str,
+    ) -> String {
+        let spec = &self.template.spec;
+        if self.is_indexed() {
+            spec.indexed_job_pod().sandbox_hostname(
+                job_name.map(|job_name| format!("{job_name}-[0-9]+")),
+                namespace,
+                any_name,
+            )
+        } else {
+            spec.sandbox_hostname(pod_name, namespace, any_name)
+        }
     }
 }

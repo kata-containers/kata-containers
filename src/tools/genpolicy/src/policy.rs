@@ -504,6 +504,11 @@ pub struct Devices {
 pub struct SandboxData {
     /// Expected value of the CreateSandboxRequest storages field.
     pub storages: Vec<agent::Storage>,
+
+    /// Anchored regex of the CreateSandboxRequest hostname field, derived
+    /// from each pod spec.
+    #[serde(default)]
+    pub hostname: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -646,17 +651,21 @@ impl AgentPolicy {
     pub fn generate_initdata_anno(&self, resource: &dyn yaml::K8sResource) -> String {
         let yaml_containers = resource.get_containers();
         let mut policy_containers = Vec::new();
+        let settings = &self.config.settings;
 
         for (i, yaml_container) in yaml_containers.iter().enumerate() {
             debug!("generate_initdata_anno: ========================= Container {i}");
             policy_containers.push(self.get_container_policy(resource, yaml_container, i == 0));
         }
 
+        let mut sandbox = settings.sandbox.clone();
+        sandbox.hostname = resource.get_sandbox_hostname(&settings.common.dns_label);
+
         let policy_data = policy::PolicyData {
             containers: policy_containers,
-            request_defaults: self.config.settings.request_defaults.clone(),
-            common: self.config.settings.common.clone(),
-            sandbox: self.config.settings.sandbox.clone(),
+            request_defaults: settings.request_defaults.clone(),
+            common: settings.common.clone(),
+            sandbox,
             devices: self.config.settings.devices.clone(),
             cluster_config: self.config.settings.cluster_config.clone(),
         };

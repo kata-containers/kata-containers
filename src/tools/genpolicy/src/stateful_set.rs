@@ -164,6 +164,22 @@ impl yaml::K8sResource for StatefulSet {
         &self.spec.template.spec.containers
     }
 
+    fn get_pod_spec(&self) -> &pod::PodSpec {
+        &self.spec.template.spec
+    }
+
+    fn get_sandbox_hostname(&self, any_name: &str) -> String {
+        self.spec
+            .template
+            .spec
+            .stateful_set_pod(&self.spec.serviceName)
+            .sandbox_hostname(
+                self.get_sandbox_name(),
+                self.get_namespace().as_deref(),
+                any_name,
+            )
+    }
+
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {
         if let Some(metadata) = &self.spec.template.metadata {
             return &metadata.annotations;
