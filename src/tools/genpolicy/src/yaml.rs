@@ -305,13 +305,18 @@ pub async fn k8s_resource_init(spec: &mut pod::PodSpec, config: &Config) {
         container.init(config).await;
     }
 
-    pod::add_pause_container(&mut spec.containers, config).await;
+    // The Sandbox API has no pause container.
+    let has_pause = config.settings.cluster_config.runtime_api == policy::RuntimeApi::Task;
+    if has_pause {
+        pod::add_pause_container(&mut spec.containers, config).await;
+    }
 
     if let Some(init_containers) = &spec.initContainers {
         for container in init_containers {
             let mut new_container = container.clone();
             new_container.init(config).await;
-            spec.containers.insert(1, new_container);
+            spec.containers
+                .insert(usize::from(has_pause), new_container);
         }
     }
 }

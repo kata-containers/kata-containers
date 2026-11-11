@@ -477,6 +477,24 @@ pub struct ClusterConfig {
     /// (e.g. "nsdelegate", "memory_recursiveprot" on newer kernels).
     #[serde(default)]
     pub cgroup_mount_extras_allowed: Vec<String>,
+
+    /// Runtime API used to create the pod sandbox. The generated policy only
+    /// allows the requests and mount sources of that API. There is no default,
+    /// and no value allowing both: a policy states which API its pods use.
+    #[serde(skip_serializing)]
+    pub runtime_api: RuntimeApi,
+}
+
+/// How the runtime creates the pod sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeApi {
+    /// Task API (containerd podsandbox, CRI-O): a pause container is
+    /// created and system files are shared from the host.
+    Task,
+    /// Sandbox API (containerd shim sandboxer): no pause container, and
+    /// system files are written by the agent in the guest.
+    Sandbox,
 }
 
 /// Describes patterns for supported VFIO devices.
@@ -652,10 +670,16 @@ impl AgentPolicy {
         let yaml_containers = resource.get_containers();
         let mut policy_containers = Vec::new();
         let settings = &self.config.settings;
+        // k8s_resource_init() only adds a pause container for the Task API.
+        let has_pause = settings.cluster_config.runtime_api == RuntimeApi::Task;
 
         for (i, yaml_container) in yaml_containers.iter().enumerate() {
             debug!("generate_initdata_anno: ========================= Container {i}");
-            policy_containers.push(self.get_container_policy(resource, yaml_container, i == 0));
+            policy_containers.push(self.get_container_policy(
+                resource,
+                yaml_container,
+                has_pause && i == 0,
+            ));
         }
 
         let mut sandbox = settings.sandbox.clone();
