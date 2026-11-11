@@ -118,11 +118,12 @@ shims:
 `shim` selects Sandbox API, which needs a Rust runtime and containerd 2 or
 newer. kata-deploy checks both before it installs any artifact or changes the
 containerd configuration, and fails the installation with the reason when
-either is missing or the containerd version cannot be determined. containerd's
-shim sandbox controller must be usable as well; kata-deploy does not check
-that, and pods of the handler fail to start without it. It never replaces the
-requested controller with another one, so the API a handler uses is the one its
-agent policies were generated for.
+either is missing or the containerd version cannot be determined. Before
+writing the handler it also asks the running daemon for its shim sandbox
+controller, and fails the installation when that controller is missing,
+disabled, failed to initialize, or the daemon cannot be reached within a few
+seconds. It never replaces the requested controller with another one, so the
+API a handler uses is the one its agent policies were generated for.
 
 Custom runtimes inherit their base shim's setting unless
 `customRuntimes.runtimes.<name>.containerd.sandboxer` is specified. An explicit
