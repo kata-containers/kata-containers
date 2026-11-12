@@ -222,13 +222,7 @@ impl DragonballInner {
                     "Dragonball boot layout disagrees with checkpoint topology"
                 ));
             }
-            let host_memory_mb = nix::sys::sysinfo::sysinfo()?.ram_total() / (1024 * 1024);
-            if u64::from(layout.memory_mb) > host_memory_mb {
-                return Err(anyhow!(
-                    "Dragonball checkpoint requires {} MiB, target host has {host_memory_mb} MiB",
-                    layout.memory_mb
-                ));
-            }
+            resource_topology.validate_host_memory()?;
             self.config.cpu_info.default_vcpus = f32::from(layout.vcpus);
             self.config.cpu_info.default_maxvcpus = u32::from(layout.max_vcpus);
             self.config.memory_info.default_memory = layout.memory_mb;

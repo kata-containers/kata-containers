@@ -64,6 +64,68 @@ const MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const WORKLOAD_MIGRATION_BANDWIDTH: u64 = 1024 * 1024 * 1024;
 const WORKLOAD_STATE_FILE: &str = "state";
 
+/// QEMU boot-time resource settings needed before loading workload state.
+pub const WORKLOAD_BOOT_LAYOUT_FILE: &str = "boot-layout.json";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct BootLayout {
+    boot_vcpus: u32,
+    max_vcpus: u32,
+    boot_memory_mb: u32,
+    max_memory_mb: u32,
+    memory_slots: u32,
+    virtio_mem: bool,
+}
+
+impl BootLayout {
+    fn load(restore: &VmRestoreOptions) -> Result<Self> {
+        let path = restore.state_path.join(WORKLOAD_BOOT_LAYOUT_FILE);
+        let data =
+            fs::read(&path).with_context(|| format!("read QEMU boot layout {}", path.display()))?;
+        let layout: Self = serde_json::from_slice(&data).context("decode QEMU boot layout")?;
+        layout.validate(restore.resource_topology)?;
+        restore.resource_topology.validate_host_memory()?;
+        Ok(layout)
+    }
+
+    fn from_config(config: &HypervisorConfig) -> Self {
+        Self {
+            boot_vcpus: config.cpu_info.default_vcpus.ceil() as u32,
+            max_vcpus: config.cpu_info.default_maxvcpus,
+            boot_memory_mb: config.memory_info.default_memory,
+            max_memory_mb: config.memory_info.default_maxmemory,
+            memory_slots: config.memory_info.memory_slots,
+            virtio_mem: config.memory_info.enable_virtio_mem,
+        }
+    }
+
+    fn validate(&self, topology: VmResourceTopology) -> Result<()> {
+        if self.boot_vcpus == 0
+            || self.boot_vcpus > self.max_vcpus
+            || topology.vcpus == 0
+            || topology.vcpus > self.max_vcpus
+            || self.boot_memory_mb == 0
+            || self.boot_memory_mb > topology.memory_mb
+            || (self.max_memory_mb != 0 && topology.memory_mb > self.max_memory_mb)
+        {
+            return Err(anyhow!(
+                "QEMU boot layout conflicts with checkpoint topology"
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply(self, config: &mut HypervisorConfig) {
+        config.cpu_info.default_vcpus = self.boot_vcpus as f32;
+        config.cpu_info.default_maxvcpus = self.max_vcpus;
+        config.memory_info.default_memory = self.boot_memory_mb;
+        config.memory_info.default_maxmemory = self.max_memory_mb;
+        config.memory_info.memory_slots = self.memory_slots;
+        config.memory_info.enable_virtio_mem = self.virtio_mem;
+    }
+}
+
 fn migration_file_uri(path: &Path) -> String {
     format!("file:{}", path.display())
 }
@@ -1130,6 +1192,12 @@ impl QemuInner {
         timeout: Option<Duration>,
     ) -> Result<VmResourceTopology> {
         let topology = self.current_resource_topology().await?;
+        if !self.config.vm_template.boot_from_template {
+            let layout = BootLayout::from_config(&self.config);
+            layout.validate(topology)?;
+            let path = state_path.join(WORKLOAD_BOOT_LAYOUT_FILE);
+            fs::write(&path, serde_json::to_vec(&layout)?)?;
+        }
 
         self.save_vm_to(
             &state_path.join(WORKLOAD_STATE_FILE),
@@ -1155,6 +1223,10 @@ impl QemuInner {
             return Err(anyhow!("VM restore must be configured before QEMU starts"));
         }
 
+        if !self.config.vm_template.boot_from_template {
+            let layout = BootLayout::load(&restore).map_err(VmmNotSpawned)?;
+            layout.apply(&mut self.config);
+        }
         restore.state_path = restore.state_path.join(WORKLOAD_STATE_FILE);
         self.restore = Some(restore);
 
@@ -2013,6 +2085,52 @@ mod tests {
     use crate::qemu::Qemu;
     use crate::Hypervisor;
     use rstest::rstest;
+
+    #[test]
+    fn workload_restore_uses_source_qemu_boot_layout() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut inner = QemuInner::new(sender);
+        inner.config.cpu_info.default_vcpus = 4.0;
+        inner.config.cpu_info.default_maxvcpus = 8;
+        inner.config.memory_info.default_memory = 2048;
+        inner.config.memory_info.default_maxmemory = 4096;
+        inner.config.memory_info.memory_slots = 8;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = || VmRestoreOptions {
+            state_path: dir.path().to_owned(),
+            network_macs: vec![],
+            resource_topology: VmResourceTopology {
+                vcpus: 2,
+                memory_mb: 1536,
+            },
+        };
+        assert!(inner.configure_restore(Some(options())).is_err());
+        let layout = BootLayout {
+            boot_vcpus: 1,
+            max_vcpus: 4,
+            boot_memory_mb: 1024,
+            max_memory_mb: 2048,
+            memory_slots: 4,
+            virtio_mem: true,
+        };
+        let mut invalid = options();
+        invalid.resource_topology.vcpus = 5;
+        fs::write(
+            dir.path().join(WORKLOAD_BOOT_LAYOUT_FILE),
+            serde_json::to_vec(&layout).unwrap(),
+        )
+        .unwrap();
+        assert!(inner.configure_restore(Some(invalid)).is_err());
+        assert!(inner.restore.is_none());
+        inner.configure_restore(Some(options())).unwrap();
+        assert_eq!(inner.config.cpu_info.default_vcpus, 1.0);
+        assert_eq!(inner.config.cpu_info.default_maxvcpus, 4);
+        assert_eq!(inner.config.memory_info.default_memory, 1024);
+        assert_eq!(inner.config.memory_info.default_maxmemory, 2048);
+        assert_eq!(inner.config.memory_info.memory_slots, 4);
+        assert!(inner.config.memory_info.enable_virtio_mem);
+    }
 
     #[tokio::test]
     async fn a_qemu_that_exits_before_qmp_is_ready_is_reported_at_once() {

@@ -15,7 +15,13 @@ use crate::factory::vm::VmConfig;
 use crate::sandbox::VirtSandbox;
 
 pub(super) fn uses_source_layout(hypervisor: &str, template: bool) -> bool {
-    hypervisor == hypervisor::HYPERVISOR_DRAGONBALL && !template
+    !template
+        && matches!(
+            hypervisor,
+            hypervisor::HYPERVISOR_DRAGONBALL
+                | hypervisor::HYPERVISOR_QEMU
+                | hypervisor::HYPERVISOR_NAME_CH
+        )
 }
 
 pub(super) const RUNTIME_ASSET_IDENTITY_OPTION: &str =
@@ -127,12 +133,15 @@ fn runtime_config_fingerprint(
     options: &HashMap<String, String>,
 ) -> Result<String> {
     if source_layout {
-        // The backend reconstructs boot sizes from its native snapshot. The
-        // target memory hotplug ceiling still applies to subsequent resizes.
+        // The backend restores boot sizes from its own snapshot. A ceiling
+        // used only for host-side resize policy remains on the target.
         config.cpu_info.default_vcpus = 0.0;
         config.cpu_info.default_maxvcpus = 0;
         config.memory_info.default_memory = 0;
         config.memory_info.default_maxmemory = 0;
+        // QEMU restores slots from its layout. Dragonball and CLH do not
+        // use this Kata setting to configure the restored VM.
+        config.memory_info.memory_slots = 0;
     }
     let assets = runtime_asset_identities(options, &config)?;
     let has_assets = !assets.is_empty();
@@ -243,8 +252,24 @@ mod tests {
             strict_fingerprint(target.clone(), &options).unwrap()
         );
         let fingerprint = |config| runtime_config_fingerprint(config, true, &options).unwrap();
-        let expected = fingerprint(source);
+        let expected = fingerprint(source.clone());
         assert_eq!(expected, fingerprint(target.clone()));
+        let mut different_slots = source.clone();
+        different_slots.memory_info.memory_slots += 1;
+        assert_eq!(expected, fingerprint(different_slots.clone()));
+        assert_ne!(
+            strict_fingerprint(source, &options).unwrap(),
+            strict_fingerprint(different_slots, &options).unwrap()
+        );
+        for backend in [
+            hypervisor::HYPERVISOR_QEMU,
+            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_DRAGONBALL,
+        ] {
+            assert!(uses_source_layout(backend, false));
+            assert!(!uses_source_layout(backend, true));
+        }
+        assert!(!uses_source_layout("firecracker", false));
         target.memory_info.default_memory = 2048;
         target.cpu_info.default_vcpus = 4.0;
         target.cpu_info.default_maxvcpus = 8;
