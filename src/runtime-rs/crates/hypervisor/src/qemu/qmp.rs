@@ -53,6 +53,7 @@ impl qapi_spec::Command for MigrateSetMode {
 
 /// default qmp connection read timeout
 const DEFAULT_QMP_READ_TIMEOUT: u64 = 5000;
+const DEFAULT_QMP_WRITE_TIMEOUT: u64 = 5000;
 const DEFAULT_QMP_CONNECT_DEADLINE_MS: u64 = 50000;
 const DEFAULT_QMP_RETRY_SLEEP_MS: u64 = 50;
 
@@ -226,6 +227,9 @@ impl Qmp {
             stream
                 .set_read_timeout(Some(Duration::from_millis(DEFAULT_QMP_READ_TIMEOUT)))
                 .context("set qmp read timeout")?;
+            stream
+                .set_write_timeout(Some(Duration::from_millis(DEFAULT_QMP_WRITE_TIMEOUT)))
+                .context("set qmp write timeout")?;
 
             let mut qmp = Qmp {
                 qmp: QmpClient {

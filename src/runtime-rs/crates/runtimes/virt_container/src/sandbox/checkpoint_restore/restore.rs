@@ -28,9 +28,9 @@ use super::{
     PendingRestore,
 };
 use crate::sandbox::startup::StartMode;
-use hypervisor::{VmResourceTopology, VmRestoreOptions, HYPERVISOR_DRAGONBALL};
+use hypervisor::{VmResourceTopology, VmRestoreOptions};
 use persist::sandbox_persist::Persist;
-use resource::{cpu_mem::ResourceBaselines, ResourceConfig};
+use resource::cpu_mem::ResourceBaselines;
 use tokio::time::timeout;
 
 const DEFAULT_RESTORE_ROOT: &str = "/var/lib/kata-containers/restore";
@@ -107,15 +107,14 @@ pub(in crate::sandbox) struct RestoreBoot {
 }
 
 impl RestoreBoot {
-    /// Append restored device configs after the base configs, then return
-    /// the VM restore options.
-    fn into_restore_options(
+    pub(in crate::sandbox) fn into_parts(
         self,
-        resources: &mut Vec<ResourceConfig>,
-    ) -> (VmRestoreOptions, Option<ResourceBaselines>) {
-        // Append workload disks after the base devices to preserve the saved topology.
-        resources.extend(self.blocks.into_iter().map(ResourceConfig::RestoredBlock));
-        (self.options, self.baselines)
+    ) -> (
+        VmRestoreOptions,
+        Vec<hypervisor::BlockDeviceModern>,
+        Option<ResourceBaselines>,
+    ) {
+        (self.options, self.blocks, self.baselines)
     }
 }
 
@@ -417,32 +416,8 @@ impl VirtSandbox {
         Ok(RestoreSandboxInfo { tasks })
     }
 
-    pub(in crate::sandbox) async fn prepare_vm_restore(
-        &self,
-        resources: &mut Vec<ResourceConfig>,
-        mode: StartMode,
-    ) -> (Option<VmRestoreOptions>, Option<ResourceBaselines>) {
-        let hypervisor_name = self
-            .resource_manager
-            .config()
-            .await
-            .runtime
-            .hypervisor_name
-            .clone();
-
-        let restore_boot = self.restore_state.write().await.take_boot();
-
-        if matches!(mode, StartMode::Restore) && hypervisor_name != HYPERVISOR_DRAGONBALL {
-            resources.retain(|r| !matches!(r, ResourceConfig::VmRootfs(_)));
-        }
-
-        match restore_boot {
-            Some(boot) => {
-                let (options, baselines) = boot.into_restore_options(resources);
-                (Some(options), baselines)
-            }
-            None => (None, None),
-        }
+    pub(in crate::sandbox) async fn take_restore_boot(&self) -> Option<RestoreBoot> {
+        self.restore_state.write().await.take_boot()
     }
 
     pub(crate) async fn connect_restored_agent(&self, address: &str) -> Result<()> {

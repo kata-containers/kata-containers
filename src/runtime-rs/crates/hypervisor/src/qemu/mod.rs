@@ -6,6 +6,7 @@
 mod block_source;
 mod cmdline_generator;
 mod inner;
+pub use inner::WORKLOAD_BOOT_LAYOUT_FILE;
 mod qmp;
 
 use crate::device::pci_path::PciPath;
@@ -67,9 +68,10 @@ impl Hypervisor for Qemu {
         netns: Option<String>,
         _annotations: &HashMap<String, String>,
         selinux_label: Option<String>,
+        options: &VmStartOptions,
     ) -> Result<()> {
         let mut inner = self.inner.write().await;
-        inner.prepare_vm(id, netns, selinux_label).await
+        inner.prepare_vm(id, netns, selinux_label, options).await
     }
 
     async fn start_vm(&self, options: VmStartOptions) -> Result<()> {

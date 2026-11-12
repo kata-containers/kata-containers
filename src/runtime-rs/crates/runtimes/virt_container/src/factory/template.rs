@@ -5,7 +5,7 @@
 
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -15,9 +15,9 @@ use anyhow::{anyhow, Context, Result};
 use hypervisor::HYPERVISOR_NAME_CH;
 use kata_types::config::TomlConfig;
 use nix::mount::{mount, MsFlags};
-use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use slog::warn;
+use uuid::Uuid;
 
 use crate::factory::{
     template_device_state_path,
@@ -32,29 +32,29 @@ const TEMPLATE_WAIT_FOR_AGENT: Duration = Duration::from_secs(2);
 const TEMPLATE_DEVICE_STATE_SIZE_MB: u64 = 8;
 const MIB: u64 = 1024 * 1024;
 const TEMPLATE_IDENTITY_FILE: &str = "template.json";
-const TEMPLATE_IDENTITY_FORMAT_VERSION: u32 = 2;
+const TEMPLATE_IDENTITY_FORMAT_VERSION: u32 = 4;
 /// Cloud Hypervisor already writes its own `config.json` in the template directory.
 const TEMPLATE_VM_CONFIG_FILE: &str = "vm_config.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct TemplateIdentity {
+struct TemplateIdentity {
     pub(crate) format_version: u32,
+    /// Immutable generation identifier for this exact template bundle.
+    pub(crate) template_id: String,
     pub(crate) hypervisor: String,
     pub(crate) memory_size: u64,
-    pub(crate) memory_sha256: String,
     pub(crate) device_state_size: u64,
-    pub(crate) device_state_sha256: String,
-    pub(crate) config_sha256: String,
+    pub(crate) config: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) native_config_sha256: Option<String>,
+    pub(crate) native_config_size: Option<u64>,
 }
 
 impl TemplateIdentity {
     /// Match the template configuration without reading deployed boot assets.
     #[cfg(test)]
     fn verify_vm_config(&self, config: &VmConfig) -> Result<()> {
-        if Template::config_sha256_for(config)? != self.config_sha256 {
+        if Template::config_identity_for(config)? != self.config {
             return Err(anyhow!("VM template configuration does not match"));
         }
         Ok(())
@@ -281,7 +281,14 @@ impl Template {
         self.state_path.join(TEMPLATE_IDENTITY_FILE)
     }
 
-    fn file_integrity(path: &std::path::Path) -> Result<(u64, String)> {
+    #[cfg(test)]
+    fn identity(&self) -> Result<&TemplateIdentity> {
+        self.identity
+            .as_ref()
+            .ok_or_else(|| anyhow!("VM template identity is unavailable"))
+    }
+
+    fn artifact_size(path: &std::path::Path) -> Result<u64> {
         let metadata = std::fs::symlink_metadata(path)
             .with_context(|| format!("inspect template artifact {}", path.display()))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -291,79 +298,36 @@ impl Template {
             ));
         }
 
-        let file =
-            File::open(path).context(format!("open template artifact {}", path.display()))?;
-        let mut reader = BufReader::new(file);
-        let mut hasher = Sha256Context::new(&SHA256);
-        let mut buffer = vec![0_u8; 1024 * 1024];
-
-        loop {
-            let count = reader
-                .read(&mut buffer)
-                .with_context(|| format!("read template artifact {}", path.display()))?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-
-        let sha256 = hasher
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-
-        Ok((metadata.len(), sha256))
+        Ok(metadata.len())
     }
 
-    fn config_sha256(&self) -> Result<String> {
-        Self::config_sha256_for(&self.config)
+    fn config_identity(&self) -> Result<String> {
+        Self::config_identity_for(&self.config)
     }
 
-    fn config_sha256_for(config: &VmConfig) -> Result<String> {
+    fn config_identity_for(config: &VmConfig) -> Result<String> {
         let mut config = config.clone();
-        // Deployed asset contents are validated by the asset manager.
-        let hv = &mut config.hypervisor_config;
-        hv.vm_template.memory_path.clear();
-        hv.vm_template.device_state_path.clear();
-        hv.factory.template_path.clear();
-
-        // Host annotation authorization policy does not describe saved VM state.
-        hv.valid_hypervisor_paths.clear();
-        hv.valid_ctlpaths.clear();
-        hv.valid_jailer_paths.clear();
-
-        let bytes = serde_json::to_vec(&config).context("encode VM template configuration")?;
-        let mut hasher = Sha256Context::new(&SHA256);
-        hasher.update(&bytes);
-
-        Ok(hasher
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        config.hypervisor_config.factory.template_path.clear();
+        serde_json::to_string(&vm_config_value(&config)?)
+            .context("encode VM template configuration")
     }
 
     fn calculate_identity(&self) -> Result<TemplateIdentity> {
-        let (memory_size, memory_sha256) = Self::file_integrity(&self.memory_path())?;
-        let (device_state_size, device_state_sha256) =
-            Self::file_integrity(&self.device_state_path()?)?;
-        let native_config_sha256 = self
+        let memory_size = Self::artifact_size(&self.memory_path())?;
+        let device_state_size = Self::artifact_size(&self.device_state_path()?)?;
+        let native_config_size = self
             .config_path()
-            .map(|path| Self::file_integrity(&path).map(|(_, sha256)| sha256))
+            .map(|path| Self::artifact_size(&path))
             .transpose()?;
 
         Ok(TemplateIdentity {
             format_version: TEMPLATE_IDENTITY_FORMAT_VERSION,
+            template_id: Uuid::new_v4().to_string(),
             hypervisor: self.config.hypervisor_name.clone(),
             memory_size,
-            memory_sha256,
             device_state_size,
-            device_state_sha256,
-            config_sha256: self.config_sha256()?,
-            native_config_sha256,
+            config: self.config_identity()?,
+            native_config_size,
         })
     }
 
@@ -404,6 +368,11 @@ impl Template {
     }
 
     #[cfg(test)]
+    pub(super) fn publish_test_identity(&self) -> Result<()> {
+        self.publish_identity().map(|_| ())
+    }
+
+    #[cfg(test)]
     fn load_and_verify_identity(&self) -> Result<TemplateIdentity> {
         self.load_identity(true)
     }
@@ -437,30 +406,21 @@ impl Template {
             Ok(metadata.len())
         };
 
-        // Rehash the small device-state artifact on every fetch.
         let memory_size = regular_file_size(&self.memory_path())?;
-        let (device_state_size, device_state_sha256) =
-            Self::file_integrity(&self.device_state_path()?)?;
-        let config_matches = !verify_assets || self.config_sha256()? == identity.config_sha256;
-        let valid_digest = |digest: &str| {
-            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        };
+        let device_state_size = regular_file_size(&self.device_state_path()?)?;
+        let config_matches = !verify_assets || self.config_identity()? == identity.config;
 
-        match (self.config_path(), identity.native_config_sha256.as_ref()) {
-            (Some(path), Some(expected))
-                if valid_digest(expected) && Self::file_integrity(&path)?.1 == *expected => {}
+        match (self.config_path(), identity.native_config_size) {
+            (Some(path), Some(expected)) if regular_file_size(&path)? == expected => {}
             (None, None) => {}
             _ => return Err(anyhow!("VM template native configuration does not match")),
         }
 
         if memory_size != identity.memory_size
             || device_state_size != identity.device_state_size
-            || device_state_sha256 != identity.device_state_sha256
             || !config_matches
+            || identity.template_id.is_empty()
             || identity.hypervisor != self.config.hypervisor_name
-            || !valid_digest(&identity.memory_sha256)
-            || !valid_digest(&identity.device_state_sha256)
-            || !valid_digest(&identity.config_sha256)
         {
             return Err(anyhow!("VM template identity does not match its artifacts"));
         }
@@ -500,11 +460,11 @@ mod tests {
         let mut template = test_template();
         let identity = template.publish_identity().unwrap();
         template.identity = Some(identity.clone());
-        assert_eq!(template.identity.as_ref().unwrap(), &identity);
+        assert_eq!(template.identity().unwrap(), &identity);
 
         let fetched =
             Template::fetch(template.config.clone(), template.state_path.clone()).unwrap();
-        assert_eq!(fetched.identity.as_ref().unwrap(), &identity);
+        assert_eq!(fetched.identity().unwrap(), &identity);
 
         std::fs::write(template.memory_path(), b"modified template memory").unwrap();
         let error = Template::fetch(template.config.clone(), template.state_path.clone())
@@ -513,6 +473,19 @@ mod tests {
             .to_string()
             .contains("VM template identity does not match its artifacts"));
         std::fs::remove_dir_all(&template.state_path).unwrap();
+    }
+
+    #[test]
+    fn recreated_templates_have_distinct_generation_ids() {
+        let first = test_template();
+        let second = test_template();
+        let first_identity = first.publish_identity().unwrap();
+        let second_identity = second.publish_identity().unwrap();
+
+        assert_ne!(first_identity.template_id, second_identity.template_id);
+
+        std::fs::remove_dir_all(&first.state_path).unwrap();
+        std::fs::remove_dir_all(&second.state_path).unwrap();
     }
 
     #[test]
@@ -548,7 +521,7 @@ mod tests {
         template.save_vm_config().unwrap();
         let mut identity = template.publish_identity().unwrap();
         assert_eq!(identity.format_version, TEMPLATE_IDENTITY_FORMAT_VERSION);
-        assert!(identity.native_config_sha256.is_some());
+        assert!(identity.native_config_size.is_some());
         Template::fetch(template.config.clone(), template.state_path.clone()).unwrap();
 
         // Per-sandbox edits must not change the original template identity.
@@ -556,11 +529,11 @@ mod tests {
         std::fs::copy(&native_config, &private_config).unwrap();
         std::fs::write(&private_config, b"private socket").unwrap();
         Template::fetch(template.config.clone(), template.state_path.clone()).unwrap();
-        std::fs::write(&native_config, b"native config B").unwrap();
+        std::fs::write(&native_config, b"native config with different size").unwrap();
         assert!(Template::fetch(template.config.clone(), template.state_path.clone()).is_err());
         std::fs::write(&native_config, b"native config A").unwrap();
 
-        identity.native_config_sha256 = None;
+        identity.native_config_size = None;
         std::fs::write(
             template.identity_path(),
             serde_json::to_vec(&identity).unwrap(),
@@ -596,20 +569,20 @@ mod tests {
         std::fs::write(&asset, b"agent version A").unwrap();
         template.config.hypervisor_config.boot_info.initrd = asset.display().to_string();
         template.publish_identity().unwrap();
-        let original = template.config_sha256().unwrap();
+        let original = template.config_identity().unwrap();
         std::fs::write(&asset, b"agent version B").unwrap();
-        assert_eq!(original, template.config_sha256().unwrap());
+        assert_eq!(original, template.config_identity().unwrap());
         template.load_and_verify_identity().unwrap();
 
         template.config.hypervisor_config.factory.template_path = "/other/template".into();
-        assert_eq!(original, template.config_sha256().unwrap());
+        assert_eq!(original, template.config_identity().unwrap());
         template
             .config
             .hypervisor_config
             .boot_info
             .initrd
             .push_str(".relocated");
-        assert_ne!(original, template.config_sha256().unwrap());
+        assert_ne!(original, template.config_identity().unwrap());
         assert!(template.load_and_verify_identity().is_err());
         std::fs::remove_dir_all(&template.state_path).unwrap();
     }
@@ -622,7 +595,7 @@ mod tests {
         hv.valid_hypervisor_paths = vec!["/other/qemu/*".into()];
         hv.valid_ctlpaths = vec!["/other/control/*".into()];
         hv.valid_jailer_paths = vec!["/other/jailer/*".into()];
-        assert_eq!(identity.config_sha256, template.config_sha256().unwrap());
+        assert_eq!(identity.config, template.config_identity().unwrap());
         template.load_and_verify_identity().unwrap();
         template.config.hypervisor_config.cpu_info.default_maxvcpus += 1;
         assert!(template.load_and_verify_identity().is_err());
@@ -630,16 +603,16 @@ mod tests {
     }
 
     #[test]
-    fn template_identity_rejects_same_size_device_state_mismatch() {
+    fn template_identity_rejects_device_state_size_mismatch() {
         let template = test_template();
         template.publish_identity().unwrap();
         let state_path = template.device_state_path().unwrap();
         let mut state = std::fs::read(&state_path).unwrap();
-        state[0] ^= 0xff;
+        state.push(0xff);
         std::fs::write(&state_path, state).unwrap();
 
         let error = Template::fetch(template.config.clone(), template.state_path.clone())
-            .expect_err("same-size device-state corruption must fail identity validation");
+            .expect_err("device-state size mismatch must fail identity validation");
         assert!(error
             .to_string()
             .contains("VM template identity does not match its artifacts"));

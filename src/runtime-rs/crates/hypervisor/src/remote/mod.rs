@@ -56,6 +56,7 @@ impl Hypervisor for Remote {
         netns: Option<String>,
         annotations: &HashMap<String, String>,
         selinux_label: Option<String>,
+        _options: &VmStartOptions,
     ) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner

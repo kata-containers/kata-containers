@@ -126,12 +126,15 @@ fn runtime_config_fingerprint(
     options: &HashMap<String, String>,
 ) -> Result<String> {
     if source_layout {
-        // The backend reconstructs boot sizes from its native snapshot. The
-        // target memory hotplug ceiling still applies to subsequent resizes.
+        // The backend restores boot sizes from its own snapshot. A ceiling
+        // used only for host-side resize policy remains on the target.
         config.cpu_info.default_vcpus = 0.0;
         config.cpu_info.default_maxvcpus = 0;
         config.memory_info.default_memory = 0;
         config.memory_info.default_maxmemory = 0;
+        // QEMU restores slots from its layout. Dragonball and CLH do not
+        // use this Kata setting to configure the restored VM.
+        config.memory_info.memory_slots = 0;
     }
     let assets = runtime_asset_identities(options, &config)?;
     let has_assets = !assets.is_empty();

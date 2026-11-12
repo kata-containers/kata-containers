@@ -223,6 +223,16 @@ pub struct VmStartOptions {
 }
 
 impl VmStartOptions {
+    pub fn is_restore(&self) -> bool {
+        self.restore.is_some()
+    }
+
+    pub(crate) fn normalize_config(&self, config: &mut HypervisorConfig) {
+        if self.is_restore() {
+            config.vm_template = Default::default();
+        }
+    }
+
     pub fn regular_timeout(self) -> Result<i32> {
         if self.restore.is_some() {
             return Err(anyhow::anyhow!(
@@ -253,6 +263,7 @@ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
         netns: Option<String>,
         annotations: &HashMap<String, String>,
         selinux_label: Option<String>,
+        options: &VmStartOptions,
     ) -> Result<()>;
     async fn start_vm(&self, options: VmStartOptions) -> Result<()>;
     async fn stop_vm(&self) -> Result<()>;

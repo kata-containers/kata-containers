@@ -29,7 +29,7 @@ mod sparse;
 mod validation;
 
 use manifest::{CheckpointManifest, WORKLOAD_CHECKPOINT_MANIFEST, WORKLOAD_CHECKPOINT_STATE};
-use restore::RestoreBoot;
+pub(in crate::sandbox) use restore::RestoreBoot;
 pub(super) use validation::RestoreInventoryValidation;
 use validation::{CheckpointInventoryValidation, CheckpointRequestValidation};
 

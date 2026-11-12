@@ -13,7 +13,6 @@ use kata_sys_util::mount::umount_all;
 use kata_types::config::TomlConfig;
 use resource::cpu_mem::initial_size::InitialSizeManager;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use slog::{error, info, warn};
 
 use crate::factory::{template::Template, vm::VmConfig};
@@ -57,13 +56,13 @@ impl FactoryConfig {
         })
     }
 
-    fn matching_path(self) -> Result<PathBuf> {
+    fn matching_template(self) -> Result<Box<Template>> {
         let expected = vm_config_value(&self.vm_config)?;
         let template = Template::fetch(self.vm_config, self.template_path)?;
         if Template::load_vm_config(&template.state_path)? != expected {
             return Err(anyhow!("sandbox VM config does not match the template"));
         }
-        Ok(template.state_path)
+        Ok(template)
     }
 }
 
@@ -79,13 +78,24 @@ fn template_path(config: &VmConfig) -> Result<PathBuf> {
 
     let mut config = vm_config_value(config)?;
     config.sort_all_objects();
-    let digest = Sha256::digest(serde_json::to_vec(&config)?);
-    Ok(pool.join(format!("vm-{}", hex::encode(digest))))
+    // This value only separates template-pool entries. It is not an asset
+    // integrity check, so use a small stable identifier instead of SHA-256.
+    let config_id = serde_json::to_vec(&config)?
+        .into_iter()
+        .fold(0xcbf29ce484222325_u64, |value, byte| {
+            (value ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    Ok(pool.join(format!("vm-{config_id:016x}")))
 }
 
-/// Use a template only when its snapshot files and saved configuration match.
-pub(crate) fn matching_template_path(config: &TomlConfig) -> Result<PathBuf> {
-    FactoryConfig::new(config)?.matching_path()
+/// Load a template only when its snapshot files and saved configuration match.
+pub(crate) fn matching_template(config: &TomlConfig) -> Result<Box<Template>> {
+    FactoryConfig::new(config)?.matching_template()
+}
+
+#[cfg(test)]
+fn matching_template_path(config: &TomlConfig) -> Result<PathBuf> {
+    Ok(matching_template(config)?.state_path)
 }
 
 /// The config used to match templates, ignoring the template paths and flags.
@@ -163,8 +173,10 @@ pub async fn destroy_factory_command(toml_config: TomlConfig) -> Result<()> {
 
 pub async fn status_factory_command(toml_config: TomlConfig) -> Result<()> {
     let (_, factory_config) = validate_factory_config(toml_config)?;
-    match factory_config.matching_path() {
-        Ok(path) => info!(sl!(), "vm factory is on"; "template_path" => ?path),
+    match factory_config.matching_template() {
+        Ok(template) => {
+            info!(sl!(), "vm factory is on"; "template_path" => ?template.state_path)
+        }
         Err(err) => info!(sl!(), "vm factory is off"; "reason" => %err),
     }
 
@@ -269,9 +281,9 @@ static_sandbox_resource_mgmt = true
         fs::create_dir_all(&config.template_path).unwrap();
         fs::write(config.template_path.join("memory"), b"memory").unwrap();
         fs::write(config.template_path.join("state"), b"state").unwrap();
-        Template::new(config.vm_config.clone(), config.template_path.clone())
-            .save_vm_config()
-            .unwrap();
+        let template = Template::new(config.vm_config.clone(), config.template_path.clone());
+        template.save_vm_config().unwrap();
+        template.publish_test_identity().unwrap();
     }
 
     #[test]
@@ -290,7 +302,7 @@ static_sandbox_resource_mgmt = true
         assert!(matching_template_path(&limited).is_err());
 
         fs::remove_file(dir.path().join("vm_config.json")).unwrap();
-        assert!(factory_config.matching_path().is_err());
+        assert!(factory_config.matching_template().is_err());
     }
 
     #[test]
@@ -402,14 +414,14 @@ static_sandbox_resource_mgmt = true
     #[test]
     fn template_matching_ignores_host_path_policy() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = qemu_static_config(dir.path());
-        let (_, factory) = validate_factory_config(config.clone()).unwrap();
+        let config = qemu_static_config(dir.path());
+        let (mut config, factory) = validate_factory_config(config).unwrap();
         save_fixture(&factory);
         let hypervisor = config.hypervisor.get_mut("qemu").unwrap();
         hypervisor.valid_hypervisor_paths = vec!["/new/host/*".into()];
         hypervisor.valid_ctlpaths = vec!["/new/control/*".into()];
         hypervisor.valid_jailer_paths = vec!["/new/jailer/*".into()];
-        assert!(matching_template_path(&config).is_ok());
+        matching_template_path(&config).unwrap();
         config
             .hypervisor
             .get_mut("qemu")

@@ -424,12 +424,22 @@ impl CloudHypervisorInner {
         &mut self,
         state_dir: &Path,
         network_macs: &[[u8; 6]],
+        expected: Option<VmResourceTopology>,
     ) -> Result<()> {
         let config_path = state_dir.join(CLH_TEMPLATE_CONFIG_FILE);
         let data =
             fs::read(&config_path).with_context(|| format!("read {}", config_path.display()))?;
         let mut config: VmConfig = serde_json::from_slice(&data)
             .with_context(|| format!("parse {}", config_path.display()))?;
+        if let Some(expected) = expected {
+            if config.cpus.boot_vcpus == 0 || config.cpus.boot_vcpus > config.cpus.max_vcpus {
+                return Err(anyhow!("invalid Cloud Hypervisor checkpoint vCPU topology"));
+            }
+            expected.validate_restored(VmResourceTopology {
+                vcpus: config.cpus.boot_vcpus,
+                memory_mb: checkpoint_memory_mb(&config.memory)?,
+            })?;
+        }
 
         let mut networks = Vec::new();
         let mut blocks = Vec::new();
@@ -523,7 +533,11 @@ impl CloudHypervisorInner {
                 }
             }
         }
+        let max_vcpus = config.cpus.max_vcpus;
         Self::write_json_file(&config_path, &serde_json::to_value(config)?)?;
+        if expected.is_some() {
+            self.config.cpu_info.default_maxvcpus = max_vcpus;
+        }
         self.device_ids.extend(restored_ids);
         Ok(())
     }
@@ -808,7 +822,9 @@ impl CloudHypervisorInner {
         id: &str,
         netns: Option<String>,
         selinux_label: Option<String>,
+        options: &crate::VmStartOptions,
     ) -> Result<()> {
+        options.normalize_config(&mut self.config);
         self.id = id.to_string();
         self.state = VmmState::NotReady;
 
@@ -857,8 +873,12 @@ impl CloudHypervisorInner {
         self.state = VmmState::VmmServerReady;
 
         if let Some(restore) = self.restore.take() {
-            self.prepare_restore_state(&restore.state_path, &restore.network_macs)
-                .await?;
+            self.prepare_restore_state(
+                &restore.state_path,
+                &restore.network_macs,
+                Some(restore.resource_topology),
+            )
+            .await?;
             self.restore_vm_from(&restore.state_path).await?;
             self.resume_vm().await?;
         } else if self.config.vm_template.boot_from_template {
@@ -971,6 +991,10 @@ impl CloudHypervisorInner {
                 "VM restore must be configured before Cloud Hypervisor starts"
             ));
         }
+        options
+            .resource_topology
+            .validate_host_memory()
+            .map_err(crate::VmmNotSpawned)?;
         self.restore = Some(options);
         Ok(())
     }
@@ -1329,21 +1353,34 @@ mod tests {
     use tokio::sync::Mutex;
 
     #[test]
-    fn regular_start_clears_restore_config() {
+    fn restore_prepare_clears_template_config() {
         let mut inner = CloudHypervisorInner::new(None);
         inner.config.shared_fs.shared_fs = None;
         inner.config.blockdev_info.block_device_driver = VIRTIO_BLOCK_PCI.into();
-        inner
-            .configure_restore(Some(VmRestoreOptions {
+        inner.config.vm_template.boot_to_be_template = true;
+        inner.config.vm_template.boot_from_template = true;
+        inner.config.vm_template.memory_path = "/template/memory".into();
+        inner.config.vm_template.device_state_path = "/template/state".into();
+        let mut start_options = crate::VmStartOptions {
+            timeout: 10_000,
+            restore: Some(VmRestoreOptions {
                 state_path: PathBuf::from("checkpoint"),
                 network_macs: vec![],
                 resource_topology: VmResourceTopology {
                     vcpus: 1,
                     memory_mb: 512,
                 },
-            }))
+            }),
+        };
+        start_options.normalize_config(&mut inner.config);
+        inner
+            .configure_restore(start_options.restore.take())
             .unwrap();
         assert!(inner.restore.is_some());
+        assert!(!inner.config.vm_template.boot_to_be_template);
+        assert!(!inner.config.vm_template.boot_from_template);
+        assert!(inner.config.vm_template.memory_path.is_empty());
+        assert!(inner.config.vm_template.device_state_path.is_empty());
         // An ordinary start must not require the workload C/R profile.
         inner.config.shared_fs.shared_fs = Some("virtio-fs".into());
         inner.configure_restore(None).unwrap();
@@ -1406,7 +1443,9 @@ mod tests {
             .insert("existing-device".into(), "existing-native".into());
         push_restore_block(&mut ch, "runtime-disk", 0, &restored);
 
-        ch.prepare_restore_state(state.path(), &[]).await.unwrap();
+        ch.prepare_restore_state(state.path(), &[], None)
+            .await
+            .unwrap();
 
         assert_eq!(
             ch.device_ids.get("runtime-disk").map(String::as_str),
@@ -1419,6 +1458,56 @@ mod tests {
         let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
         assert_eq!(config["disks"][1]["path"].as_str(), restored.to_str());
         assert_eq!(config["disks"][1]["id"], "native-disk");
+    }
+
+    #[actix_rt::test]
+    async fn workload_restore_uses_source_clh_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLH_TEMPLATE_CONFIG_FILE);
+        let config = VmConfig {
+            cpus: ch_config::CpusConfig {
+                boot_vcpus: 2,
+                max_vcpus: 4,
+                max_phys_bits: 46,
+                ..Default::default()
+            },
+            memory: ch_config::MemoryConfig {
+                size: 1024 << 20,
+                hotplug_size: Some(2048 << 20),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let mut ch = CloudHypervisorInner::default();
+        ch.config.cpu_info.default_vcpus = 4.0;
+        ch.config.cpu_info.default_maxvcpus = 8;
+        ch.config.memory_info.default_memory = 2048;
+        ch.config.memory_info.default_maxmemory = 4096;
+        let topology = VmResourceTopology {
+            vcpus: 2,
+            memory_mb: 1024,
+        };
+        let invalid = VmResourceTopology {
+            vcpus: 3,
+            ..topology
+        };
+        let error = ch
+            .prepare_restore_state(dir.path(), &[], Some(invalid))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("resource topology mismatch"));
+        assert_eq!(ch.config.cpu_info.default_maxvcpus, 8);
+        ch.prepare_restore_state(dir.path(), &[], Some(topology))
+            .await
+            .unwrap();
+        let restored: VmConfig = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(restored.cpus, config.cpus);
+        assert_eq!(restored.memory.size, config.memory.size);
+        assert_eq!(restored.memory.hotplug_size, config.memory.hotplug_size);
+        assert_eq!(ch.config.cpu_info.default_maxvcpus, 4);
+        assert_eq!(ch.config.memory_info.default_maxmemory, 4096);
     }
 
     #[actix_rt::test]
@@ -1452,7 +1541,10 @@ mod tests {
             push_restore_block(&mut ch, "runtime-0", 0, &state.path().join("new-0.img"));
             push_restore_block(&mut ch, "runtime-1", 1, &state.path().join("new-1.img"));
 
-            assert!(ch.prepare_restore_state(state.path(), &[]).await.is_err());
+            assert!(ch
+                .prepare_restore_state(state.path(), &[], None)
+                .await
+                .is_err());
             assert_eq!(
                 ch.device_ids,
                 HashMap::from([("existing-device".into(), "existing-native".into())])

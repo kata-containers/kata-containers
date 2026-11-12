@@ -185,16 +185,16 @@ impl<'a> VmArtifacts<'a> {
 
 impl VmArtifacts<'_> {
     pub(in crate::sandbox::checkpoint_restore) fn validate_source_layout(
-        _hypervisor_name: &str,
-        _artifacts: &[VmCheckpointArtifact],
+        hypervisor_name: &str,
+        artifacts: &[VmCheckpointArtifact],
         required: bool,
     ) -> Result<()> {
         #[cfg(all(
             feature = "dragonball",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if _hypervisor_name == hypervisor::HYPERVISOR_DRAGONBALL {
-            let present = _artifacts
+        if hypervisor_name == hypervisor::HYPERVISOR_DRAGONBALL {
+            let present = artifacts
                 .iter()
                 .any(|artifact| artifact.file == dragonball::snapshot::BOOT_LAYOUT_FILE);
             if present != required {
@@ -205,9 +205,39 @@ impl VmArtifacts<'_> {
             }
             return Ok(());
         }
-        if required {
-            return Err(CommonError::SandboxOperationUnsupported(
-                "source boot layout is unsupported by this backend".into(),
+        let required_file = match (hypervisor_name, required) {
+            #[cfg(feature = "qemu")]
+            (hypervisor::HYPERVISOR_QEMU, true) => hypervisor::qemu::WORKLOAD_BOOT_LAYOUT_FILE,
+            #[cfg(not(feature = "qemu"))]
+            (hypervisor::HYPERVISOR_QEMU, true) => {
+                return Err(CommonError::SandboxOperationUnsupported(
+                    "QEMU support is not enabled".into(),
+                )
+                .into())
+            }
+            (hypervisor::HYPERVISOR_NAME_CH, true) => "config.json",
+            (_, false) => return Ok(()),
+            _ => {
+                return Err(CommonError::SandboxOperationUnsupported(
+                    "source boot layout is unsupported by this backend".into(),
+                )
+                .into())
+            }
+        };
+        let layout = artifacts
+            .iter()
+            .find(|artifact| artifact.file == required_file);
+        let Some(layout) = layout else {
+            return Err(CommonError::InvalidSandboxOperation(format!(
+                "{hypervisor_name} checkpoint is missing {required_file}"
+            ))
+            .into());
+        };
+        if hypervisor_name == hypervisor::HYPERVISOR_QEMU
+            && !(1..=4096).contains(&layout.encoded_size)
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "QEMU checkpoint boot layout has an invalid size".into(),
             )
             .into());
         }

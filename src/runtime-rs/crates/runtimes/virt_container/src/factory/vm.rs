@@ -230,7 +230,6 @@ impl TemplateVm {
             resource_manager.clone(),
             sandbox_config,
             factory,
-            None,
         )
         .await
         .context("build sandbox")?;

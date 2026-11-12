@@ -16,11 +16,15 @@ use common::{
 };
 use containerd_shim_protos::events::task::TaskOOM;
 use kata_sys_util::spec::load_oci_spec;
-use resource::network::{dan_config_path, NetworkConfig, NetworkWithNetNsConfig};
+use resource::{
+    cpu_mem::ResourceBaselines,
+    network::{dan_config_path, NetworkConfig, NetworkWithNetNsConfig},
+    ResourceConfig,
+};
 
 use crate::UNKNOWN_EXIT_STATUS;
 
-use super::checkpoint_restore::RestoreInventoryValidation;
+use super::checkpoint_restore::{RestoreBoot, RestoreInventoryValidation};
 use super::{SandboxInner, VirtSandbox};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +37,63 @@ pub(super) struct StartedVm {
     defer_network: bool,
 }
 
+struct VmLaunchContext {
+    options: hypervisor::VmStartOptions,
+    restored_blocks: Vec<hypervisor::BlockDeviceModern>,
+    baselines: Option<ResourceBaselines>,
+}
+
+impl VmLaunchContext {
+    fn new(mode: StartMode, restore: Option<RestoreBoot>) -> Result<Self> {
+        let (options, restored_blocks, baselines) = match (mode, restore) {
+            (StartMode::Normal, None) => (
+                hypervisor::VmStartOptions {
+                    timeout: 10_000,
+                    restore: None,
+                },
+                Vec::new(),
+                None,
+            ),
+            (StartMode::Restore, Some(restore)) => {
+                let (restore, blocks, baselines) = restore.into_parts();
+                (
+                    hypervisor::VmStartOptions {
+                        timeout: 10_000,
+                        restore: Some(restore),
+                    },
+                    blocks,
+                    baselines,
+                )
+            }
+            (StartMode::Restore, None) => return Err(anyhow!("restore VM launch is unavailable")),
+            (StartMode::Normal, Some(_)) => {
+                return Err(anyhow!("normal VM launch has unexpected restore state"))
+            }
+        };
+
+        Ok(Self {
+            options,
+            restored_blocks,
+            baselines,
+        })
+    }
+
+    fn apply(
+        self,
+        resources: &mut Vec<ResourceConfig>,
+        hypervisor_name: &str,
+    ) -> (hypervisor::VmStartOptions, Option<ResourceBaselines>) {
+        if self.options.is_restore() && hypervisor_name != hypervisor::HYPERVISOR_DRAGONBALL {
+            resources.retain(|resource| !matches!(resource, ResourceConfig::VmRootfs(_)));
+        }
+        resources.extend(
+            self.restored_blocks
+                .into_iter()
+                .map(ResourceConfig::RestoredBlock),
+        );
+        (self.options, self.baselines)
+    }
+}
 impl VirtSandbox {
     pub(in crate::sandbox) async fn resolve_start_mode(&self) -> StartMode {
         if self.restore_state.read().await.is_restoring() {
@@ -49,6 +110,7 @@ impl VirtSandbox {
         mode: StartMode,
     ) -> Result<StartedVm> {
         let id = &self.sid;
+        let launch = VmLaunchContext::new(mode, self.take_restore_boot().await)?;
         let selinux_label = load_oci_spec().ok().and_then(|spec| {
             spec.process()
                 .as_ref()
@@ -62,6 +124,7 @@ impl VirtSandbox {
                 sandbox_config.network_env.netns.clone(),
                 &sandbox_config.annotations,
                 selinux_label,
+                &launch.options,
             )
             .await
             .context("prepare vm");
@@ -77,9 +140,18 @@ impl VirtSandbox {
 
         let mut resources = resources;
 
-        // Adjust base devices for restore, append checkpointed disks, and take VM restore options.
-        let (restore, baselines) = self.prepare_vm_restore(&mut resources, mode).await;
-        let restored_topology = restore.as_ref().map(|options| options.resource_topology);
+        let hypervisor_name = self
+            .resource_manager
+            .config()
+            .await
+            .runtime
+            .hypervisor_name
+            .clone();
+        let (start_options, baselines) = launch.apply(&mut resources, &hypervisor_name);
+        let restored_topology = start_options
+            .restore
+            .as_ref()
+            .map(|restore| restore.resource_topology);
 
         let set_up = self
             .resource_manager
@@ -100,10 +172,7 @@ impl VirtSandbox {
         inner.vmm_start_attempted = true;
         let started = self
             .hypervisor
-            .start_vm(hypervisor::VmStartOptions {
-                timeout: 10_000,
-                restore,
-            })
+            .start_vm(start_options)
             .await
             .context("start vm");
 

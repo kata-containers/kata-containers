@@ -12,8 +12,8 @@ use crate::qemu::qmp::get_qmp_socket_path;
 use crate::{
     device::driver::ProtectionDeviceConfig, hypervisor_persist::HypervisorState, selinux,
     HypervisorConfig, MemoryConfig, VcpuThreadIds, VmCheckpointTimeout, VmResourceTopology,
-    VmRestoreOptions, VsockDevice, HYPERVISOR_QEMU, KATA_BLK_DEV_TYPE, KATA_CCW_DEV_TYPE,
-    KATA_NVDIMM_DEV_TYPE, KATA_SCSI_DEV_TYPE,
+    VmRestoreOptions, VmStartOptions, VsockDevice, HYPERVISOR_QEMU, KATA_BLK_DEV_TYPE,
+    KATA_CCW_DEV_TYPE, KATA_NVDIMM_DEV_TYPE, KATA_SCSI_DEV_TYPE,
 };
 
 use crate::utils::{
@@ -63,6 +63,90 @@ const MIGRATION_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const WORKLOAD_MIGRATION_BANDWIDTH: u64 = 1024 * 1024 * 1024;
 const WORKLOAD_STATE_FILE: &str = "state";
+
+/// QEMU boot-time resource settings needed before loading workload state.
+pub const WORKLOAD_BOOT_LAYOUT_FILE: &str = "boot-layout.json";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct BootLayout {
+    boot_vcpus: u32,
+    max_vcpus: u32,
+    boot_memory_mb: u32,
+    max_memory_mb: u32,
+    memory_slots: u32,
+    virtio_mem: bool,
+    template_device_order: bool,
+}
+
+impl BootLayout {
+    fn load(restore: &VmRestoreOptions) -> Result<Self> {
+        let path = restore.state_path.join(WORKLOAD_BOOT_LAYOUT_FILE);
+        let data =
+            fs::read(&path).with_context(|| format!("read QEMU boot layout {}", path.display()))?;
+        let layout: Self = serde_json::from_slice(&data).context("decode QEMU boot layout")?;
+        layout.validate(restore.resource_topology)?;
+        restore.resource_topology.validate_host_memory()?;
+        Ok(layout)
+    }
+
+    fn from_config(config: &HypervisorConfig, template_device_order: bool) -> Self {
+        // QEMU's file-backed template memory omits the memory-hotplug region
+        // unless the guest uses a memory-backed rootfs or virtio-mem. Record
+        // the effective command-line layout, not the unchanged config values.
+        let template_omits_hotplug = template_device_order
+            && config.boot_info.vm_rootfs_driver != "nvdimm"
+            && config.boot_info.vm_rootfs_driver != "virtio-pmem"
+            && !config.memory_info.enable_virtio_mem;
+        let (max_memory_mb, memory_slots) = if template_omits_hotplug {
+            (0, 0)
+        } else {
+            (
+                config.memory_info.default_maxmemory,
+                config.memory_info.memory_slots,
+            )
+        };
+        Self {
+            boot_vcpus: config.cpu_info.default_vcpus.ceil() as u32,
+            max_vcpus: config.cpu_info.default_maxvcpus,
+            boot_memory_mb: config.memory_info.default_memory,
+            max_memory_mb,
+            memory_slots,
+            virtio_mem: config.memory_info.enable_virtio_mem,
+            template_device_order,
+        }
+    }
+
+    fn validate(&self, topology: VmResourceTopology) -> Result<()> {
+        let memory_out_of_range = if self.max_memory_mb == 0 {
+            topology.memory_mb != self.boot_memory_mb
+        } else {
+            topology.memory_mb > self.max_memory_mb
+        };
+        if self.boot_vcpus == 0
+            || self.boot_vcpus > self.max_vcpus
+            || topology.vcpus == 0
+            || topology.vcpus > self.max_vcpus
+            || self.boot_memory_mb == 0
+            || self.boot_memory_mb > topology.memory_mb
+            || memory_out_of_range
+        {
+            return Err(anyhow!(
+                "QEMU boot layout conflicts with checkpoint topology"
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply(self, config: &mut HypervisorConfig) {
+        config.cpu_info.default_vcpus = self.boot_vcpus as f32;
+        config.cpu_info.default_maxvcpus = self.max_vcpus;
+        config.memory_info.default_memory = self.boot_memory_mb;
+        config.memory_info.default_maxmemory = self.max_memory_mb;
+        config.memory_info.memory_slots = self.memory_slots;
+        config.memory_info.enable_virtio_mem = self.virtio_mem;
+    }
+}
 
 fn migration_file_uri(path: &Path) -> String {
     format!("file:{}", path.display())
@@ -264,6 +348,7 @@ pub struct QemuInner {
     devices: Vec<DeviceType>,
     netns: Option<String>,
     restore: Option<VmRestoreOptions>,
+    restore_template_device_order: bool,
 
     exit_notify: Option<mpsc::Sender<()>>,
 }
@@ -280,6 +365,7 @@ impl QemuInner {
             devices: Vec::new(),
             netns: None,
             restore: None,
+            restore_template_device_order: false,
 
             exit_notify: Some(exit_notify),
         }
@@ -290,7 +376,9 @@ impl QemuInner {
         id: &str,
         netns: Option<String>,
         selinux_label: Option<String>,
+        options: &VmStartOptions,
     ) -> Result<()> {
+        options.normalize_config(&mut self.config);
         info!(sl!(), "Preparing QEMU VM");
         self.id = id.to_string();
         self.netns = netns;
@@ -339,10 +427,8 @@ impl QemuInner {
             .map_err(VmmNotSpawned)?;
 
         let restoring = self.restore.is_some();
-        let from_template = restoring && self.config.vm_template.boot_from_template;
-        // A full-state checkpoint made without a VM template contains a NIC
-        // that was present on the source QEMU command line.
-        if restoring && !from_template {
+        let template_device_order = self.restore_template_device_order;
+        if restoring {
             cmdline.add_template();
         }
 
@@ -434,7 +520,7 @@ impl QemuInner {
                     }
                 }
                 DeviceType::Network(network) => {
-                    if from_template {
+                    if template_device_order {
                         // The source template VM hotplugged its NIC after the
                         // template was loaded. Recreate the same PCI/ROM
                         // topology through QMP before workload incoming.
@@ -751,7 +837,7 @@ impl QemuInner {
         }
 
         if restoring {
-            if from_template {
+            if template_device_order {
                 let networks = self
                     .devices
                     .iter()
@@ -805,8 +891,10 @@ impl QemuInner {
                 .restore_memory_topology(&state_dir.join("memory-topology.json"))
                 .context("recreate checkpoint DIMM layout")?;
 
-            self.resize_memory(memory_mb)
-                .context("recreate restored workload memory topology")?;
+            if memory_mb != self.config.memory_info.default_memory {
+                self.resize_memory(memory_mb)
+                    .context("recreate restored workload memory topology")?;
+            }
         }
 
         // Restore workload state, otherwise boot from the configured template.
@@ -1078,6 +1166,12 @@ impl QemuInner {
 
         let uri = migration_file_uri(&partial_path);
 
+        let migration_started = Instant::now();
+        info!(
+            sl!(),
+            "starting QEMU workload migration";
+            "state_path" => state_path.display().to_string(),
+        );
         qmp.execute_migration(&uri)
             .context("failed to execute migration")?;
 
@@ -1093,10 +1187,13 @@ impl QemuInner {
             return Err(err);
         }
 
-        File::open(&partial_path)
-            .with_context(|| format!("open migration file {}", partial_path.display()))?
-            .sync_all()
-            .with_context(|| format!("sync migration file {}", partial_path.display()))?;
+        info!(
+            sl!(),
+            "QEMU workload migration completed";
+            "elapsed_us" => migration_started.elapsed().as_micros(),
+        );
+
+        let publish_started = Instant::now();
         fs::rename(&partial_path, state_path).with_context(|| {
             format!(
                 "commit migration file {} to {}",
@@ -1104,10 +1201,11 @@ impl QemuInner {
                 state_path.display()
             )
         })?;
-        File::open(parent)
-            .with_context(|| format!("open migration directory {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("sync migration directory {}", parent.display()))?;
+        info!(
+            sl!(),
+            "QEMU workload migration file published";
+            "elapsed_us" => publish_started.elapsed().as_micros(),
+        );
 
         info!(sl!(), "migration finished successfully");
 
@@ -1120,6 +1218,10 @@ impl QemuInner {
         timeout: Option<Duration>,
     ) -> Result<VmResourceTopology> {
         let topology = self.current_resource_topology().await?;
+        let layout = BootLayout::from_config(&self.config, self.workload_template_device_order());
+        layout.validate(topology)?;
+        let path = state_path.join(WORKLOAD_BOOT_LAYOUT_FILE);
+        fs::write(&path, serde_json::to_vec(&layout)?)?;
 
         self.save_vm_to(
             &state_path.join(WORKLOAD_STATE_FILE),
@@ -1135,9 +1237,14 @@ impl QemuInner {
         Ok(topology)
     }
 
+    fn workload_template_device_order(&self) -> bool {
+        self.config.vm_template.boot_from_template || self.restore_template_device_order
+    }
+
     pub(crate) fn configure_restore(&mut self, restore: Option<VmRestoreOptions>) -> Result<()> {
         let Some(mut restore) = restore else {
             self.restore = None;
+            self.restore_template_device_order = false;
             return Ok(());
         };
 
@@ -1145,6 +1252,9 @@ impl QemuInner {
             return Err(anyhow!("VM restore must be configured before QEMU starts"));
         }
 
+        let layout = BootLayout::load(&restore).map_err(VmmNotSpawned)?;
+        self.restore_template_device_order = layout.template_device_order;
+        layout.apply(&mut self.config);
         restore.state_path = restore.state_path.join(WORKLOAD_STATE_FILE);
         self.restore = Some(restore);
 
@@ -1989,6 +2099,7 @@ impl Persist for QemuInner {
             devices: Vec::new(),
             netns: None,
             restore: None,
+            restore_template_device_order: false,
             exit_notify: Some(exit_notify),
         })
     }
@@ -2003,6 +2114,106 @@ mod tests {
     use crate::qemu::Qemu;
     use crate::Hypervisor;
     use rstest::rstest;
+
+    #[test]
+    fn template_boot_layout_matches_file_memory_backend() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut inner = QemuInner::new(sender);
+        inner.config.cpu_info.default_vcpus = 1.0;
+        inner.config.cpu_info.default_maxvcpus = 1;
+        inner.config.memory_info.default_memory = 512;
+        inner.config.memory_info.default_maxmemory = 4096;
+        inner.config.memory_info.memory_slots = 10;
+        inner.config.boot_info.vm_rootfs_driver = "virtio-blk-pci".into();
+
+        let layout = BootLayout::from_config(&inner.config, true);
+        assert_eq!(layout.boot_memory_mb, 512);
+        assert_eq!(layout.max_memory_mb, 0);
+        assert_eq!(layout.memory_slots, 0);
+        assert!(layout
+            .validate(VmResourceTopology {
+                vcpus: 1,
+                memory_mb: 512,
+            })
+            .is_ok());
+        assert!(layout
+            .validate(VmResourceTopology {
+                vcpus: 1,
+                memory_mb: 1024,
+            })
+            .is_err());
+
+        let layout = BootLayout::from_config(&inner.config, false);
+        assert_eq!(layout.max_memory_mb, 4096);
+        assert_eq!(layout.memory_slots, 10);
+
+        inner.config.memory_info.enable_virtio_mem = true;
+        let layout = BootLayout::from_config(&inner.config, true);
+        assert_eq!(layout.max_memory_mb, 4096);
+        assert_eq!(layout.memory_slots, 10);
+    }
+
+    #[test]
+    fn workload_restore_uses_source_qemu_boot_layout() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut inner = QemuInner::new(sender);
+        inner.config.cpu_info.default_vcpus = 4.0;
+        inner.config.cpu_info.default_maxvcpus = 8;
+        inner.config.memory_info.default_memory = 2048;
+        inner.config.memory_info.default_maxmemory = 4096;
+        inner.config.memory_info.memory_slots = 8;
+        inner.config.vm_template.boot_from_template = true;
+        inner.config.vm_template.boot_to_be_template = true;
+        inner.config.vm_template.memory_path = "/template/memory".into();
+        inner.config.vm_template.device_state_path = "/template/state".into();
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = || VmRestoreOptions {
+            state_path: dir.path().to_owned(),
+            network_macs: vec![],
+            resource_topology: VmResourceTopology {
+                vcpus: 2,
+                memory_mb: 1536,
+            },
+        };
+        VmStartOptions {
+            timeout: 10_000,
+            restore: Some(options()),
+        }
+        .normalize_config(&mut inner.config);
+        assert!(inner.configure_restore(Some(options())).is_err());
+        let layout = BootLayout {
+            boot_vcpus: 1,
+            max_vcpus: 4,
+            boot_memory_mb: 1024,
+            max_memory_mb: 2048,
+            memory_slots: 4,
+            virtio_mem: true,
+            template_device_order: true,
+        };
+        let mut invalid = options();
+        invalid.resource_topology.vcpus = 5;
+        fs::write(
+            dir.path().join(WORKLOAD_BOOT_LAYOUT_FILE),
+            serde_json::to_vec(&layout).unwrap(),
+        )
+        .unwrap();
+        assert!(inner.configure_restore(Some(invalid)).is_err());
+        assert!(inner.restore.is_none());
+        inner.configure_restore(Some(options())).unwrap();
+        assert_eq!(inner.config.cpu_info.default_vcpus, 1.0);
+        assert_eq!(inner.config.cpu_info.default_maxvcpus, 4);
+        assert_eq!(inner.config.memory_info.default_memory, 1024);
+        assert_eq!(inner.config.memory_info.default_maxmemory, 2048);
+        assert_eq!(inner.config.memory_info.memory_slots, 4);
+        assert!(inner.config.memory_info.enable_virtio_mem);
+        assert!(inner.restore_template_device_order);
+        assert!(inner.workload_template_device_order());
+        assert!(!inner.config.vm_template.boot_to_be_template);
+        assert!(!inner.config.vm_template.boot_from_template);
+        assert!(inner.config.vm_template.memory_path.is_empty());
+        assert!(inner.config.vm_template.device_state_path.is_empty());
+    }
 
     #[tokio::test]
     async fn a_qemu_that_exits_before_qmp_is_ready_is_reported_at_once() {

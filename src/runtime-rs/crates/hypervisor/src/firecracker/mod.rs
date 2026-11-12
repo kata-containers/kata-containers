@@ -67,6 +67,7 @@ impl Hypervisor for Firecracker {
         netns: Option<String>,
         _annotations: &HashMap<String, String>,
         selinux_label: Option<String>,
+        _options: &VmStartOptions,
     ) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.prepare_vm(id, netns, selinux_label).await

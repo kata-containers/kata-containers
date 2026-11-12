@@ -28,7 +28,9 @@ impl DragonballInner {
         id: &str,
         netns: Option<String>,
         selinux_label: Option<String>,
+        options: &crate::VmStartOptions,
     ) -> Result<()> {
+        options.normalize_config(&mut self.config);
         self.id = id.to_string();
         self.state = VmmState::NotReady;
 
@@ -357,16 +359,41 @@ mod restore_network_tests {
         assert!(inner.restore_path.is_none());
         assert_eq!(inner.config.memory_info.default_memory, 2048);
 
-        std::fs::write(&layout, br#"{"vcpus":2,"max_vcpus":4,"memory_mb":512}"#).unwrap();
+        std::fs::write(
+            &layout,
+            br#"{"vcpus":2,"max_vcpus":4,"memory_mb":512,"template_device_order":false}"#,
+        )
+        .unwrap();
         assert!(inner.configure_restore(Some(options())).is_err());
         assert_eq!(inner.config.cpu_info.default_maxvcpus, 8);
 
-        std::fs::write(&layout, br#"{"vcpus":2,"max_vcpus":4,"memory_mb":1024}"#).unwrap();
-        inner.configure_restore(Some(options())).unwrap();
+        std::fs::write(
+            &layout,
+            br#"{"vcpus":2,"max_vcpus":4,"memory_mb":1024,"template_device_order":true}"#,
+        )
+        .unwrap();
+        inner.config.vm_template.boot_from_template = true;
+        inner.config.vm_template.boot_to_be_template = true;
+        inner.config.vm_template.memory_path = "/template/memory".into();
+        inner.config.vm_template.device_state_path = "/template/state".into();
+        let mut start_options = crate::VmStartOptions {
+            timeout: 10_000,
+            restore: Some(options()),
+        };
+        start_options.normalize_config(&mut inner.config);
+        inner
+            .configure_restore(start_options.restore.take())
+            .unwrap();
         assert_eq!(inner.config.cpu_info.default_vcpus, 2.0);
         assert_eq!(inner.config.cpu_info.default_maxvcpus, 4);
         assert_eq!(inner.config.memory_info.default_memory, 1024);
         assert_eq!(inner.config.memory_info.default_maxmemory, 768);
+        assert!(inner.restore_template_device_order);
+        assert!(inner.workload_template_device_order());
+        assert!(!inner.config.vm_template.boot_to_be_template);
+        assert!(!inner.config.vm_template.boot_from_template);
+        assert!(inner.config.vm_template.memory_path.is_empty());
+        assert!(inner.config.vm_template.device_state_path.is_empty());
     }
 
     #[tokio::test]
@@ -397,20 +424,33 @@ mod restore_network_tests {
             }
             let state_dir = tempfile::tempdir().unwrap();
             let state_path = state_dir.path().to_path_buf();
-            let result = inner.configure_restore(Some(VmRestoreOptions {
-                state_path: state_path.clone(),
-                network_macs: vec![mac; expected],
-                resource_topology: VmResourceTopology {
-                    vcpus: 1,
-                    memory_mb: 512,
-                },
-            }));
+            std::fs::write(
+                state_path.join(BOOT_LAYOUT_FILE),
+                br#"{"vcpus":1,"max_vcpus":1,"memory_mb":512,"template_device_order":true}"#,
+            )
+            .unwrap();
+            let mut start_options = crate::VmStartOptions {
+                timeout: 10_000,
+                restore: Some(VmRestoreOptions {
+                    state_path: state_path.clone(),
+                    network_macs: vec![mac; expected],
+                    resource_topology: VmResourceTopology {
+                        vcpus: 1,
+                        memory_mb: 512,
+                    },
+                }),
+            };
+            start_options.normalize_config(&mut inner.config);
+            let result = inner.configure_restore(start_options.restore.take());
             if devices == expected {
                 result.unwrap();
                 assert_eq!(inner.restore_path, Some(state_path));
+                assert!(inner.restore_template_device_order);
+                assert!(!inner.config.vm_template.boot_from_template);
                 inner.config.shared_fs.shared_fs = Some("virtio-fs".into());
                 inner.configure_restore(None).unwrap();
                 assert!(inner.restore_path.is_none());
+                assert!(!inner.restore_template_device_order);
             } else {
                 assert!(result
                     .unwrap_err()

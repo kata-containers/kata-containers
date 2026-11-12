@@ -92,7 +92,6 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
-use crate::factory::template::TemplateIdentity;
 use crate::vmm_process::VmmProcessIdentity;
 use crate::UNKNOWN_EXIT_STATUS;
 
@@ -240,7 +239,6 @@ pub struct VirtSandbox {
     // sampling the configuration there would launder the reloaded file's
     // current value back into the record the cleanup exists to trust.
     restored_keep_abnormal: Option<bool>,
-    template_identity: Option<TemplateIdentity>,
     restore_state: Arc<RwLock<checkpoint_restore::RestoreState>>,
     oom_watcher_started: Arc<AtomicBool>,
 }
@@ -428,7 +426,6 @@ impl std::fmt::Debug for VirtSandbox {
             .field("exit_notify_tx", &"<watch::Sender<bool>>")
             .field("sandbox_config", &self.sandbox_config)
             .field("factory", &self.factory)
-            .field("template_identity", &self.template_identity)
             .finish()
     }
 }
@@ -443,7 +440,6 @@ impl VirtSandbox {
         resource_manager: Arc<ResourceManager>,
         sandbox_config: SandboxConfig,
         factory: Factory,
-        template_identity: Option<TemplateIdentity>,
     ) -> Result<Self> {
         let config = resource_manager.config().await;
         let keep_abnormal = config.runtime.keep_abnormal;
@@ -477,7 +473,6 @@ impl VirtSandbox {
             vmm_exit_confirmed: CancellationToken::new(),
             vmm_process: Arc::new(RwLock::new(None)),
             restored_keep_abnormal: None,
-            template_identity,
             restore_state: Arc::new(RwLock::new(checkpoint_restore::RestoreState::default())),
             oom_watcher_started: Arc::new(AtomicBool::new(false)),
         })
@@ -1595,12 +1590,17 @@ impl Sandbox for VirtSandbox {
                 .and_then(|process| process.selinux_label().clone())
         });
 
+        let start_options = hypervisor::VmStartOptions {
+            timeout: 10_000,
+            restore: None,
+        };
         self.hypervisor
             .prepare_vm(
                 id,
                 sandbox_config.network_env.netns.clone(),
                 &sandbox_config.annotations,
                 selinux_label,
+                &start_options,
             )
             .await
             .context("prepare vm")?;
@@ -1621,10 +1621,7 @@ impl Sandbox for VirtSandbox {
         inner.vmm_start_attempted = true;
         let started = self
             .hypervisor
-            .start_vm(hypervisor::VmStartOptions {
-                timeout: 10_000,
-                restore: None,
-            })
+            .start_vm(start_options)
             .await
             .context("start template vm");
         // Cleanup waits for a VMM's exit to be confirmed, and one that was
@@ -2369,7 +2366,6 @@ impl Persist for VirtSandbox {
             created_netns: sandbox_state.created_netns,
             saving_state: Arc::new(Mutex::new(())),
             restored_keep_abnormal: sandbox_state.keep_abnormal,
-            template_identity: None,
             restore_state: Arc::new(RwLock::new(restore_state)),
             oom_watcher_started: Arc::new(AtomicBool::new(false)),
         })
