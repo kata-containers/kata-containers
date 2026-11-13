@@ -317,7 +317,7 @@ impl Container {
                 .await?;
         }
 
-        info!(
+        debug!(
             sl!(),
             "OCI Spec {:?} within CreateContainerRequest.",
             spec.clone()
