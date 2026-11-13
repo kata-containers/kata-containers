@@ -3,6 +3,7 @@
     "pause-container": {
       "kind": "CreateContainerRequest",
       "request": {
+        "container_id": "a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4",
         "OCI": {
           "Annotations": {
             "io.katacontainers.pkg.oci.bundle_path": "/run/containerd/io.containerd.runtime.v2.task/k8s.io/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4",
@@ -260,6 +261,7 @@
     "app-container": {
       "kind": "CreateContainerRequest",
       "request": {
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "OCI": {
           "Annotations": {
             "io.katacontainers.pkg.oci.bundle_path": "/run/containerd/io.containerd.runtime.v2.task/k8s.io/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -585,7 +587,6 @@
           "Version": "1.1.0",
           "Windows": null
         },
-        "container_id": "dummy",
         "storages": [
           {
             "driver": "image_guest_pull",

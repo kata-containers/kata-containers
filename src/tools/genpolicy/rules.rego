@@ -290,37 +290,21 @@ allow_anno_key_value(i_key, i_value, p_container) if {
 # Get the value of the S_NAME_KEY annotation and
 # correlate it with other annotations and process fields.
 allow_by_anno(p_container, i_oci, i_storages) if {
-    print("allow_by_anno 1: start")
+    print("allow_by_anno: start")
 
     p_oci := p_container.OCI
-    not p_oci.Annotations[S_NAME_KEY]
-
+    p_s_name_re := p_oci.Annotations[S_NAME_KEY]
     i_s_name := i_oci.Annotations[S_NAME_KEY]
-    print("allow_by_anno 1: i_s_name =", i_s_name)
+    print("allow_by_anno: i_s_name =", i_s_name, "p_s_name_re  =", p_s_name_re )
+
+    allow_sandbox_name(p_s_name_re , i_s_name)
 
     i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("allow_by_anno 1: i_s_namespace =", i_s_namespace)
+    print("allow_by_anno: i_s_namespace =", i_s_namespace)
 
     allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
 
-    print("allow_by_anno 1: true")
-}
-allow_by_anno(p_container, i_oci, i_storages) if {
-    print("allow_by_anno 2: start")
-
-    p_oci := p_container.OCI
-    p_s_name := p_oci.Annotations[S_NAME_KEY]
-    i_s_name := i_oci.Annotations[S_NAME_KEY]
-    print("allow_by_anno 2: i_s_name =", i_s_name, "p_s_name =", p_s_name)
-
-    allow_sandbox_name(p_s_name, i_s_name)
-
-    i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("allow_by_anno 2: i_s_namespace =", i_s_namespace)
-
-    allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
-
-    print("allow_by_anno 2: true")
+    print("allow_by_anno: true")
 }
 
 allow_by_sandbox_name(p_container, i_oci, i_storages, s_name, s_namespace) if {
@@ -798,8 +782,7 @@ allow_linux_sysctl(p_linux, i_linux) if {
     print("allow_linux_sysctl 2: true")
 }
 
-# Check the consistency of the input "io.katacontainers.pkg.oci.bundle_path"
-# and io.kubernetes.cri.sandbox-id" values with other fields.
+# Check the consistency of the bundle-id and sandbox-id with other request fields.
 allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages) if {
     print("allow_by_bundle_or_sandbox_id: start")
 
@@ -812,15 +795,17 @@ allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages) if {
     print("allow_by_bundle_or_sandbox_id: sandbox_id =", sandbox_id, "regex =", p_regex)
     regex.match(p_regex, sandbox_id)
 
+    bundle_id := input.container_id
+    bundle_re := "^[a-f0-9]{64}$"
+    print("allow_by_bundle_or_sandbox_id: bundle_id =", bundle_id, "regex =", bundle_re)
+    regex.match(bundle_re, bundle_id)
+
     i_root := i_oci.Root.Path
     p_root_pattern1 := p_oci.Root.Path
     p_root_pattern2 := replace(p_root_pattern1, "$(root_path)", policy_data.common.root_path)
-    # Bundle path segment can be a 64-char hex (OCI bundle ID) or the runtime's container/bundle identifier used in paths (e.g. short ID or CRI container ID).
-    p_root_pattern3 := replace(p_root_pattern2, "$(bundle-id)", "([0-9a-f]{64}|[a-z0-9][a-z0-9.-]*)")
-    print("allow_by_bundle_or_sandbox_id: i_root =", i_root, "regex =", p_root_pattern3)
-
-    # Verify that the root path matches the substituted pattern and extract the bundle-id.
-    bundle_id := regex.find_all_string_submatch_n(p_root_pattern3, i_root, 1)[0][1]
+    p_root := replace(p_root_pattern2, "$(bundle-id)", bundle_id)
+    print("allow_by_bundle_or_sandbox_id: i_root =", i_root, "p_root =", p_root)
+    i_root == p_root
 
     # Match each input mount with a Policy mount.
     # Reject possible attempts to match multiple input mounts with a single Policy mount.
