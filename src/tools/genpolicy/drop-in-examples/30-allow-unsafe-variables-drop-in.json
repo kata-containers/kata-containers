@@ -16,7 +16,7 @@
     },
     {
         "op": "replace",
-        "path": "/allow_unsafe_variables/todo-annotation",
+        "path": "/allow_unsafe_variables/missing-annotation",
         "value": true
     }
 ]

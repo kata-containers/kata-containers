@@ -257,7 +257,7 @@
         "node-name": false,
         "pod-uid": false,
         "resource-field": false,
-        "todo-annotation": false
+        "missing-annotation": false
     },
     "sandbox": {
         "storages": [

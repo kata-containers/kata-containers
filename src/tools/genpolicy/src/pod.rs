@@ -1127,7 +1127,7 @@ impl EnvVar {
 
             return Some(unsafe_variable(
                 allow_unsafe_variables,
-                "todo-annotation",
+                "missing-annotation",
                 &self.name,
             ));
         }

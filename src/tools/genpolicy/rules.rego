@@ -1058,7 +1058,7 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
     p_name_value[0] == name_value[0]
 
     # Accepts any value. genpolicy only emits these placeholders when allow_unsafe_variables enables them.
-    always_allowed = ["$(resource-field)", "$(todo-annotation)"]
+    always_allowed = ["$(resource-field)", "$(missing-annotation)"]
     some allowed in always_allowed
     contains(p_name_value[1], allowed)
 

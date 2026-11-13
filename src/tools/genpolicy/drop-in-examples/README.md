@@ -45,7 +45,7 @@ and integrity of the workload:
 | `node-name` | `fieldRef: spec.nodeName` |
 | `pod-uid` | `fieldRef: metadata.uid` |
 | `resource-field` | `resourceFieldRef` (e.g. `limits.cpu`) |
-| `todo-annotation` | `fieldRef` to an annotation missing from the input YAML |
+| `missing-annotation` | `fieldRef` to an annotation missing from the input YAML |
 
 To generate a policy for such a pod anyway, enable the matching settings in
 `allow_unsafe_variables`, for example with

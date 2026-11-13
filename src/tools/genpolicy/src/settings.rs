@@ -289,7 +289,12 @@ mod tests {
     #[test]
     fn unsafe_variables_are_disabled_by_default() {
         let settings = shipped_settings();
-        for name in ["node-name", "pod-uid", "resource-field", "todo-annotation"] {
+        for name in [
+            "node-name",
+            "pod-uid",
+            "resource-field",
+            "missing-annotation",
+        ] {
             assert_eq!(
                 settings.allow_unsafe_variables.get(name),
                 Some(&false),
