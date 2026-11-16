@@ -298,7 +298,7 @@
           "Version": "1.1.0",
           "Windows": null
         },
-        "container_id": "dummy",
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "storages": [
           {
             "driver": "image_guest_pull",
