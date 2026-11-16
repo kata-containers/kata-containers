@@ -18,6 +18,8 @@ spec:
       readOnly: true
     - mountPath: /mnt/test4
       name: test-volume2
+    - mountPath: /mnt/test5
+      name: test-volume3
     securityContext:
       runAsUser: 65535
       runAsGroup: 0
@@ -26,3 +28,6 @@ spec:
     emptyDir: {}
   - name: test-volume2
     emptyDir: {}
+  - name: test-volume3
+    emptyDir:
+      medium: Memory
