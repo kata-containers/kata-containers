@@ -82,11 +82,6 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
     # array of possible state operations
     ops_builder := []
 
-    # check sandbox name
-    sandbox_name = i_oci.Annotations[S_NAME_KEY]
-    add_sandbox_name_to_state := state_allows("sandbox_name", sandbox_name)
-    ops_builder1 := concat_op_if_not_null(ops_builder, add_sandbox_name_to_state)
-
     # Check if any element from the policy_data.containers array allows the input request.
     some idx, p_container in policy_data.containers
     print("======== CreateContainerRequest: trying next policy container")
@@ -98,12 +93,8 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
 
     p_oci := p_container.OCI
 
-    # check namespace
-    p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("CreateContainerRequest: p_namespace =", p_namespace, "i_namespace =", i_namespace)
-    add_namespace_to_state := allow_namespace(p_namespace, i_namespace)
-    ops_builder2 := concat_op_if_not_null(ops_builder1, add_namespace_to_state)
+    # check sandbox name and namespace
+    identity := allow_sandbox_identity(p_oci, i_oci, ops_builder)
 
     print("CreateContainerRequest: p Version =", p_oci.Version, "i Version =", i_oci.Version)
     p_oci.Version == i_oci.Version
@@ -113,12 +104,12 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
 
     allow_anno(p_container, i_oci)
 
-    allow_by_anno(p_container, i_oci, i_storages)
+    allow_by_sandbox_name(p_container, i_oci, i_storages, identity.name, identity.namespace)
 
     p_devices := p_container.devices
     allow_devices(p_devices, i_devices, i_oci)
 
-    ret := allow_linux(ops_builder2, p_oci, i_oci)
+    ret := allow_linux(identity.ops, p_oci, i_oci)
     ret.allowed
 
     # save to policy state
@@ -165,16 +156,29 @@ allow_create_container_input if {
     print("allow_create_container_input: true")
 }
 
-allow_namespace(p_namespace, i_namespace) = add_namespace if {
-    p_namespace == i_namespace
-    add_namespace := state_allows("namespace", i_namespace)
-    print("allow_namespace 1: input namespace matches policy data")
-}
+# Check the sandbox name and namespace annotations of the input against the
+# policy container. Returns the validated name and namespace, and the state
+# operations (appended to ops) that pin them for the remaining containers of
+# the pod.
+allow_sandbox_identity(p_oci, i_oci, ops) := result if {
+    p_name_re := p_oci.Annotations[S_NAME_KEY]
+    i_name := i_oci.Annotations[S_NAME_KEY]
+    print("allow_sandbox_identity: p_name_re =", p_name_re, "i_name =", i_name)
+    regex.match(p_name_re, i_name)
+    add_name_to_state := state_allows("sandbox_name", i_name)
 
-allow_namespace(p_namespace, i_namespace) = add_namespace if {
-    p_namespace == ""
-    print("allow_namespace 2: no namespace found on policy data")
-    add_namespace := state_allows("namespace", i_namespace)
+    p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
+    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
+    print("allow_sandbox_identity: p_namespace =", p_namespace, "i_namespace =", i_namespace)
+    # If there was no namespace on the original resource p_namespace is empty and we allow any namespace.
+    p_namespace in ["", i_namespace]
+    add_namespace_to_state := state_allows("namespace", i_namespace)
+
+    result := {
+        "name": i_name,
+        "namespace": i_namespace,
+        "ops": concat_op_if_not_null(concat_op_if_not_null(ops, add_name_to_state), add_namespace_to_state),
+    }
 }
 
 # key hasn't been seen before, save key, value pair to state
@@ -287,44 +291,18 @@ allow_anno_key_value(i_key, i_value, p_container) if {
     print("allow_anno_key_value 3: true")
 }
 
-# Get the value of the S_NAME_KEY annotation and
-# correlate it with other annotations and process fields.
-allow_by_anno(p_container, i_oci, i_storages) if {
-    print("allow_by_anno: start")
-
-    p_oci := p_container.OCI
-    p_s_name_re := p_oci.Annotations[S_NAME_KEY]
-    i_s_name := i_oci.Annotations[S_NAME_KEY]
-    print("allow_by_anno: i_s_name =", i_s_name, "p_s_name_re  =", p_s_name_re )
-
-    allow_sandbox_name(p_s_name_re , i_s_name)
-
-    i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("allow_by_anno: i_s_namespace =", i_s_namespace)
-
-    allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
-
-    print("allow_by_anno: true")
-}
-
+# Correlate the sandbox name and namespace (validated by
+# allow_sandbox_identity) with other annotations and process fields.
 allow_by_sandbox_name(p_container, i_oci, i_storages, s_name, s_namespace) if {
     print("allow_by_sandbox_name: start")
 
     p_oci := p_container.OCI
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
 
-    allow_by_container_types(p_oci, i_oci, s_name, i_namespace)
+    allow_by_container_types(p_oci, i_oci, s_name, s_namespace)
     allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages)
     allow_process(p_oci.Process, i_oci.Process, s_name, s_namespace)
 
     print("allow_by_sandbox_name: true")
-}
-
-allow_sandbox_name(p_s_name, i_s_name) if {
-    print("allow_sandbox_name: start")
-    regex.match(p_s_name, i_s_name)
-
-    print("allow_sandbox_name: true")
 }
 
 # Classify an OCI specification using its paired
@@ -958,19 +936,8 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
     some p_var in p_process.Env
     p_var2 := replace(p_var, "$(sandbox-name)", s_name)
 
-    print("allow_var 2: p_var =", p_var)
-
-    p_var_split := split(p_var, "=")
-    count(p_var_split) == 2
-
-    p_var_split[1] == "$(sandbox-name)"
-
-    i_var_split := split(i_var, "=")
-    count(i_var_split) == 2
-
-    i_var_split[0] == p_var_split[0]
-    regex.match(s_name, i_var_split[1])
-
+    print("allow_var 2: p_var2 =", p_var2)
+    p_var2 == i_var
     print("allow_var 2: true")
 }
 
@@ -1729,9 +1696,9 @@ allow_exec(p_container, i_process) if {
     print("allow_exec: start")
 
     p_oci = p_container.OCI
-    p_s_name = p_oci.Annotations[S_NAME_KEY]
+    s_name = get_state_val("sandbox_name")
     s_namespace = get_state_val("namespace")
-    allow_probe_process(p_oci.Process, i_process, p_s_name, s_namespace)
+    allow_probe_process(p_oci.Process, i_process, s_name, s_namespace)
 
     print("allow_exec: true")
 }
@@ -1740,9 +1707,9 @@ allow_interactive_exec(p_container, i_process) if {
     print("allow_interactive_exec: start")
 
     p_oci = p_container.OCI
-    p_s_name = p_oci.Annotations[S_NAME_KEY]
+    s_name = get_state_val("sandbox_name")
     s_namespace = get_state_val("namespace")
-    allow_interactive_process(p_oci.Process, i_process, p_s_name, s_namespace)
+    allow_interactive_process(p_oci.Process, i_process, s_name, s_namespace)
 
     print("allow_interactive_exec: true")
 }
