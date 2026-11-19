@@ -26,6 +26,23 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn test_factory_template_pool_config() {
+        QemuConfig::new().register();
+        let legacy = concat!(
+            include_str!("texture/configuration-anno-0.toml"),
+            "\n[hypervisor.qemu.factory]\ntemplate_path = '/run/vc/vm/template'\n"
+        );
+        let factory = TomlConfig::load(legacy).unwrap().get_factory();
+        assert_eq!(factory.template_path, "/run/vc/vm/template");
+        assert_eq!(factory.template_pool, None);
+
+        let pooled = format!("{legacy}template_pool = '/pool'\n");
+        let factory = TomlConfig::load(&pooled).unwrap().get_factory();
+        assert_eq!(factory.template_pool.as_deref(), Some("/pool"));
+    }
+
     #[test]
     fn test_change_config_annotation() {
         let content = include_str!("texture/configuration-anno-0.toml");
