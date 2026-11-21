@@ -1568,9 +1568,30 @@ func (c *Container) create(ctx context.Context) (err error) {
 }
 
 func (c *Container) delete(ctx context.Context) error {
-	if c.state.State != types.StateReady &&
-		c.state.State != types.StateStopped {
-		return fmt.Errorf("Container not ready or stopped, impossible to delete")
+	switch c.state.State {
+	case types.StateReady, types.StateStopped:
+		// Container never started, or already stopped: nothing to clean up
+		// beyond removing it from the sandbox.
+	case types.StateRunning, types.StatePaused:
+		// A container whose processes have all exited is never moved to
+		// StateStopped by virtcontainers itself. The shim observes the exit
+		// through WaitProcess and only updates its own task status, leaving
+		// c.state.State at Running (or Paused). Rejecting the delete here
+		// makes the shim fail Delete() with "Container not ready or stopped,
+		// impossible to delete"; containerd wraps that as "failed to stop
+		// container" and defers the TaskExit event through its event
+		// backoff, which stalls the next pod container (for an init
+		// container: the whole remaining pod startup).
+		//
+		// Run the stop path to release the guest-side resources (drives,
+		// devices, mounts) and record the stopped state. force is set
+		// because the process already exited, so the state transition must
+		// not be the thing that fails us.
+		if err := c.stop(ctx, true); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("Container in state %q, impossible to delete", c.state.State)
 	}
 
 	// Remove the container from sandbox structure

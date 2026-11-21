@@ -1483,6 +1483,41 @@ func TestDeleteContainer(t *testing.T) {
 	assert.Nil(t, err, "Failed to delete container %s in sandbox %s: %v", contID, s.ID(), err)
 }
 
+func TestDeleteContainerAfterExit(t *testing.T) {
+	// Regression test: a container whose processes have exited stays in the
+	// Running state at the virtcontainers level (only the shim's task status
+	// is updated). Deleting it must succeed, otherwise the shim reports
+	// "Container not ready or stopped, impossible to delete", containerd
+	// defers the TaskExit event through its backoff, and the next pod
+	// container start is delayed (most visibly for an init container).
+	s, err := testCreateSandbox(t, testSandboxID, MockHypervisor, newHypervisorConfig(nil, nil), NetworkConfig{}, nil, nil)
+	assert.Nil(t, err, "VirtContainers should not allow empty sandboxes")
+	defer cleanUp()
+
+	contID := "999"
+	contConfig := newTestContainerConfigNoop(contID)
+	_, err = s.CreateContainer(context.Background(), contConfig)
+	assert.Nil(t, err, "Failed to create container %+v in sandbox %+v: %v", contConfig, s, err)
+
+	err = s.Start(context.Background())
+	assert.Nil(t, err, "Failed to start sandbox: %v", err)
+
+	_, err = s.StartContainer(context.Background(), contID)
+	assert.Nil(t, err, "Failed to start container %s: %v", contID, err)
+
+	// The guest process has exited but the container state still reads as
+	// running, which is what the shim observes before calling Delete.
+	c, err := s.findContainer(contID)
+	assert.Nil(t, err, "Failed to find container %s: %v", contID, err)
+	assert.Equal(t, types.StateRunning, c.state.State, "container should be running before delete")
+
+	_, err = s.DeleteContainer(context.Background(), contID)
+	assert.Nil(t, err, "Failed to delete exited container %s in sandbox %s: %v", contID, s.ID(), err)
+
+	_, err = s.findContainer(contID)
+	assert.NotNil(t, err, "Deleted container must be removed from the sandbox")
+}
+
 func TestStartContainer(t *testing.T) {
 	s, err := testCreateSandbox(t, testSandboxID, MockHypervisor, newHypervisorConfig(nil, nil), NetworkConfig{}, nil, nil)
 	assert.Nil(t, err, "VirtContainers should not allow empty sandboxes")
