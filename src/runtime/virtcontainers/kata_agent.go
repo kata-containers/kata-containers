@@ -2407,8 +2407,8 @@ func (k *kataAgent) stopContainer(ctx context.Context, sandbox *Sandbox, c Conta
 	// (HTTP 503). Healing the connection here keeps that failure local.
 	//
 	// Retrying is safe: once the container is gone the agent answers
-	// "Invalid container id", which means the removal already happened and is
-	// treated as success below.
+	// NOT_FOUND, which means the removal already happened and is treated as
+	// success below.
 	_, err := k.sendReqWithReconnect(ctx, &grpc.RemoveContainerRequest{ContainerId: c.agentContainerID()})
 	if err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
@@ -2739,17 +2739,12 @@ func isConnResetErr(err error) bool {
 		strings.Contains(msg, "broken pipe")
 }
 
-// isContainerGoneErr reports whether the agent rejected a container operation
-// because the container no longer exists. The agent answers "Invalid container
-// id" for an unknown ID (see do_remove_container in src/agent/src/rpc.rs), which
-// is what a RemoveContainerRequest retry sees once the first attempt actually
-// landed. Callers that only need the end state - the container is gone - can
-// treat this as success instead of failing the whole teardown.
+// isContainerGoneErr is only used for RemoveContainerRequest failures. The agent's
+// do_remove_container in src/agent/src/rpc.rs returns NOT_FOUND for an absent
+// container, which makes a retry after a lost response safe. Other status codes,
+// including INTERNAL from older agents, must not be treated as successful removal.
 func isContainerGoneErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(err.Error(), "Invalid container id")
+	return grpcStatus.Code(err) == codes.NotFound
 }
 
 // sendReqWithReconnect sends a request and, on a connection-level failure,
