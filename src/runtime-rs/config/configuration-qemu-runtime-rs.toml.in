@@ -716,6 +716,12 @@ name = "@RUNTIMENAME@"
 hypervisor_name = "@HYPERVISOR_QEMU@"
 agent_name = "@PROJECT_TYPE@"
 
+# Host directory for private VM and rootfs files created during restore.
+# An explicit path must be absolute and exist before restore.
+# If unset, rootful VMs use /var/lib/kata-containers/restore; rootless VMs
+# retain the checkpoint-adjacent restore directory.
+# restore_root = "/var/lib/kata-containers/restore"
+
 # disable guest seccomp
 # Determines whether container seccomp profiles are passed to the virtual
 # machine and applied by the kata agent. If set to true, seccomp is not applied
