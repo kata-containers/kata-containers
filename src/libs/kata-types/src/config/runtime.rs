@@ -183,6 +183,13 @@ pub struct Runtime {
     #[serde(default)]
     pub emptydir_mode: String,
 
+    /// Host directory for private files created while restoring a VM.
+    /// An empty value uses /var/lib/kata-containers/restore, except rootless
+    /// VMs retain the checkpoint-adjacent restore directory.
+    /// A configured directory must already exist.
+    #[serde(default)]
+    pub restore_root: String,
+
     /// Determines how VFIO devices should be be presented to the container.
     ///
     /// Options:
