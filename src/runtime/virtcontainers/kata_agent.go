@@ -2391,9 +2391,36 @@ func (k *kataAgent) stopContainer(ctx context.Context, sandbox *Sandbox, c Conta
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "stopContainer", kataAgentTracingTags)
 	defer span.End()
 
-	_, err := k.sendReq(ctx, &grpc.RemoveContainerRequest{ContainerId: c.agentContainerID()})
-	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
-		return grpcStatus.Errorf(codes.DeadlineExceeded, "RemoveContainerRequest timed out")
+	// Removing a container races the agent transport just like the RPCs that
+	// already go through sendReqWithReconnect: a VM snapshot resets the vsock
+	// connections, so a RemoveContainerRequest issued around that moment fails
+	// with "ttrpc: closed" even though the agent is alive and will accept the
+	// request on a fresh connection.
+	//
+	// This matters more than it looks. The caller chain is CRI
+	// handleContainerExit -> task.Delete -> shim Delete -> StopContainer. If
+	// that delete fails, containerd defers the TaskExit event through its
+	// event backoff, and for an init container the next pod container does not
+	// start until the retry succeeds. Under concurrent creates the transport
+	// is under enough pressure that this shows up as pods stuck in
+	// PodInitializing, which the ingress then reports as "sandbox not ready"
+	// (HTTP 503). Healing the connection here keeps that failure local.
+	//
+	// Retrying is safe: once the container is gone the agent answers
+	// "Invalid container id", which means the removal already happened and is
+	// treated as success below.
+	_, err := k.sendReqWithReconnect(ctx, &grpc.RemoveContainerRequest{ContainerId: c.agentContainerID()})
+	if err != nil {
+		if err.Error() == context.DeadlineExceeded.Error() {
+			return grpcStatus.Errorf(codes.DeadlineExceeded, "RemoveContainerRequest timed out")
+		}
+		// The agent already destroyed the container (a retry after a healed
+		// connection, or a concurrent removal). The post-condition holds.
+		if isContainerGoneErr(err) {
+			k.Logger().WithError(err).WithField("container", c.agentContainerID()).
+				Debug("container already removed in agent")
+			return nil
+		}
 	}
 	return err
 }
@@ -2410,7 +2437,12 @@ func (k *kataAgent) signalProcess(ctx context.Context, c *Container, processID s
 		Signal:      uint32(signal),
 	}
 
-	_, err := k.sendReq(ctx, req)
+	// Signals are idempotent (a repeated SIGKILL/SIGTERM has no extra effect),
+	// so healing a reset vsock connection and re-sending is safe. This is on
+	// the container teardown path too: c.stop() calls kill() before waiting for
+	// the process, and a reset there would otherwise propagate as a stop
+	// failure.
+	_, err := k.sendReqWithReconnect(ctx, req)
 	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
 		return grpcStatus.Errorf(codes.DeadlineExceeded, "SignalProcessRequest timed out")
 	}
@@ -2705,6 +2737,19 @@ func isConnResetErr(err error) bool {
 		strings.Contains(msg, "closed") && strings.Contains(msg, "connection") ||
 		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "broken pipe")
+}
+
+// isContainerGoneErr reports whether the agent rejected a container operation
+// because the container no longer exists. The agent answers "Invalid container
+// id" for an unknown ID (see do_remove_container in src/agent/src/rpc.rs), which
+// is what a RemoveContainerRequest retry sees once the first attempt actually
+// landed. Callers that only need the end state - the container is gone - can
+// treat this as success instead of failing the whole teardown.
+func isContainerGoneErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "Invalid container id")
 }
 
 // sendReqWithReconnect sends a request and, on a connection-level failure,
