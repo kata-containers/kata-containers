@@ -110,6 +110,7 @@ impl VirtSandbox {
             .is_some_and(|hypervisor| hypervisor.security_info.rootless);
         let root = restore_root(checkpoint_root, &config.runtime.restore_root, rootless)?;
         let restore_dir = artifacts::restore_artifact_dir(&root, &sandbox_config.sandbox_id)?;
+        let is_dragonball = manifest.hypervisor == hypervisor::HYPERVISOR_DRAGONBALL;
 
         self.create_private_restore_dir(&restore_dir, config.runtime.restore_root.is_empty())
             .await?;
@@ -125,7 +126,7 @@ impl VirtSandbox {
                     &prepare.options,
                     &manifest.rootfs,
                     &restore_dir,
-                    true
+                    !is_dragonball
                 ),
                 vm::restore_vm_artifacts(
                     &manifest.hypervisor,
