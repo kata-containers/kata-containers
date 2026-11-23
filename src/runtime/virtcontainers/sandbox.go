@@ -308,6 +308,11 @@ type Sandbox struct {
 
 	sync.Mutex
 
+	// persistLock serializes Save()'s snapshot of s.containers. It is kept
+	// separate from the embedded Mutex so Save stays callable from callers
+	// that already hold that Mutex (the embedded lock is not re-entrant).
+	persistLock sync.Mutex
+
 	swapSizeBytes int64
 	shmSize       uint64
 	swapDeviceNum uint
@@ -1181,6 +1186,11 @@ func (s *Sandbox) removeContainer(containerID string) error {
 	if containerID == "" {
 		return types.ErrNeedContainerID
 	}
+
+	// Keep the delete serialized against Save()'s iteration over the same map
+	// (see addContainer / Save).
+	s.persistLock.Lock()
+	defer s.persistLock.Unlock()
 
 	if _, ok := s.containers[containerID]; !ok {
 		return errors.Wrapf(types.ErrNoSuchContainer, "Could not remove the container %q from the sandbox %q containers list",
@@ -2182,6 +2192,12 @@ func (s *Sandbox) stopVMForDeadAgent(ctx context.Context) error {
 }
 
 func (s *Sandbox) addContainer(c *Container) error {
+	// Keep the write serialized against Save()'s iteration over the same map.
+	// Without this the two race and Go aborts the process with
+	// "concurrent map iteration and map write" (see Save for the full story).
+	s.persistLock.Lock()
+	defer s.persistLock.Unlock()
+
 	if _, ok := s.containers[c.id]; ok {
 		return fmt.Errorf("Duplicated container: %s", c.id)
 	}

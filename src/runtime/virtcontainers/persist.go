@@ -289,6 +289,32 @@ func (s *Sandbox) Save() error {
 		cs = make(map[string]persistapi.ContainerState)
 	)
 
+	// Serialize the state dump against concurrent mutation of s.containers.
+	//
+	// The dump* helpers below iterate s.containers (dumpState, dumpDevices,
+	// dumpProcess, dumpMounts) and were previously unprotected. A container
+	// exiting on its own drives StopContainer -> storeSandbox -> Save while
+	// another goroutine may concurrently add or remove entries. Go reports
+	// that as "fatal error: concurrent map iteration and map write", which is
+	// NOT recoverable: the shim process dies outright, taking the Firecracker
+	// VM with it. The caller then sees a deleted task and a dead sandbox
+	// (exit_status=255), and for an init container the workload container is
+	// never created - surfacing as a sandbox stuck in PodInitializing and an
+	// eventual 503.
+	//
+	// persistLock is a dedicated mutex, deliberately separate from the
+	// embedded sync.Mutex that guards the rest of the Sandbox. Several
+	// callers already hold s.Mutex when they reach storeSandbox (for example
+	// AdoptRestoredContainer), so reusing that lock here would deadlock: it
+	// is not re-entrant. A separate lock keeps Save safe to call from any
+	// caller and only serializes the snapshot itself.
+	//
+	// Taking it here (once per Save) rather than per helper also keeps the
+	// snapshot consistent: a mutation between two dumps would otherwise
+	// produce a torn state file.
+	s.persistLock.Lock()
+	defer s.persistLock.Unlock()
+
 	s.dumpVersion(&ss)
 	s.dumpState(&ss, cs)
 	s.dumpHypervisor(&ss)
