@@ -149,6 +149,12 @@ configuration-file option** in the Go runtime.
     the `runtime-rs` QEMU templates (they remain relevant for hypervisors
     that do support guest swap).
 
+### `[hypervisor.clh]`
+
+| Option | Purpose in `runtime-rs` |
+| --- | --- |
+| `enable_network_offloads` | Turns on checksum offload, TSO and UFO (`offload_csum`, `offload_tso`, `offload_ufo`) for the `virtio-net` devices. Cloud Hypervisor turns them off by default since v54.0 (CVE-2026-99999); only enable on host kernels with Linux commit `6785011f8b16`. Default `false`. |
+
 ### `[runtime]`
 
 | Option | Purpose in `runtime-rs` |
