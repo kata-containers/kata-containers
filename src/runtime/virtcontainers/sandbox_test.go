@@ -1505,8 +1505,8 @@ func TestDeleteContainerAfterExit(t *testing.T) {
 	_, err = s.StartContainer(context.Background(), contID)
 	assert.Nil(t, err, "Failed to start container %s: %v", contID, err)
 
-	// The guest process has exited but the container state still reads as
-	// running, which is what the shim observes before calling Delete.
+	// In this mock the container is left in the Running state, mirroring what
+	// the shim observes after the task exits; Delete must still succeed.
 	c, err := s.findContainer(contID)
 	assert.Nil(t, err, "Failed to find container %s: %v", contID, err)
 	assert.Equal(t, types.StateRunning, c.state.State, "container should be running before delete")
