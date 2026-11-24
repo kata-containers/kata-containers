@@ -10,12 +10,14 @@ use anyhow::Result;
 use common::error::Error as CommonError;
 use serde::{Deserialize, Serialize};
 
+use resource::cpu_mem::ResourceBaselines;
+
 use crate::factory::template::TemplateIdentity;
 use crate::sandbox::checkpoint_restore::artifacts::vm::VmCheckpointArtifact;
 
 use super::checkpoint_files;
 
-pub(super) const WORKLOAD_CHECKPOINT_FORMAT_VERSION: u32 = 3;
+pub(super) const WORKLOAD_CHECKPOINT_FORMAT_VERSION: u32 = 5;
 pub(super) const WORKLOAD_CHECKPOINT_MANIFEST: &str = "manifest.json";
 pub(super) const WORKLOAD_CHECKPOINT_STATE: &str = "vm";
 pub(super) const WORKLOAD_CHECKPOINT_STORAGE: &str = "storage";
@@ -80,6 +82,8 @@ pub(super) struct CheckpointManifest {
     pub(super) network_macs: Vec<[u8; 6]>,
     pub(super) vm_vcpus: u32,
     pub(super) vm_memory_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resource_baselines: Option<ResourceBaselines>,
     pub(super) vm_state: Vec<VmCheckpointArtifact>,
     pub(super) runtime_fingerprint: String,
     #[serde(default)]
@@ -120,12 +124,29 @@ impl CheckpointManifest {
             .map_err(|err| {
                 CommonError::InvalidSandboxOperation(format!("read checkpoint manifest: {err}"))
             })?;
-        let manifest: CheckpointManifest =
-            serde_json::from_slice(&manifest_bytes).map_err(|err| {
-                CommonError::InvalidSandboxOperation(format!("decode checkpoint manifest: {err}"))
-            })?;
-
+        let manifest: Self = serde_json::from_slice(&manifest_bytes).map_err(|err| {
+            #[derive(Deserialize)]
+            struct Version {
+                format_version: u32,
+            }
+            // Prefer a version error for manifests whose schema differs as well.
+            if let Ok(version) = serde_json::from_slice::<Version>(&manifest_bytes) {
+                if version.format_version != WORKLOAD_CHECKPOINT_FORMAT_VERSION {
+                    return Self::unsupported_version(version.format_version);
+                }
+            }
+            CommonError::InvalidSandboxOperation(format!("decode checkpoint manifest: {err}"))
+        })?;
+        if manifest.format_version != WORKLOAD_CHECKPOINT_FORMAT_VERSION {
+            return Err(Self::unsupported_version(manifest.format_version).into());
+        }
         Ok(manifest)
+    }
+
+    fn unsupported_version(version: u32) -> CommonError {
+        CommonError::InvalidSandboxOperation(format!(
+            "unsupported Kata checkpoint format {version}, expected {WORKLOAD_CHECKPOINT_FORMAT_VERSION}"
+        ))
     }
 
     pub(super) fn publish(&self, path: &Path) -> Result<()> {
@@ -161,6 +182,7 @@ mod tests {
             network_macs: Vec::new(),
             vm_vcpus,
             vm_memory_mb,
+            resource_baselines: None,
             vm_state: Vec::new(),
             runtime_fingerprint: "test".to_string(),
             template: None,
@@ -186,6 +208,27 @@ mod tests {
             serde_json::to_value(&original).unwrap()
         );
         assert!(!path.with_extension("json.partial").exists());
+    }
+
+    #[test]
+    fn load_rejects_other_manifest_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join(WORKLOAD_CHECKPOINT_STATE)).unwrap();
+        let path = directory.path().join(WORKLOAD_CHECKPOINT_MANIFEST);
+        for version in [3, 4, 6] {
+            let mut manifest = serde_json::to_value(manifest(1, 128)).unwrap();
+            manifest["format_version"] = version.into();
+            if version == 4 {
+                manifest["dragonball_layout"] = serde_json::json!({"max_vcpus": 1});
+            }
+            fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let error = CheckpointManifest::load(directory.path().to_str().unwrap())
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(&format!(
+                "unsupported Kata checkpoint format {version}, expected 5"
+            )));
+        }
     }
 
     #[test]

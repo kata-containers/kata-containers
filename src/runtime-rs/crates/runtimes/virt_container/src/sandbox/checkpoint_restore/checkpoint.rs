@@ -16,6 +16,7 @@ use crate::sandbox::VirtSandbox;
 use super::{
     artifacts::{rootfs, vm},
     checkpoint_files,
+    identity::uses_source_layout,
     manifest::{
         CheckpointManifest, CheckpointRootfs, CheckpointTask, WORKLOAD_CHECKPOINT_FORMAT_VERSION,
         WORKLOAD_CHECKPOINT_STATE, WORKLOAD_CHECKPOINT_STORAGE,
@@ -124,11 +125,10 @@ impl VirtSandbox {
         drop(probe_suppression);
 
         let checkpoint_result = checkpoint_result.and_then(PausedVmSave::into_result);
-        let (rootfs, mut vm_save_result) = complete_checkpoint(checkpoint_result, recovery_result)?;
+        let (rootfs, vm_save_result) = complete_checkpoint(checkpoint_result, recovery_result)?;
 
         let resource_topology = vm_save_result
             .resource_topology
-            .take()
             .ok_or_else(|| anyhow!("workload save returned no VM resource topology"))?;
 
         if resource_topology.vcpus == 0 || resource_topology.memory_mb == 0 {
@@ -142,11 +142,27 @@ impl VirtSandbox {
             vm::finalize_checkpoint_artifacts(&hypervisor_name, vm_save_result, state_path.clone())
                 .await?;
 
+        let source_layout = uses_source_layout(&hypervisor_name, self.template_identity.is_some());
+        vm::VmArtifacts::validate_source_layout(&hypervisor_name, &vm_state, source_layout)?;
         for artifact in &mut vm_state {
             artifact.file = format!("{WORKLOAD_CHECKPOINT_STATE}/{}", artifact.file);
         }
 
-        let runtime_fingerprint = self.runtime_fingerprint(&req.options).await?;
+        let resource_baselines = if source_layout
+            && !self
+                .resource_manager
+                .config()
+                .await
+                .runtime
+                .static_sandbox_resource_mgmt
+        {
+            Some(self.resource_manager.resource_baselines().await)
+        } else {
+            None
+        };
+        let runtime_fingerprint = self
+            .runtime_fingerprint(source_layout, &req.options)
+            .await?;
 
         let manifest = CheckpointManifest {
             format_version: WORKLOAD_CHECKPOINT_FORMAT_VERSION,
@@ -163,6 +179,7 @@ impl VirtSandbox {
             network_macs,
             vm_vcpus: resource_topology.vcpus,
             vm_memory_mb: resource_topology.memory_mb,
+            resource_baselines,
             vm_state,
             runtime_fingerprint,
             template: self.template_identity.clone(),

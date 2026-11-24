@@ -51,6 +51,7 @@ pub(super) fn validate_artifacts(
     let mut memory = false;
     let mut state = false;
     let mut overlay = false;
+    let mut boot_layout = false;
 
     for artifact in artifacts {
         match (artifact.file.as_str(), artifact.format.as_str()) {
@@ -69,6 +70,12 @@ pub(super) fn validate_artifacts(
             ("state", VM_ARTIFACT_RAW_FORMAT) if artifact.logical_size == artifact.encoded_size => {
                 state = true
             }
+            (dragonball::snapshot::BOOT_LAYOUT_FILE, VM_ARTIFACT_RAW_FORMAT)
+                if artifact.logical_size == artifact.encoded_size
+                    && (1..=4096).contains(&artifact.encoded_size) =>
+            {
+                boot_layout = true
+            }
             ("memory.overlay", OVERLAY_FORMAT)
                 if artifact.logical_size == expected_size
                     && artifact.encoded_size <= expected_size =>
@@ -84,7 +91,7 @@ pub(super) fn validate_artifacts(
         }
     }
 
-    if !memory || !state || artifacts.len() != if overlay { 3 } else { 2 } {
+    if !memory || !state || artifacts.len() != 2 + usize::from(overlay) + usize::from(boot_layout) {
         return Err(ArtifactError::Invalid(
             "Dragonball checkpoint requires memory and state artifacts".into(),
         )
@@ -103,6 +110,25 @@ pub(super) fn finalize_checkpoint_memory(
         .transient_memory
         .take()
         .ok_or_else(|| anyhow!("Dragonball workload save returned no transient memory"))?;
+    let layout = state_dir.join(dragonball::snapshot::BOOT_LAYOUT_FILE);
+    match fs::File::open(layout) {
+        Ok(file) => {
+            let layout: dragonball::snapshot::BootLayout = serde_json::from_reader(&file)?;
+            let topology = VmResourceTopology {
+                vcpus: u32::from(layout.vcpus),
+                memory_mb: layout.memory_mb,
+            };
+            if saved.resource_topology != Some(topology) {
+                return Err(ArtifactError::Invalid(
+                    "Dragonball boot layout disagrees with saved VM topology".into(),
+                )
+                .into());
+            }
+            file.sync_all()?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
     let started = Instant::now();
     let sparse = checkpoint_memory(
         &mut source,
@@ -164,6 +190,9 @@ pub(super) async fn prepare_restore_memory(
             }
             ("state", VM_ARTIFACT_RAW_FORMAT) if artifact.logical_size == artifact.encoded_size => {
                 state = true;
+            }
+            (dragonball::snapshot::BOOT_LAYOUT_FILE, VM_ARTIFACT_RAW_FORMAT) => {
+                // Raw artifacts have already been copied by the caller.
             }
             _ => {
                 return Err(ArtifactError::Invalid(
@@ -675,77 +704,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dragonball_flat_sparse_memory_is_linked_for_restore() {
-        use std::os::unix::fs::{FileExt, PermissionsExt};
+    async fn dragonball_boot_layout_and_sparse_memory_round_trip() {
+        use super::super::vm::finalize_checkpoint_artifacts;
+        use std::os::unix::fs::FileExt;
 
         let directory = tempfile::tempdir().unwrap();
         let checkpoint_root = directory.path().join("checkpoint");
         let state_dir = checkpoint_root.join("vm");
         fs::create_dir_all(&state_dir).unwrap();
-        let memory = state_dir.join("memory");
-        let memory_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&memory)
-            .unwrap();
-        memory_file.set_len((2 * 1024 * 1024) as u64).unwrap();
+        let memory_file = tempfile::tempfile_in(&state_dir).unwrap();
+        memory_file.set_len(2 * 1024 * 1024).unwrap();
         memory_file
             .write_at(b"guest-memory", 1024 * 1024 + 7)
             .unwrap();
-        fs::remove_file(&memory).unwrap();
+        let layout = br#"{"vcpus":1,"max_vcpus":2,"memory_mb":2}"#;
+        let layout_file = dragonball::snapshot::BOOT_LAYOUT_FILE;
         fs::write(state_dir.join("state"), b"dragonball-state").unwrap();
+        fs::write(state_dir.join(layout_file), layout).unwrap();
 
-        let artifacts = finalize_checkpoint_memory(
+        let topology = VmResourceTopology {
+            vcpus: 1,
+            memory_mb: 2,
+        };
+        let hypervisor_name = hypervisor::HYPERVISOR_DRAGONBALL;
+        let artifacts = finalize_checkpoint_artifacts(
+            hypervisor_name,
             VmSaveResult {
                 transient_memory: Some(memory_file),
+                resource_topology: Some(topology),
                 ..Default::default()
             },
-            &state_dir,
+            state_dir,
         )
+        .await
         .unwrap();
-        let mut artifacts = artifacts
-            .into_iter()
-            .map(|(path, value)| VmCheckpointArtifact {
-                file: path.file_name().unwrap().to_string_lossy().into_owned(),
-                format: value.format,
-                logical_size: value.logical_size,
-                encoded_size: value.encoded_size,
-                sha256: Some(value.sha256),
-            })
-            .collect::<Vec<_>>();
-        fs::set_permissions(state_dir.join("state"), fs::Permissions::from_mode(0o400)).unwrap();
-        artifacts.push(VmCheckpointArtifact {
-            file: "state".into(),
-            format: VM_ARTIFACT_RAW_FORMAT.into(),
-            logical_size: 16,
-            encoded_size: 16,
-            sha256: None,
-        });
-        assert!(memory.exists());
-        assert_eq!(artifacts.len(), 2);
-        assert!(artifacts.iter().any(|artifact| {
-            artifact.file == "memory"
-                && artifact.format == FLAT_SPARSE_FORMAT
-                && artifact.logical_size == 2 * 1024 * 1024
-                && artifact.encoded_size == artifact.logical_size
-        }));
-
+        assert_eq!(artifacts.len(), 3);
+        let inventory = VmArtifacts {
+            hypervisor_name,
+            artifacts,
+            topology,
+        };
+        assert!(VmArtifacts::validate_source_layout(hypervisor_name, &[], true).is_err());
+        assert!(
+            VmArtifacts::validate_source_layout(hypervisor_name, &inventory.artifacts, false)
+                .is_err()
+        );
+        VmArtifacts::validate_source_layout(hypervisor_name, &inventory.artifacts, true).unwrap();
         let restore_root = directory.path().join("restore");
         fs::create_dir(&restore_root).unwrap();
-        let restored = restore_root.join("vm");
-        fs::create_dir(&restored).unwrap();
-        super::validate_artifacts(
-            VmResourceTopology {
-                vcpus: 1,
-                memory_mb: 2,
-            },
-            &artifacts,
-        )
-        .unwrap();
-        prepare_restore_memory(state_dir, restored.clone(), artifacts)
+        let restored = inventory
+            .prepare_restore(&checkpoint_root, &restore_root)
             .await
             .unwrap();
+        assert_eq!(fs::read(restored.join(layout_file)).unwrap(), layout);
         let restored_memory = fs::read(restored.join("memory")).unwrap();
         assert_eq!(restored_memory.len(), 2 * 1024 * 1024);
         assert!(restored_memory[..1024 * 1024].iter().all(|byte| *byte == 0));

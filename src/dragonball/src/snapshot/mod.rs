@@ -80,6 +80,21 @@ pub struct DeviceManagerState {
 /// epoch mismatch causes the snapshot to be refused with a clear error.
 pub const FORMAT_EPOCH: u16 = 1;
 
+/// Boot configuration accompanying a workload snapshot.
+pub const BOOT_LAYOUT_FILE: &str = "boot-layout.json";
+
+/// Guest-visible boot sizes for the supported workload snapshot topology.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootLayout {
+    /// Number of online vCPUs.
+    pub vcpus: u8,
+    /// Maximum number of vCPUs exposed by the source topology.
+    pub max_vcpus: u8,
+    /// Initial guest memory in MiB.
+    pub memory_mb: u32,
+}
+
 /// Errors from the top-level microVM save/restore orchestration.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {

@@ -22,8 +22,8 @@ use crate::factory::template::TemplateIdentity;
 use crate::sandbox::StartMode;
 
 use super::artifacts::{vm, IMMUTABLE_ROOTFS_OPTION};
-use super::identity::RUNTIME_ASSET_IDENTITY_OPTION;
-use super::manifest::{CheckpointManifest, WORKLOAD_CHECKPOINT_FORMAT_VERSION};
+use super::identity::{uses_source_layout, RUNTIME_ASSET_IDENTITY_OPTION};
+use super::manifest::CheckpointManifest;
 use super::PendingRestore;
 
 /// Check runtime configuration before checkpoint or restore work begins.
@@ -328,38 +328,42 @@ impl RestoreManifestValidation<'_> {
         validate_task_count(manifest.tasks.len())?;
         validate_network_count(manifest.network_macs.len())?;
 
-        let hypervisor_name = self
-            .resources
-            .config()
-            .await
-            .runtime
-            .hypervisor_name
-            .clone();
-
-        if manifest.format_version != WORKLOAD_CHECKPOINT_FORMAT_VERSION
-            || manifest.hypervisor != hypervisor_name
-        {
+        let config = self.resources.config().await;
+        let hypervisor_name = &config.runtime.hypervisor_name;
+        let source_layout = uses_source_layout(hypervisor_name, manifest.template.is_some());
+        if manifest.hypervisor != *hypervisor_name {
             return Err(CommonError::InvalidSandboxOperation(
-                "unsupported workload checkpoint format or hypervisor".to_string(),
+                "checkpoint hypervisor does not match the target".to_string(),
             )
             .into());
         }
 
         Self::validate_template_identity(manifest.template.as_ref(), self.template)?;
+        let dynamic = !config.runtime.static_sandbox_resource_mgmt;
+        if manifest.resource_baselines.is_some() != (source_layout && dynamic)
+            || manifest
+                .resource_baselines
+                .is_some_and(|base| !base.cpu.is_finite() || base.cpu < 0.0)
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "checkpoint resource baselines are incompatible with the target sizing mode".into(),
+            )
+            .into());
+        }
 
         Self::validate_topology(manifest.vm_vcpus, manifest.vm_memory_mb)?;
         let native = vm::VmCheckpointArtifact::from_manifest(&manifest.vm_state)?;
 
-        vm::VmArtifacts {
-            hypervisor_name: &hypervisor_name,
+        vm::VmArtifacts::validate_source_layout(hypervisor_name, &native, source_layout)?;
+        let artifacts = vm::VmArtifacts {
+            hypervisor_name,
             artifacts: native,
             topology: VmResourceTopology {
                 vcpus: manifest.vm_vcpus,
                 memory_mb: manifest.vm_memory_mb,
             },
-        }
-        .validate()
-        .await?;
+        };
+        artifacts.validate().await?;
 
         Ok(())
     }
@@ -723,7 +727,7 @@ mod tests {
             "serial_override": "", "size": 4096, "sha256": "b".repeat(64)
         });
         let manifest = serde_json::from_value(serde_json::json!({
-            "format_version": WORKLOAD_CHECKPOINT_FORMAT_VERSION, "hypervisor": "qemu",
+            "format_version": super::super::manifest::WORKLOAD_CHECKPOINT_FORMAT_VERSION, "hypervisor": "qemu",
             "tasks": [
                 {"checkpoint_key": "a", "task_id": "old-a"},
                 {"checkpoint_key": "b", "task_id": "old-b"}

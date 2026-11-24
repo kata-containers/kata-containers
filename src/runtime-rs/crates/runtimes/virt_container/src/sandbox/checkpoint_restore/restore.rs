@@ -27,7 +27,7 @@ use super::{
 use crate::sandbox::startup::StartMode;
 use hypervisor::{VmResourceTopology, VmRestoreOptions, HYPERVISOR_DRAGONBALL};
 use persist::sandbox_persist::Persist;
-use resource::ResourceConfig;
+use resource::{cpu_mem::ResourceBaselines, ResourceConfig};
 use tokio::time::timeout;
 
 const DEFAULT_RESTORE_ROOT: &str = "/var/lib/kata-containers/restore";
@@ -100,15 +100,19 @@ fn remove_private_restore_dir(path: &Path) -> Result<()> {
 pub(in crate::sandbox) struct RestoreBoot {
     options: VmRestoreOptions,
     blocks: Vec<hypervisor::BlockDeviceModern>,
+    baselines: Option<ResourceBaselines>,
 }
 
 impl RestoreBoot {
     /// Append restored device configs after the base configs, then return
     /// the VM restore options.
-    fn into_restore_options(self, resources: &mut Vec<ResourceConfig>) -> VmRestoreOptions {
+    fn into_restore_options(
+        self,
+        resources: &mut Vec<ResourceConfig>,
+    ) -> (VmRestoreOptions, Option<ResourceBaselines>) {
         // Append workload disks after the base devices to preserve the saved topology.
         resources.extend(self.blocks.into_iter().map(ResourceConfig::RestoredBlock));
-        self.options
+        (self.options, self.baselines)
     }
 }
 
@@ -338,7 +342,14 @@ impl VirtSandbox {
         };
 
         let (runtime_check, artifacts) = tokio::join!(
-            self.verify_runtime_fingerprint(&manifest.runtime_fingerprint, &prepare.options),
+            self.verify_runtime_fingerprint(
+                super::identity::uses_source_layout(
+                    &manifest.hypervisor,
+                    manifest.template.is_some()
+                ),
+                &manifest.runtime_fingerprint,
+                &prepare.options,
+            ),
             artifacts,
         );
 
@@ -359,7 +370,11 @@ impl VirtSandbox {
         {
             let mut state = self.restore_state.write().await;
             state.set_pending(PendingRestore {
-                boot: Some(RestoreBoot { options, blocks }),
+                boot: Some(RestoreBoot {
+                    options,
+                    blocks,
+                    baselines: manifest.resource_baselines,
+                }),
                 checkpoint_path: prepare.checkpoint_path,
                 options: prepare.options,
                 manifest,
@@ -416,7 +431,7 @@ impl VirtSandbox {
         &self,
         resources: &mut Vec<ResourceConfig>,
         mode: StartMode,
-    ) -> (Option<VmResourceTopology>, Option<VmRestoreOptions>) {
+    ) -> (Option<VmRestoreOptions>, Option<ResourceBaselines>) {
         let hypervisor_name = self
             .resource_manager
             .config()
@@ -431,10 +446,13 @@ impl VirtSandbox {
             resources.retain(|r| !matches!(r, ResourceConfig::VmRootfs(_)));
         }
 
-        let restore = restore_boot.map(|boot| boot.into_restore_options(resources));
-        let restored_topology = restore.as_ref().map(|options| options.resource_topology);
-
-        (restored_topology, restore)
+        match restore_boot {
+            Some(boot) => {
+                let (options, baselines) = boot.into_restore_options(resources);
+                (Some(options), baselines)
+            }
+            None => (None, None),
+        }
     }
 
     pub(crate) async fn connect_restored_agent(&self, address: &str) -> Result<()> {
@@ -465,10 +483,11 @@ impl VirtSandbox {
     pub(in crate::sandbox) async fn adopt_restored_vm_resources(
         &self,
         topology: Option<VmResourceTopology>,
+        baselines: Option<ResourceBaselines>,
     ) -> Result<()> {
         if let Some(topology) = topology {
             self.resource_manager
-                .adopt_restored_vm(topology)
+                .adopt_restored_vm(topology, baselines)
                 .await
                 .context("adopt restored VM resource topology")?;
         }

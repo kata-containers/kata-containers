@@ -183,6 +183,36 @@ impl VmArtifacts<'_> {
 }
 
 impl VmArtifacts<'_> {
+    pub(in crate::sandbox::checkpoint_restore) fn validate_source_layout(
+        _hypervisor_name: &str,
+        _artifacts: &[VmCheckpointArtifact],
+        required: bool,
+    ) -> Result<()> {
+        #[cfg(all(
+            feature = "dragonball",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if _hypervisor_name == hypervisor::HYPERVISOR_DRAGONBALL {
+            let present = _artifacts
+                .iter()
+                .any(|artifact| artifact.file == dragonball::snapshot::BOOT_LAYOUT_FILE);
+            if present != required {
+                return Err(CommonError::InvalidSandboxOperation(
+                    "Dragonball boot layout does not match checkpoint format".into(),
+                )
+                .into());
+            }
+            return Ok(());
+        }
+        if required {
+            return Err(CommonError::SandboxOperationUnsupported(
+                "source boot layout is unsupported by this backend".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn validate_inventory(&self) -> Result<()> {
         let hypervisor_name = self.hypervisor_name;
         let artifacts = &self.artifacts;

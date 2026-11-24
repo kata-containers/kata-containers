@@ -45,7 +45,7 @@ use crate::{
     cgroups::{CgroupArgs, CgroupsResource},
     cpu_mem::{
         adopt_cpu_mem_accounting, cpu::CpuResource, initial_size::InitialSizeManager,
-        mem::MemResource, swap::SwapResource,
+        mem::MemResource, swap::SwapResource, ResourceBaselines,
     },
     manager::ManagerArgs,
     network::{self, dan_config_path, Network, NetworkConfig, NetworkWithNetNsConfig},
@@ -1334,7 +1334,18 @@ impl ResourceManagerInner {
     }
 
     /// Seed resource accounting from topology verified by a restored VMM.
-    pub async fn adopt_restored_vm(&self, topology: VmResourceTopology) -> Result<()> {
+    pub fn resource_baselines(&self) -> ResourceBaselines {
+        ResourceBaselines {
+            cpu: self.cpu_resource.default_vcpu,
+            memory_mb: self.mem_resource.base_memory_mb(),
+        }
+    }
+
+    pub async fn adopt_restored_vm(
+        &mut self,
+        topology: VmResourceTopology,
+        baselines: Option<ResourceBaselines>,
+    ) -> Result<()> {
         if topology.vcpus == 0 || topology.memory_mb == 0 {
             return Err(anyhow!(
                 "restored VM resource topology is invalid: vcpus={}, memory_mb={}",
@@ -1343,8 +1354,12 @@ impl ResourceManagerInner {
             ));
         }
 
+        let mut restored_topology = self.restored_vm_topology.write().await;
         self.cpu_resource.update_current_vcpu(topology.vcpus).await;
-        *self.restored_vm_topology.write().await = Some(topology);
+        if let Some(baselines) = baselines {
+            baselines.apply(&mut self.cpu_resource, &self.mem_resource);
+        }
+        *restored_topology = Some(topology);
 
         Ok(())
     }
