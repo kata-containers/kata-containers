@@ -4,11 +4,9 @@
 
 use super::MemoryRange;
 use super::{
-    digest_hex, read_chunk, validate_memory_ranges, SparseArtifact, SparseEncodeStats,
-    SPARSE_CHUNK_SIZE,
+    read_chunk, validate_memory_ranges, SparseArtifact, SparseEncodeStats, SPARSE_CHUNK_SIZE,
 };
 use anyhow::{anyhow, Result};
-use ring::digest::{Context as Sha256Context, SHA256};
 use std::{
     convert::TryInto,
     fs::{self, OpenOptions},
@@ -45,9 +43,8 @@ fn overlay_header(logical_size: u64, records: u64) -> [u8; OVERLAY_HEADER_SIZE] 
     header
 }
 
-fn update_and_write(output: &mut fs::File, hasher: &mut Sha256Context, bytes: &[u8]) -> Result<()> {
+fn write_bytes(output: &mut fs::File, bytes: &[u8]) -> Result<()> {
     output.write_all(bytes)?;
-    hasher.update(bytes);
     Ok(())
 }
 
@@ -69,10 +66,8 @@ pub fn encode_memory_overlay(
         .mode(0o400)
         .custom_flags(libc::O_NOFOLLOW)
         .open(destination)?;
-    let mut hasher = Sha256Context::new(&SHA256);
-    update_and_write(
+    write_bytes(
         &mut output,
-        &mut hasher,
         &overlay_header(logical_size, ranges.len() as u64),
     )?;
 
@@ -82,13 +77,13 @@ pub fn encode_memory_overlay(
         let mut record = [0_u8; OVERLAY_RECORD_SIZE];
         record[..8].copy_from_slice(&range.file_offset.to_le_bytes());
         record[8..].copy_from_slice(&range.length.to_le_bytes());
-        update_and_write(&mut output, &mut hasher, &record)?;
+        write_bytes(&mut output, &record)?;
         let mut offset = range.file_offset;
         let end = range.file_offset + range.length;
         while offset < end {
             let length = (end - offset).min(buffer.len() as u64) as usize;
             read_chunk(delta, offset, &mut buffer[..length])?;
-            update_and_write(&mut output, &mut hasher, &buffer[..length])?;
+            write_bytes(&mut output, &buffer[..length])?;
             offset += length as u64;
             payload_bytes += length as u64;
         }
@@ -111,7 +106,6 @@ pub fn encode_memory_overlay(
     Ok(SparseArtifact {
         logical_size,
         encoded_size,
-        sha256: digest_hex(hasher),
         non_zero_chunks: ranges.len() as u64,
         stats: SparseEncodeStats {
             candidate_chunks: ranges.len() as u64,

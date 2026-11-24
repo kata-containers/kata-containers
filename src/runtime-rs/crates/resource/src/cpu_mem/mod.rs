@@ -18,6 +18,21 @@ pub mod initial_size;
 pub mod mem;
 pub mod swap;
 
+/// Source sandbox defaults used to compute dynamic resize requests.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBaselines {
+    pub cpu: f32,
+    pub memory_mb: u32,
+}
+
+impl ResourceBaselines {
+    pub(crate) fn apply(self, cpu: &mut CpuResource, mem: &MemResource) {
+        cpu.default_vcpu = self.cpu;
+        mem.set_base_memory_mb(self.memory_mb);
+    }
+}
+
 // Commit in-memory adoption only after the fallible host update succeeds.
 // Holding these guards also leaves no cancellation point between map writes.
 pub async fn adopt_cpu_mem_accounting(

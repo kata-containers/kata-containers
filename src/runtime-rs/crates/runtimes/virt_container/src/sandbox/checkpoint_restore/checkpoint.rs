@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, fs, path::Path, time::Instant};
+use std::{fs, path::Path, time::Instant};
 
 use anyhow::{anyhow, Context, Result};
 use common::{
@@ -16,8 +16,9 @@ use crate::sandbox::VirtSandbox;
 use super::{
     artifacts::{rootfs, vm},
     checkpoint_files,
+    identity::uses_source_layout,
     manifest::{
-        CheckpointManifest, CheckpointRootfs, CheckpointTask, WORKLOAD_CHECKPOINT_FORMAT_VERSION,
+        CheckpointManifest, CheckpointTask, WORKLOAD_CHECKPOINT_FORMAT_VERSION,
         WORKLOAD_CHECKPOINT_STATE, WORKLOAD_CHECKPOINT_STORAGE,
     },
     validation::CheckpointInventoryValidation,
@@ -27,11 +28,11 @@ use super::{
 // even when capturing the rootfs fails.
 pub(super) struct PausedVmSave<T = VmSaveResult> {
     vm: T,
-    rootfs: Result<Vec<CheckpointRootfs>>,
+    rootfs: Result<rootfs::SavedRootfs>,
 }
 
 impl<T> PausedVmSave<T> {
-    pub(super) fn into_result(self) -> Result<(Vec<CheckpointRootfs>, T)> {
+    pub(super) fn into_result(self) -> Result<(rootfs::SavedRootfs, T)> {
         let Self { vm, rootfs } = self;
         rootfs.map(|rootfs| (rootfs, vm))
     }
@@ -65,6 +66,12 @@ impl VirtSandbox {
             .runtime
             .hypervisor_name
             .clone();
+
+        // Pin immutable lowers before pausing the VM. Their potentially large
+        // copies are deferred until the VM and Agent have recovered.
+        let rootfs = self
+            .prepare_checkpoint_rootfs(Path::new(&req.output_path), &req.tasks)
+            .await?;
 
         let agent_address = self
             .hypervisor
@@ -117,18 +124,21 @@ impl VirtSandbox {
             };
         }
 
-        let checkpoint_result = self.save_paused_vm(req, &state_path).await;
+        let checkpoint_result = self.save_paused_vm(req, &state_path, rootfs).await;
         // Always attempt recovery, including when saving the VM or rootfs failed.
         let recovery_result = self.resume_checkpoint_vm(&agent_address).await;
 
         drop(probe_suppression);
 
         let checkpoint_result = checkpoint_result.and_then(PausedVmSave::into_result);
-        let (rootfs, mut vm_save_result) = complete_checkpoint(checkpoint_result, recovery_result)?;
+        let (rootfs, vm_save_result) = complete_checkpoint(checkpoint_result, recovery_result)?;
+        let rootfs = tokio::task::spawn_blocking(move || rootfs.finalize())
+            .await
+            .context("finalize checkpoint rootfs artifact worker failed")?
+            .context("publish checkpoint immutable rootfs")?;
 
         let resource_topology = vm_save_result
             .resource_topology
-            .take()
             .ok_or_else(|| anyhow!("workload save returned no VM resource topology"))?;
 
         if resource_topology.vcpus == 0 || resource_topology.memory_mb == 0 {
@@ -142,11 +152,27 @@ impl VirtSandbox {
             vm::finalize_checkpoint_artifacts(&hypervisor_name, vm_save_result, state_path.clone())
                 .await?;
 
+        let source_layout = uses_source_layout(&hypervisor_name);
+        vm::VmArtifacts::validate_source_layout(&hypervisor_name, &vm_state, source_layout)?;
         for artifact in &mut vm_state {
             artifact.file = format!("{WORKLOAD_CHECKPOINT_STATE}/{}", artifact.file);
         }
 
-        let runtime_fingerprint = self.runtime_fingerprint(&req.options).await?;
+        let resource_baselines = if source_layout
+            && !self
+                .resource_manager
+                .config()
+                .await
+                .runtime
+                .static_sandbox_resource_mgmt
+        {
+            Some(self.resource_manager.resource_baselines().await)
+        } else {
+            None
+        };
+        let runtime_fingerprint = self
+            .runtime_fingerprint(source_layout, &req.options)
+            .await?;
 
         let manifest = CheckpointManifest {
             format_version: WORKLOAD_CHECKPOINT_FORMAT_VERSION,
@@ -163,9 +189,9 @@ impl VirtSandbox {
             network_macs,
             vm_vcpus: resource_topology.vcpus,
             vm_memory_mb: resource_topology.memory_mb,
+            resource_baselines,
             vm_state,
             runtime_fingerprint,
-            template: self.template_identity.clone(),
         };
 
         manifest.publish(&manifest_path)?;
@@ -219,36 +245,34 @@ impl VirtSandbox {
         }
     }
 
-    pub(in crate::sandbox::checkpoint_restore) async fn checkpoint_rootfs_artifacts(
+    pub(in crate::sandbox::checkpoint_restore) async fn prepare_checkpoint_rootfs(
         &self,
         checkpoint_root: &Path,
         tasks: &[SandboxCheckpointTask],
-        options: &HashMap<String, String>,
-    ) -> Result<Vec<CheckpointRootfs>> {
+    ) -> Result<rootfs::RootfsCheckpoint> {
         let device_manager = self.resource_manager.get_device_manager().await;
         let blocks = device_manager.read().await.checkpoint_block_devices().await;
+        let mode = self
+            .resource_manager
+            .config()
+            .await
+            .runtime
+            .checkpoint_immutable_rootfs;
 
         let checkpoint_root = checkpoint_root.to_path_buf();
         let tasks = tasks.to_vec();
-        let options = options.clone();
-
         tokio::task::spawn_blocking(move || {
-            rootfs::RootfsCheckpoint {
-                checkpoint_root: &checkpoint_root,
-                tasks: &tasks,
-                options: &options,
-                blocks,
-            }
-            .write()
+            rootfs::RootfsCheckpoint::prepare(checkpoint_root, tasks, blocks, mode)
         })
         .await
-        .context("checkpoint rootfs artifact worker failed")?
+        .context("prepare checkpoint rootfs artifact worker failed")?
     }
 
     pub(super) async fn save_paused_vm(
         &self,
         req: &CheckpointSandboxRequest,
         state_path: &Path,
+        rootfs: rootfs::RootfsCheckpoint,
     ) -> Result<PausedVmSave> {
         let saved = self
             .hypervisor
@@ -265,9 +289,9 @@ impl VirtSandbox {
                 }
             })?;
 
-        let rootfs = self
-            .checkpoint_rootfs_artifacts(Path::new(&req.output_path), &req.tasks, &req.options)
+        let rootfs = tokio::task::spawn_blocking(move || rootfs.write())
             .await
+            .context("checkpoint rootfs artifact worker failed")?
             .context("save workload checkpoint rootfs");
 
         Ok(PausedVmSave { rootfs, vm: saved })

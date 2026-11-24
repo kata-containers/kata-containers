@@ -38,6 +38,17 @@ pub enum RuntimeLogDestination {
     File,
 }
 
+/// Storage policy for immutable rootfs layers in full-VM checkpoints.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckpointImmutableRootfsMode {
+    /// Resolve the immutable layer from an external path during restore.
+    #[default]
+    Reference,
+    /// Bundle the complete immutable layer into the checkpoint.
+    Bundled,
+}
+
 /// Kata runtime configuration information.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Runtime {
@@ -189,6 +200,10 @@ pub struct Runtime {
     /// A configured directory must already exist.
     #[serde(default)]
     pub restore_root: String,
+
+    /// Controls whether checkpoints reference or bundle immutable rootfs layers.
+    #[serde(default)]
+    pub checkpoint_immutable_rootfs: CheckpointImmutableRootfsMode,
 
     /// Determines how VFIO devices should be be presented to the container.
     ///
@@ -404,7 +419,7 @@ fn adopt_deprecated_key(
 }
 
 #[cfg(test)]
-mod log_destination_tests {
+mod runtime_enum_tests {
     use super::*;
 
     #[test]
@@ -420,6 +435,23 @@ mod log_destination_tests {
             RuntimeLogDestination::File
         );
         assert!(toml::from_str::<Runtime>("log_destination = \"invalid\"").is_err());
+    }
+
+    #[test]
+    fn checkpoint_immutable_rootfs_defaults_and_validation() {
+        assert_eq!(
+            toml::from_str::<Runtime>("")
+                .unwrap()
+                .checkpoint_immutable_rootfs,
+            CheckpointImmutableRootfsMode::Reference
+        );
+        assert_eq!(
+            toml::from_str::<Runtime>("checkpoint_immutable_rootfs = \"bundled\"")
+                .unwrap()
+                .checkpoint_immutable_rootfs,
+            CheckpointImmutableRootfsMode::Bundled
+        );
+        assert!(toml::from_str::<Runtime>("checkpoint_immutable_rootfs = \"invalid\"").is_err());
     }
 }
 

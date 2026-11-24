@@ -3,62 +3,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::{
-    manifest::{CheckpointRootfs, CheckpointTask, ImmutableRootfs, WORKLOAD_CHECKPOINT_STORAGE},
+    manifest::{
+        CheckpointRootfs, CheckpointTask, ImmutableRootfs, ImmutableRootfsSource,
+        WORKLOAD_CHECKPOINT_STORAGE,
+    },
     sparse::{decode_sparse_artifact, encode_sparse_artifact, SparseMeta, SPARSE_FORMAT},
 };
-use super::run_artifact_worker;
+use super::{publish_noreplace, remove_owned_file, run_artifact_worker};
 use anyhow::{Context, Result};
 use common::{error::Error as CommonError, types::SandboxCheckpointTask};
 use hypervisor::{BlockConfigModern, BlockDeviceAio, BlockDeviceModern, BlockSourceFormat};
-use serde::Deserialize;
+use kata_types::config::CheckpointImmutableRootfsMode;
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     time::Instant,
 };
 
-pub(in crate::sandbox::checkpoint_restore) const IMMUTABLE_ROOTFS_OPTION: &str =
-    "io.katacontainers.checkpoint.rootfs.immutable";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImmutableRootfsOption {
-    checkpoint_key: String,
-    #[serde(default)]
+pub(in crate::sandbox::checkpoint_restore) struct ImmutableRootfsResolution {
     path: String,
-    size: u64,
-    sha256: String,
 }
 
-impl ImmutableRootfsOption {
-    fn from_options(options: &HashMap<String, String>) -> Result<HashMap<String, Self>> {
-        let Some(value) = options.get(IMMUTABLE_ROOTFS_OPTION) else {
-            return Ok(HashMap::new());
-        };
-
-        let entries: Vec<ImmutableRootfsOption> = serde_json::from_str(value).map_err(|err| {
-            CommonError::InvalidSandboxOperation(format!(
-                "decode immutable rootfs inventory: {err}"
-            ))
-        })?;
-        let mut result = HashMap::with_capacity(entries.len());
-        for entry in entries {
-            if entry.checkpoint_key.is_empty()
-                || entry.size == 0
-                || entry.sha256.len() != 64
-                || !entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || result.insert(entry.checkpoint_key.clone(), entry).is_some()
-            {
-                return Err(CommonError::InvalidSandboxOperation(
-                    "invalid or duplicate immutable rootfs inventory".to_string(),
-                )
-                .into());
-            }
-        }
-
-        Ok(result)
+impl ImmutableRootfsResolution {
+    pub(in crate::sandbox::checkpoint_restore) fn new(path: String) -> Self {
+        Self { path }
     }
 }
 
@@ -68,6 +39,78 @@ fn rootfs_artifact_name(task_count: usize, position: usize) -> String {
     } else {
         format!("rootfs-{position}-base.sparse")
     }
+}
+
+fn immutable_rootfs_artifact_name(task_count: usize, position: usize) -> String {
+    if task_count == 1 {
+        "rootfs-lower.raw".to_string()
+    } else {
+        format!("rootfs-{position}-lower.raw")
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_file(file: &File) -> Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+}
+
+struct PinnedImmutableRootfs {
+    file: File,
+    identity: FileIdentity,
+}
+
+struct PendingImmutableRootfs {
+    pinned: PinnedImmutableRootfs,
+    destination: PathBuf,
+}
+
+/// Rootfs artifacts captured while the VM was paused. Large immutable lowers
+/// are published only after the VM has resumed.
+pub(in crate::sandbox::checkpoint_restore) struct SavedRootfs {
+    artifacts: Vec<CheckpointRootfs>,
+    pending_lowers: Vec<PendingImmutableRootfs>,
+}
+
+impl SavedRootfs {
+    pub(in crate::sandbox::checkpoint_restore) fn finalize(self) -> Result<Vec<CheckpointRootfs>> {
+        for pending in self.pending_lowers {
+            copy_pinned_immutable_rootfs(pending.pinned, &pending.destination)?;
+        }
+        Ok(self.artifacts)
+    }
+}
+
+fn copy_file(input: &mut File, output: &mut File) -> Result<u64> {
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+        size = size
+            .checked_add(count as u64)
+            .ok_or_else(|| anyhow::anyhow!("immutable rootfs size overflow"))?;
+    }
+    Ok(size)
 }
 
 fn flush_managed_rootfs(source: &Path) -> Result<()> {
@@ -86,61 +129,158 @@ fn flush_managed_rootfs(source: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Inputs for saving managed task rootfs devices into a checkpoint.
-pub(in crate::sandbox::checkpoint_restore) struct RootfsCheckpoint<'a> {
-    pub(in crate::sandbox::checkpoint_restore) checkpoint_root: &'a Path,
-    pub(in crate::sandbox::checkpoint_restore) tasks: &'a [SandboxCheckpointTask],
-    pub(in crate::sandbox::checkpoint_restore) options: &'a HashMap<String, String>,
-    pub(in crate::sandbox::checkpoint_restore) blocks: Vec<BlockDeviceModern>,
+fn copy_pinned_immutable_rootfs(
+    mut pinned: PinnedImmutableRootfs,
+    destination: &Path,
+) -> Result<u64> {
+    let partial = destination.with_extension("raw.partial");
+    let mut partial_identity = None;
+    let result = (|| -> Result<u64> {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&partial)?;
+        let metadata = output.metadata()?;
+        partial_identity = Some((metadata.dev(), metadata.ino()));
+        pinned.file.seek(SeekFrom::Start(0))?;
+        let size = copy_file(&mut pinned.file, &mut output)?;
+
+        if size != pinned.identity.size || FileIdentity::from_file(&pinned.file)? != pinned.identity
+        {
+            return Err(CommonError::SandboxOperationPrecondition(
+                "immutable rootfs changed while saving the checkpoint".to_string(),
+            )
+            .into());
+        }
+
+        output.sync_all()?;
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o400))?;
+        output.sync_all()?;
+        // Close the partial before unlinking its name during publication.
+        // Otherwise NFS may retain the open dentry as a temporary .nfs file.
+        drop(output);
+        publish_noreplace(&partial, destination)?;
+        Ok(size)
+    })();
+
+    if result.is_err() {
+        if let Some(identity) = partial_identity {
+            remove_owned_file(&partial, identity);
+        }
+    }
+    result
 }
 
-impl RootfsCheckpoint<'_> {
-    pub(in crate::sandbox::checkpoint_restore) fn write(mut self) -> Result<Vec<CheckpointRootfs>> {
-        let checkpoint_root = self.checkpoint_root;
-        let tasks = self.tasks;
-        let options = self.options;
+/// Prepared inputs for saving managed task rootfs devices into a checkpoint.
+pub(in crate::sandbox::checkpoint_restore) struct RootfsCheckpoint {
+    checkpoint_root: PathBuf,
+    tasks: Vec<SandboxCheckpointTask>,
+    blocks: Vec<BlockDeviceModern>,
+    mode: CheckpointImmutableRootfsMode,
+    pinned_lowers: HashMap<String, PinnedImmutableRootfs>,
+}
+
+impl RootfsCheckpoint {
+    pub(in crate::sandbox::checkpoint_restore) fn prepare(
+        checkpoint_root: PathBuf,
+        tasks: Vec<SandboxCheckpointTask>,
+        blocks: Vec<BlockDeviceModern>,
+        mode: CheckpointImmutableRootfsMode,
+    ) -> Result<Self> {
+        let mut pinned_lowers = HashMap::new();
+        if mode == CheckpointImmutableRootfsMode::Bundled {
+            let blocks_by_id = blocks
+                .iter()
+                .map(|block| (block.device_id.as_str(), block))
+                .collect::<HashMap<_, _>>();
+            for task in &tasks {
+                for device_id in &task.rootfs_device_ids {
+                    let Some(block) = blocks_by_id.get(device_id.as_str()) else {
+                        continue;
+                    };
+                    if !block.config.is_readonly {
+                        continue;
+                    }
+                    let source = Path::new(&block.config.path_on_host);
+                    if !source.is_absolute()
+                        || !matches!(block.config.source, BlockSourceFormat::Raw)
+                    {
+                        return Err(CommonError::SandboxOperationPrecondition(format!(
+                            "immutable rootfs {} is not an absolute raw file",
+                            source.display()
+                        ))
+                        .into());
+                    }
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(source)
+                        .with_context(|| format!("open immutable rootfs {}", source.display()))?;
+                    if !file.metadata()?.is_file() {
+                        return Err(CommonError::SandboxOperationPrecondition(format!(
+                            "immutable rootfs {} is not a regular file",
+                            source.display()
+                        ))
+                        .into());
+                    }
+                    let identity = FileIdentity::from_file(&file)?;
+                    pinned_lowers
+                        .insert(device_id.clone(), PinnedImmutableRootfs { file, identity });
+                }
+            }
+        }
+
+        Ok(Self {
+            checkpoint_root,
+            tasks,
+            blocks,
+            mode,
+            pinned_lowers,
+        })
+    }
+
+    pub(in crate::sandbox::checkpoint_restore) fn write(mut self) -> Result<SavedRootfs> {
         let blocks = std::mem::take(&mut self.blocks);
         let mut blocks_by_id = blocks
             .into_iter()
             .map(|block| (block.device_id.clone(), block))
             .collect::<HashMap<_, _>>();
 
-        let storage_dir = checkpoint_root.join(WORKLOAD_CHECKPOINT_STORAGE);
+        let storage_dir = self.checkpoint_root.join(WORKLOAD_CHECKPOINT_STORAGE);
         fs::create_dir(&storage_dir).context("create checkpoint rootfs storage directory")?;
 
-        let mut immutable_options = ImmutableRootfsOption::from_options(options)?;
-        let task_count = tasks.len();
+        let task_count = self.tasks.len();
         let mut artifacts = Vec::with_capacity(task_count);
+        let mut pending_lowers = Vec::new();
 
-        for (position, task) in tasks.iter().enumerate() {
+        for position in 0..task_count {
+            let task = self.tasks[position].clone();
             artifacts.push(self.write_task(
-                task,
+                &task,
                 position,
                 &mut blocks_by_id,
-                &mut immutable_options,
+                &mut pending_lowers,
             )?);
-        }
-
-        if !immutable_options.is_empty() {
-            return Err(CommonError::InvalidSandboxOperation(
-                "immutable rootfs inventory contains unknown tasks".to_string(),
-            )
-            .into());
         }
 
         fs::File::open(&storage_dir)?.sync_all()?;
 
-        Ok(artifacts)
+        Ok(SavedRootfs {
+            artifacts,
+            pending_lowers,
+        })
     }
 
     fn write_task(
-        &self,
+        &mut self,
         task: &SandboxCheckpointTask,
         position: usize,
         blocks_by_id: &mut HashMap<String, BlockDeviceModern>,
-        immutable_options: &mut HashMap<String, ImmutableRootfsOption>,
+        pending_lowers: &mut Vec<PendingImmutableRootfs>,
     ) -> Result<CheckpointRootfs> {
-        let checkpoint_root = self.checkpoint_root;
+        let checkpoint_root = &self.checkpoint_root;
         let task_count = self.tasks.len();
         if task.rootfs_device_ids.is_empty() || task.rootfs_device_ids.len() > 2 {
             return Err(CommonError::SandboxOperationUnsupported(format!(
@@ -187,42 +327,53 @@ impl RootfsCheckpoint<'_> {
 
         let block = task_blocks.remove(writable_position);
         let immutable_lower = match task_blocks.pop() {
-            None => {
-                if immutable_options.remove(&task.checkpoint_key).is_some() {
-                    return Err(CommonError::InvalidSandboxOperation(format!(
-                        "task {} supplied immutable rootfs identity without a readonly device",
-                        task.task_id
-                    ))
-                    .into());
-                }
-                None
-            }
+            None => None,
             Some(lower) if lower.config.is_readonly => {
-                let identity = immutable_options
-                    .remove(&task.checkpoint_key)
-                    .ok_or_else(|| {
-                        CommonError::InvalidSandboxOperation(format!(
-                            "task {} is missing immutable rootfs identity",
-                            task.task_id
-                        ))
-                    })?;
+                let source = match self.mode {
+                    CheckpointImmutableRootfsMode::Reference => {
+                        let source = Path::new(&lower.config.path_on_host);
+                        let metadata = fs::symlink_metadata(source)
+                            .context(format!("inspect immutable rootfs {}", source.display()))?;
+                        if !source.is_absolute()
+                            || metadata.file_type().is_symlink()
+                            || !metadata.is_file()
+                            || !matches!(lower.config.source, BlockSourceFormat::Raw)
+                        {
+                            return Err(CommonError::SandboxOperationPrecondition(format!(
+                                "task {} immutable rootfs is not an absolute raw file",
+                                task.task_id
+                            ))
+                            .into());
+                        }
 
-                let source = Path::new(&lower.config.path_on_host);
-                let metadata = fs::symlink_metadata(source)
-                    .context(format!("inspect immutable rootfs {}", source.display()))?;
-                if !source.is_absolute()
-                    || metadata.file_type().is_symlink()
-                    || !metadata.is_file()
-                    || metadata.len() != identity.size
-                    || metadata.permissions().mode() & 0o222 != 0
-                    || !identity.path.is_empty()
-                {
-                    return Err(CommonError::InvalidSandboxOperation(format!(
-                        "task {} immutable rootfs identity is invalid",
-                        task.task_id
-                    ))
-                    .into());
-                }
+                        ImmutableRootfsSource::Reference {
+                            size: metadata.len(),
+                        }
+                    }
+                    CheckpointImmutableRootfsMode::Bundled => {
+                        let pinned =
+                            self.pinned_lowers.remove(&lower.device_id).ok_or_else(|| {
+                                CommonError::SandboxOperationPrecondition(format!(
+                                    "task {} immutable rootfs was not pinned before VM save",
+                                    task.task_id
+                                ))
+                            })?;
+                        let relative = format!(
+                            "{WORKLOAD_CHECKPOINT_STORAGE}/{}",
+                            immutable_rootfs_artifact_name(task_count, position)
+                        );
+                        let size = pinned.identity.size;
+                        pending_lowers.push(PendingImmutableRootfs {
+                            pinned,
+                            destination: checkpoint_root.join(&relative),
+                        });
+                        ImmutableRootfsSource::Bundled {
+                            file: relative,
+                            format: "raw".to_string(),
+                            size,
+                        }
+                    }
+                };
 
                 Some(ImmutableRootfs {
                     device_id: lower.device_id,
@@ -237,8 +388,7 @@ impl RootfsCheckpoint<'_> {
                     logical_sector_size: lower.config.logical_sector_size,
                     physical_sector_size: lower.config.physical_sector_size,
                     serial_override: lower.config.serial_override,
-                    size: identity.size,
-                    sha256: identity.sha256.to_lowercase(),
+                    source,
                 })
             }
             Some(_) => {
@@ -283,7 +433,7 @@ impl RootfsCheckpoint<'_> {
             }
         };
 
-        fs::rename(&partial, &destination)?;
+        publish_noreplace(&partial, &destination)?;
         debug!(
             sl!(),
             "encoded canonical sparse rootfs artifact";
@@ -319,11 +469,81 @@ impl RootfsCheckpoint<'_> {
     }
 }
 
+fn restore_bundled_rootfs(source: &Path, destination: &Path, expected_size: u64) -> Result<()> {
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected_size {
+        return Err(CommonError::InvalidSandboxOperation(format!(
+            "bundled immutable rootfs {} is invalid",
+            source.display()
+        ))
+        .into());
+    }
+    let source_identity = FileIdentity::from_file(&input)?;
+    let partial = destination.with_extension("raw.partial");
+    let mut partial_identity = None;
+    let result = (|| -> Result<()> {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&partial)?;
+        let metadata = output.metadata()?;
+        partial_identity = Some((metadata.dev(), metadata.ino()));
+        let size = copy_file(&mut input, &mut output)?;
+        if size != expected_size || FileIdentity::from_file(&input)? != source_identity {
+            return Err(CommonError::InvalidSandboxOperation(
+                "bundled immutable rootfs changed while restoring the checkpoint".to_string(),
+            )
+            .into());
+        }
+
+        output.sync_all()?;
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o400))?;
+        output.sync_all()?;
+        // Close the partial before unlinking its name during publication.
+        // Otherwise NFS may retain the open dentry as a temporary .nfs file.
+        drop(output);
+        publish_noreplace(&partial, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Some(identity) = partial_identity {
+            remove_owned_file(&partial, identity);
+        }
+    }
+    result
+}
+
+fn resolve_reference_rootfs(
+    resolution: ImmutableRootfsResolution,
+    expected_size: u64,
+) -> Result<String> {
+    let source = Path::new(&resolution.path);
+    let metadata = fs::symlink_metadata(source)?;
+    if !source.is_absolute()
+        || metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() != expected_size
+    {
+        return Err(CommonError::InvalidSandboxOperation(
+            "immutable lower does not match checkpoint".to_string(),
+        )
+        .into());
+    }
+    Ok(resolution.path)
+}
+
 /// Inputs for decoding rootfs artifacts and rebuilding their device configurations.
 pub(in crate::sandbox::checkpoint_restore) struct RootfsRestore<'a> {
     pub(in crate::sandbox::checkpoint_restore) checkpoint_root: &'a Path,
     pub(in crate::sandbox::checkpoint_restore) tasks: &'a [CheckpointTask],
-    pub(in crate::sandbox::checkpoint_restore) options: &'a HashMap<String, String>,
+    pub(in crate::sandbox::checkpoint_restore) immutable_resolutions:
+        Option<HashMap<String, ImmutableRootfsResolution>>,
     pub(in crate::sandbox::checkpoint_restore) rootfs: &'a [CheckpointRootfs],
     pub(in crate::sandbox::checkpoint_restore) restore_dir: &'a Path,
     pub(in crate::sandbox::checkpoint_restore) sync_private_copy: bool,
@@ -331,10 +551,9 @@ pub(in crate::sandbox::checkpoint_restore) struct RootfsRestore<'a> {
 
 impl RootfsRestore<'_> {
     pub(in crate::sandbox::checkpoint_restore) async fn restore(
-        self,
+        mut self,
     ) -> Result<Vec<BlockDeviceModern>> {
         let tasks = self.tasks;
-        let options = self.options;
         let rootfs = self.rootfs;
         let restore_dir = self.restore_dir;
         if rootfs.len() != tasks.len() {
@@ -349,7 +568,19 @@ impl RootfsRestore<'_> {
             .map(|task| (task.checkpoint_key.as_str(), task))
             .collect::<HashMap<_, _>>();
 
-        let mut immutable_options = ImmutableRootfsOption::from_options(options)?;
+        let has_bundled_lower = rootfs.iter().any(|artifact| {
+            artifact
+                .immutable_lower
+                .as_ref()
+                .is_some_and(|lower| matches!(&lower.source, ImmutableRootfsSource::Bundled { .. }))
+        });
+        if has_bundled_lower && self.immutable_resolutions.is_some() {
+            return Err(CommonError::InvalidSandboxOperation(
+                "bundled immutable rootfs mode conflicts with caller resolution".to_string(),
+            )
+            .into());
+        }
+        let mut immutable_resolutions = self.immutable_resolutions.take().unwrap_or_default();
         let mut blocks = Vec::with_capacity(rootfs.len() * 2);
 
         for (position, artifact) in rootfs.iter().enumerate() {
@@ -363,13 +594,13 @@ impl RootfsRestore<'_> {
                 artifact,
                 position,
                 task,
-                &mut immutable_options,
+                &mut immutable_resolutions,
                 &mut blocks,
             )
             .await?;
         }
 
-        if !immutable_options.is_empty() {
+        if !immutable_resolutions.is_empty() {
             return Err(CommonError::InvalidSandboxOperation(
                 "immutable rootfs resolution contains unknown tasks".to_string(),
             )
@@ -386,7 +617,7 @@ impl RootfsRestore<'_> {
         artifact: &CheckpointRootfs,
         position: usize,
         task: &CheckpointTask,
-        immutable_options: &mut HashMap<String, ImmutableRootfsOption>,
+        immutable_resolutions: &mut HashMap<String, ImmutableRootfsResolution>,
         blocks: &mut Vec<BlockDeviceModern>,
     ) -> Result<()> {
         let checkpoint_root = self.checkpoint_root;
@@ -484,37 +715,56 @@ impl RootfsRestore<'_> {
         blocks.push(block);
 
         if let Some(lower) = &artifact.immutable_lower {
-            let identity = immutable_options
-                .remove(&artifact.checkpoint_key)
-                .ok_or_else(|| {
-                    CommonError::InvalidSandboxOperation(format!(
-                        "rootfs {} is missing immutable lower resolution",
-                        artifact.checkpoint_key
-                    ))
-                })?;
+            let path_on_host = match &lower.source {
+                ImmutableRootfsSource::Reference { size } => {
+                    let resolution = immutable_resolutions
+                        .remove(&artifact.checkpoint_key)
+                        .ok_or_else(|| {
+                            CommonError::InvalidSandboxOperation(format!(
+                                "rootfs {} is missing immutable lower resolution",
+                                artifact.checkpoint_key
+                            ))
+                        })?;
 
-            let source = Path::new(&identity.path);
-            let metadata = fs::symlink_metadata(source)?;
-
-            if !source.is_absolute()
-                || metadata.file_type().is_symlink()
-                || !metadata.is_file()
-                || metadata.permissions().mode() & 0o222 != 0
-                || metadata.len() != lower.size
-                || identity.size != lower.size
-                || identity.sha256.to_lowercase() != lower.sha256
-            {
-                return Err(CommonError::InvalidSandboxOperation(format!(
-                    "rootfs {} immutable lower does not match checkpoint",
-                    artifact.checkpoint_key
-                ))
-                .into());
-            }
+                    resolve_reference_rootfs(resolution, *size).map_err(|err| {
+                        err.context(format!(
+                            "rootfs {} immutable lower does not match checkpoint",
+                            artifact.checkpoint_key
+                        ))
+                    })?
+                }
+                ImmutableRootfsSource::Bundled { file, format, size } => {
+                    let expected = format!(
+                        "{WORKLOAD_CHECKPOINT_STORAGE}/{}",
+                        immutable_rootfs_artifact_name(task_count, position)
+                    );
+                    if file != &expected || format != "raw" {
+                        return Err(CommonError::InvalidSandboxOperation(format!(
+                            "rootfs {} has an invalid bundled lower artifact",
+                            artifact.checkpoint_key
+                        ))
+                        .into());
+                    }
+                    let private_lower = if task_count == 1 {
+                        restore_dir.join("rootfs-lower.raw")
+                    } else {
+                        restore_dir.join(format!("rootfs-{position}-lower.raw"))
+                    };
+                    let bundled_source = checkpoint_root.join(file);
+                    let bundled_destination = private_lower.clone();
+                    let bundled_size = *size;
+                    run_artifact_worker(move || {
+                        restore_bundled_rootfs(&bundled_source, &bundled_destination, bundled_size)
+                    })
+                    .await?;
+                    private_lower.display().to_string()
+                }
+            };
 
             blocks.push(BlockDeviceModern {
                 device_id: lower.device_id.clone(),
                 config: BlockConfigModern {
-                    path_on_host: identity.path,
+                    path_on_host,
                     is_readonly: true,
                     discard_unmap: lower.discard_unmap,
                     source: BlockSourceFormat::Raw,
@@ -569,20 +819,22 @@ mod tests {
             },
             ..Default::default()
         };
-        let options = HashMap::new();
-        let artifacts = RootfsCheckpoint {
-            checkpoint_root: &checkpoint_root,
-            tasks: &tasks,
-            options: &options,
-            blocks: vec![block],
-        }
+        let artifacts = RootfsCheckpoint::prepare(
+            checkpoint_root.clone(),
+            tasks,
+            vec![block],
+            CheckpointImmutableRootfsMode::Reference,
+        )
+        .unwrap()
         .write()
+        .unwrap()
+        .finalize()
         .unwrap();
 
         let error = RootfsRestore {
             checkpoint_root: &checkpoint_root,
             tasks: &[],
-            options: &options,
+            immutable_resolutions: None,
             rootfs: &artifacts,
             restore_dir: &restore_root,
             sync_private_copy: true,
@@ -603,7 +855,7 @@ mod tests {
                 checkpoint_key: "app".into(),
                 task_id: "old-app".into(),
             }],
-            options: &options,
+            immutable_resolutions: None,
             rootfs: &artifacts,
             restore_dir: &restore_root,
             sync_private_copy: true,
@@ -622,25 +874,198 @@ mod tests {
     }
 
     #[test]
-    fn immutable_rootfs_inventory_is_strict_and_keyed() {
-        let mut options = HashMap::new();
-        options.insert(
-            IMMUTABLE_ROOTFS_OPTION.to_string(),
-            format!(
-                r#"[{{"checkpoint_key":"app","size":4096,"sha256":"{}"}}]"#,
-                "a".repeat(64)
-            ),
-        );
-        let entries = ImmutableRootfsOption::from_options(&options).unwrap();
-        let entry = entries.get("app").unwrap();
-        assert_eq!(entry.size, 4096);
-        assert!(entry.path.is_empty());
+    fn reference_rootfs_resolution_accepts_owner_writable_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let lower = directory.path().join("layer.erofs");
+        fs::write(&lower, vec![0_u8; 4096]).unwrap();
+        fs::set_permissions(&lower, fs::Permissions::from_mode(0o644)).unwrap();
 
-        options.insert(
-            IMMUTABLE_ROOTFS_OPTION.to_string(),
-            r#"[{"checkpoint_key":"app","size":4096,"sha256":"bad"}]"#.to_string(),
+        let resolution = ImmutableRootfsResolution::new(lower.display().to_string());
+
+        assert_eq!(
+            resolve_reference_rootfs(resolution, 4096).unwrap(),
+            lower.display().to_string()
         );
-        assert!(ImmutableRootfsOption::from_options(&options).is_err());
+    }
+
+    #[test]
+    fn reference_checkpoint_needs_no_inventory_and_accepts_owner_writable_lower() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_root = directory.path().join("checkpoint");
+        fs::create_dir(&checkpoint_root).unwrap();
+        let writable = directory.path().join("writable.raw");
+        let lower = directory.path().join("layer.erofs");
+        fs::write(&writable, vec![0_u8; 4096]).unwrap();
+        fs::write(&lower, b"immutable erofs bytes").unwrap();
+        fs::set_permissions(&lower, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let task = SandboxCheckpointTask {
+            checkpoint_key: "app".into(),
+            task_id: "old-app".into(),
+            rootfs_device_ids: vec!["writable".into(), "lower".into()],
+        };
+        let block = |device_id: &str, path: &Path, is_readonly: bool| BlockDeviceModern {
+            device_id: device_id.into(),
+            config: BlockConfigModern {
+                path_on_host: path.display().to_string(),
+                source: BlockSourceFormat::Raw,
+                is_readonly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let artifacts = RootfsCheckpoint::prepare(
+            checkpoint_root.clone(),
+            vec![task],
+            vec![
+                block("writable", &writable, false),
+                block("lower", &lower, true),
+            ],
+            CheckpointImmutableRootfsMode::Reference,
+        )
+        .unwrap()
+        .write()
+        .unwrap()
+        .finalize()
+        .unwrap();
+
+        assert!(matches!(
+            &artifacts[0].immutable_lower.as_ref().unwrap().source,
+            ImmutableRootfsSource::Reference { size } if *size == 21
+        ));
+        assert!(!checkpoint_root.join("storage/rootfs-lower.raw").exists());
+    }
+
+    #[tokio::test]
+    async fn bundled_lower_round_trips_without_caller_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_root = directory.path().join("checkpoint");
+        let restore_root = directory.path().join("restore");
+        fs::create_dir(&checkpoint_root).unwrap();
+        fs::create_dir(&restore_root).unwrap();
+        let writable = directory.path().join("writable.raw");
+        let lower = directory.path().join("layer.erofs");
+        fs::write(&writable, vec![0_u8; 4096]).unwrap();
+        fs::write(&lower, b"immutable erofs bytes").unwrap();
+        fs::set_permissions(&lower, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let tasks = vec![SandboxCheckpointTask {
+            checkpoint_key: "app".into(),
+            task_id: "old-app".into(),
+            rootfs_device_ids: vec!["writable".into(), "lower".into()],
+        }];
+        let block = |device_id: &str, path: &Path, is_readonly: bool, index| BlockDeviceModern {
+            device_id: device_id.into(),
+            config: BlockConfigModern {
+                path_on_host: path.display().to_string(),
+                source: BlockSourceFormat::Raw,
+                is_readonly,
+                index,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let saved = RootfsCheckpoint::prepare(
+            checkpoint_root.clone(),
+            tasks,
+            vec![
+                block("writable", &writable, false, 1),
+                block("lower", &lower, true, 2),
+            ],
+            CheckpointImmutableRootfsMode::Bundled,
+        )
+        .unwrap()
+        .write()
+        .unwrap();
+
+        let bundled = checkpoint_root.join("storage/rootfs-lower.raw");
+        assert!(!bundled.exists());
+        let artifacts = saved.finalize().unwrap();
+        assert_eq!(fs::read(&bundled).unwrap(), b"immutable erofs bytes");
+        assert_eq!(
+            fs::metadata(&bundled).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert!(matches!(
+            &artifacts[0].immutable_lower.as_ref().unwrap().source,
+            ImmutableRootfsSource::Bundled { .. }
+        ));
+
+        let restored = RootfsRestore {
+            checkpoint_root: &checkpoint_root,
+            tasks: &[CheckpointTask {
+                checkpoint_key: "app".into(),
+                task_id: "old-app".into(),
+            }],
+            immutable_resolutions: None,
+            rootfs: &artifacts,
+            restore_dir: &restore_root,
+            sync_private_copy: true,
+        }
+        .restore()
+        .await
+        .unwrap();
+        let restored_lower = restored
+            .iter()
+            .find(|block| block.config.is_readonly)
+            .unwrap();
+        assert_eq!(
+            fs::read(&restored_lower.config.path_on_host).unwrap(),
+            b"immutable erofs bytes"
+        );
+        assert_eq!(
+            fs::metadata(&restored_lower.config.path_on_host)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+    }
+
+    #[test]
+    fn bundled_lower_rejects_changes_after_it_is_pinned() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_root = directory.path().join("checkpoint");
+        fs::create_dir(&checkpoint_root).unwrap();
+        let writable = directory.path().join("writable.raw");
+        let lower = directory.path().join("layer.erofs");
+        fs::write(&writable, vec![0_u8; 4096]).unwrap();
+        fs::write(&lower, b"original lower").unwrap();
+        let tasks = vec![SandboxCheckpointTask {
+            checkpoint_key: "app".into(),
+            task_id: "old-app".into(),
+            rootfs_device_ids: vec!["writable".into(), "lower".into()],
+        }];
+        let make_block = |device_id: &str, path: &Path, is_readonly: bool| BlockDeviceModern {
+            device_id: device_id.into(),
+            config: BlockConfigModern {
+                path_on_host: path.display().to_string(),
+                source: BlockSourceFormat::Raw,
+                is_readonly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let checkpoint = RootfsCheckpoint::prepare(
+            checkpoint_root.clone(),
+            tasks,
+            vec![
+                make_block("writable", &writable, false),
+                make_block("lower", &lower, true),
+            ],
+            CheckpointImmutableRootfsMode::Bundled,
+        )
+        .unwrap();
+
+        fs::write(&lower, b"changed lower contents").unwrap();
+        let saved = checkpoint.write().unwrap();
+        assert!(saved.finalize().is_err());
+        assert!(!checkpoint_root.join("storage/rootfs-lower.raw").exists());
+        assert!(!checkpoint_root
+            .join("storage/rootfs-lower.raw.partial")
+            .exists());
     }
 
     #[test]

@@ -262,6 +262,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn restored_accounting_keeps_source_resize_targets() {
+        use crate::cpu_mem::{adopt_cpu_mem_accounting, mem::MemResource, ResourceBaselines};
+        use oci::{LinuxCpuBuilder, LinuxMemoryBuilder, LinuxResourcesBuilder};
+
+        let linux = LinuxResourcesBuilder::default()
+            .cpu(
+                LinuxCpuBuilder::default()
+                    .period(100_000u64)
+                    .quota(75_000i64)
+                    .build()
+                    .unwrap(),
+            )
+            .memory(
+                LinuxMemoryBuilder::default()
+                    .limit(256 * 1024 * 1024i64)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let source_cpu = get_cpu_resource_with_default_vcpus(1.25);
+        let source_mem = MemResource::default();
+        source_mem.set_base_memory_mb(1024);
+        let mut target_cpu = get_cpu_resource_with_default_vcpus(4.0);
+        let target_mem = MemResource::default();
+        target_mem.set_base_memory_mb(2048);
+        let swap_mem = target_mem.clone();
+
+        for (cpu, mem) in [(&source_cpu, &source_mem), (&target_cpu, &target_mem)] {
+            adopt_cpu_mem_accounting(cpu, mem, "app", Some(&linux), 2, async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        assert_ne!(
+            source_cpu.calc_cpu_resources().await.unwrap(),
+            target_cpu.calc_cpu_resources().await.unwrap()
+        );
+        assert_ne!(
+            source_mem.get_current_mb().await.unwrap(),
+            target_mem.get_current_mb().await.unwrap()
+        );
+
+        ResourceBaselines {
+            cpu: 1.25,
+            memory_mb: 1024,
+        }
+        .apply(&mut target_cpu, &target_mem);
+        assert_eq!(target_cpu.calc_cpu_resources().await.unwrap(), 2.0);
+        assert_eq!(target_cpu.current_vcpu().await, 2.0);
+        assert_eq!(target_mem.get_current_mb().await.unwrap(), 1280);
+        assert_eq!(swap_mem.get_current_mb().await.unwrap(), 1280);
+    }
+
     // A lot of the following tests document why a fixed-point-style
     // calc_cpu_resources() implementation is better than a f32-based one.
     #[tokio::test]

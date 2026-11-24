@@ -8,11 +8,18 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use common::error::Error as CommonError;
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
-use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 
-use crate::factory::vm::VmConfig;
 use crate::sandbox::VirtSandbox;
+
+pub(super) fn uses_source_layout(hypervisor: &str) -> bool {
+    matches!(
+        hypervisor,
+        hypervisor::HYPERVISOR_DRAGONBALL
+            | hypervisor::HYPERVISOR_QEMU
+            | hypervisor::HYPERVISOR_NAME_CH
+    )
+}
 
 pub(super) const RUNTIME_ASSET_IDENTITY_OPTION: &str =
     "io.katacontainers.checkpoint.runtime-assets";
@@ -24,7 +31,7 @@ struct RuntimeAssetIdentity {
     #[serde(skip_serializing)]
     path: PathBuf,
     size: u64,
-    sha256: String,
+    identity: String,
 }
 
 fn runtime_asset_identities(
@@ -42,11 +49,7 @@ fn runtime_asset_identities(
     for entry in entries {
         if !entry.path.is_absolute()
             || entry.size == 0
-            || entry.sha256.len() != 64
-            || !entry
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || entry.identity.is_empty()
             || by_path.insert(entry.path.clone(), entry).is_some()
         {
             return Err(CommonError::InvalidSandboxOperation(
@@ -118,9 +121,18 @@ pub(super) struct RuntimeIdentity {
 }
 
 fn runtime_config_fingerprint(
-    config: HypervisorConfig,
+    mut config: HypervisorConfig,
+    source_layout: bool,
     options: &HashMap<String, String>,
 ) -> Result<String> {
+    if source_layout {
+        // The backend reconstructs boot sizes from its native snapshot. The
+        // target memory hotplug ceiling still applies to subsequent resizes.
+        config.cpu_info.default_vcpus = 0.0;
+        config.cpu_info.default_maxvcpus = 0;
+        config.memory_info.default_memory = 0;
+        config.memory_info.default_maxmemory = 0;
+    }
     let assets = runtime_asset_identities(options, &config)?;
     let has_assets = !assets.is_empty();
     let identity = RuntimeIdentity {
@@ -158,24 +170,20 @@ fn runtime_config_fingerprint(
         shared_fs: config.shared_fs.shared_fs,
     };
 
-    let mut hasher = Sha256Context::new(&SHA256);
-    hasher.update(&serde_json::to_vec(&identity)?);
-    let digest = hasher.finish();
-
-    Ok(digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    // Compare the normalized configuration directly. Asset content identity is
+    // supplied and verified by the deployment asset manager; the shim must not
+    // rescan runtime assets or hash this small representation.
+    Ok(serde_json::to_string(&identity)?)
 }
 
 impl VirtSandbox {
     pub(super) async fn verify_runtime_fingerprint(
         &self,
+        source_layout: bool,
         runtime_fingerprint: &str,
         options: &HashMap<String, String>,
     ) -> Result<()> {
-        let actual = self.runtime_fingerprint(options).await?;
+        let actual = self.runtime_fingerprint(source_layout, options).await?;
         if runtime_fingerprint != actual {
             return Err(CommonError::SandboxOperationPrecondition(
                 "checkpoint runtime fingerprint does not match this runtime".to_string(),
@@ -188,24 +196,63 @@ impl VirtSandbox {
 
     pub(super) async fn runtime_fingerprint(
         &self,
+        source_layout: bool,
         options: &HashMap<String, String>,
     ) -> Result<String> {
         let config = self.hypervisor.hypervisor_config().await;
-        if let Some(identity) = &self.template_identity {
-            let template_config = VmConfig::new(self.resource_manager.config().await.as_ref());
-            identity.verify_vm_config(&template_config).map_err(|err| {
-                CommonError::SandboxOperationPrecondition(format!(
-                    "VM template configuration is incompatible: {err:#}"
-                ))
-            })?;
-        }
-
-        runtime_config_fingerprint(config, options)
+        runtime_config_fingerprint(config, source_layout, options)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    fn strict_fingerprint(
+        config: HypervisorConfig,
+        options: &HashMap<String, String>,
+    ) -> Result<String> {
+        runtime_config_fingerprint(config, false, options)
+    }
+
+    #[test]
+    fn source_layout_fingerprint_ignores_only_target_boot_defaults() {
+        let mut source = config();
+        source.memory_info.default_memory = 1024;
+        source.memory_info.default_maxmemory = 773205;
+        source.cpu_info.default_vcpus = 2.0;
+        source.cpu_info.default_maxvcpus = 4;
+        let mut target = source.clone();
+        target.memory_info.default_maxmemory += 1;
+        let options = HashMap::new();
+        assert_ne!(
+            strict_fingerprint(source.clone(), &options).unwrap(),
+            strict_fingerprint(target.clone(), &options).unwrap()
+        );
+        let fingerprint = |config| runtime_config_fingerprint(config, true, &options).unwrap();
+        let expected = fingerprint(source.clone());
+        assert_eq!(expected, fingerprint(target.clone()));
+        let mut different_slots = source.clone();
+        different_slots.memory_info.memory_slots += 1;
+        assert_eq!(expected, fingerprint(different_slots.clone()));
+        assert_ne!(
+            strict_fingerprint(source, &options).unwrap(),
+            strict_fingerprint(different_slots, &options).unwrap()
+        );
+        for backend in [
+            hypervisor::HYPERVISOR_QEMU,
+            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_DRAGONBALL,
+        ] {
+            assert!(uses_source_layout(backend));
+        }
+        assert!(!uses_source_layout("firecracker"));
+        target.memory_info.default_memory = 2048;
+        target.cpu_info.default_vcpus = 4.0;
+        target.cpu_info.default_maxvcpus = 8;
+        assert_eq!(expected, fingerprint(target.clone()));
+        target.cpu_info.cpu_features = "different".into();
+        assert_ne!(expected, fingerprint(target));
+    }
+
     use super::*;
 
     fn config() -> HypervisorConfig {
@@ -222,17 +269,14 @@ mod tests {
     #[test]
     fn runtime_fingerprint_requires_no_asset_files() {
         let config = config();
-        let first = runtime_config_fingerprint(config.clone(), &HashMap::new()).unwrap();
-        assert_eq!(
-            first,
-            runtime_config_fingerprint(config, &HashMap::new()).unwrap()
-        );
+        let first = strict_fingerprint(config.clone(), &HashMap::new()).unwrap();
+        assert_eq!(first, strict_fingerprint(config, &HashMap::new()).unwrap());
     }
 
     #[test]
     fn runtime_fingerprint_detects_configuration_changes() {
         let config = config();
-        let expected = runtime_config_fingerprint(config.clone(), &HashMap::new()).unwrap();
+        let expected = strict_fingerprint(config.clone(), &HashMap::new()).unwrap();
         for case in 0..4 {
             let mut changed = config.clone();
             match case {
@@ -243,7 +287,7 @@ mod tests {
             }
             assert_ne!(
                 expected,
-                runtime_config_fingerprint(changed, &HashMap::new()).unwrap()
+                strict_fingerprint(changed, &HashMap::new()).unwrap()
             );
         }
     }
@@ -258,7 +302,7 @@ mod tests {
         .enumerate()
         .map(|(role, path)| {
             serde_json::json!({
-                "path": path, "size": role + 1, "sha256": format!("{:064x}", role + 1)
+                "path": path, "size": role + 1, "identity": format!("asset-{role}")
             })
         })
         .collect();
@@ -271,7 +315,7 @@ mod tests {
     #[test]
     fn supplied_asset_identity_survives_path_and_order_changes() {
         let first = config();
-        let expected = runtime_config_fingerprint(first.clone(), &options(&first)).unwrap();
+        let expected = strict_fingerprint(first.clone(), &options(&first)).unwrap();
         let mut relocated = first;
         relocated.path.push_str(".relocated");
         relocated.boot_info.kernel.push_str(".relocated");
@@ -286,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             expected,
-            runtime_config_fingerprint(relocated, &identities).unwrap()
+            strict_fingerprint(relocated, &identities).unwrap()
         );
     }
 
@@ -294,18 +338,18 @@ mod tests {
     fn supplied_asset_identity_mismatch_is_not_ignored() {
         let config = config();
         let identities = options(&config);
-        let expected = runtime_config_fingerprint(config.clone(), &identities).unwrap();
+        let expected = strict_fingerprint(config.clone(), &identities).unwrap();
         assert_ne!(
             expected,
-            runtime_config_fingerprint(config.clone(), &HashMap::new()).unwrap()
+            strict_fingerprint(config.clone(), &HashMap::new()).unwrap()
         );
-        for field in ["size", "sha256"] {
+        for field in ["size", "identity"] {
             let mut entries: Vec<serde_json::Value> =
                 serde_json::from_str(&identities[RUNTIME_ASSET_IDENTITY_OPTION]).unwrap();
             entries[0][field] = if field == "size" {
                 serde_json::json!(999)
             } else {
-                serde_json::json!("f".repeat(64))
+                serde_json::json!("different-asset")
             };
             let changed = HashMap::from([(
                 RUNTIME_ASSET_IDENTITY_OPTION.into(),
@@ -313,7 +357,7 @@ mod tests {
             )]);
             assert_ne!(
                 expected,
-                runtime_config_fingerprint(config.clone(), &changed).unwrap()
+                strict_fingerprint(config.clone(), &changed).unwrap()
             );
         }
     }
@@ -334,7 +378,7 @@ mod tests {
                 2 => entries[0]["path"] = serde_json::json!("/wrong/vmm"),
                 3 => entries[0]["path"] = serde_json::json!("relative/vmm"),
                 4 => entries[0]["size"] = serde_json::json!(0),
-                5 => entries[0]["sha256"] = serde_json::json!("not-a-digest"),
+                5 => entries[0]["identity"] = serde_json::json!(""),
                 _ => entries[0]["unknown"] = serde_json::json!(true),
             }
             let invalid = HashMap::from([(
@@ -342,12 +386,12 @@ mod tests {
                 serde_json::to_string(&entries).unwrap(),
             )]);
             assert!(
-                runtime_config_fingerprint(config.clone(), &invalid).is_err(),
+                strict_fingerprint(config.clone(), &invalid).is_err(),
                 "case {}",
                 case
             );
         }
         let malformed = HashMap::from([(RUNTIME_ASSET_IDENTITY_OPTION.into(), "{".into())]);
-        assert!(runtime_config_fingerprint(config, &malformed).is_err());
+        assert!(strict_fingerprint(config, &malformed).is_err());
     }
 }

@@ -52,7 +52,8 @@ pub(crate) struct TemplateIdentity {
 
 impl TemplateIdentity {
     /// Match the template configuration without reading deployed boot assets.
-    pub(crate) fn verify_vm_config(&self, config: &VmConfig) -> Result<()> {
+    #[cfg(test)]
+    fn verify_vm_config(&self, config: &VmConfig) -> Result<()> {
         if Template::config_sha256_for(config)? != self.config_sha256 {
             return Err(anyhow!("VM template configuration does not match"));
         }

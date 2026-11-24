@@ -2,14 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use super::CodecError;
 use super::MemoryRange;
 use super::{
-    data_chunks, digest_hex, header, read_chunk, validate_memory_ranges, write_all_at,
-    SparseArtifact, SparseEncodeStats, SPARSE_CHUNK_SIZE, SPARSE_RECORD_SIZE,
+    data_chunks, read_chunk, validate_memory_ranges, write_all_at, SparseArtifact,
+    SparseEncodeStats, SPARSE_CHUNK_SIZE,
 };
 use anyhow::{anyhow, Context, Result};
-use ring::digest::{Context as Sha256Context, SHA256};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
@@ -19,11 +17,10 @@ use std::{
 };
 
 // Queue completed checkpoint writes in batches so the final sync can overlap
-// device writeback with hashing the remaining guest-memory chunks.
+// device writeback with the remaining guest-memory chunks.
 const FLAT_SPARSE_WRITEBACK_BATCH: u64 = 16 * 1024 * 1024;
 
-/// Copy a sparse flat image without changing its logical layout and compute
-/// the canonical sparse digest used by the checkpoint manifest.
+/// Copy a sparse flat image without changing its logical layout.
 fn process_flat_sparse_file(
     source: &mut fs::File,
     destination: Option<&Path>,
@@ -49,9 +46,6 @@ fn process_flat_sparse_file(
     if let Some(output) = &output {
         output.set_len(logical_size)?;
     }
-
-    let mut hasher = Sha256Context::new(&SHA256);
-    hasher.update(&header(logical_size));
 
     let chunk_count = logical_size.div_ceil(SPARSE_CHUNK_SIZE as u64);
     let chunks =
@@ -79,12 +73,6 @@ fn process_flat_sparse_file(
             continue;
         }
 
-        let mut record = [0_u8; SPARSE_RECORD_SIZE];
-        record[..8].copy_from_slice(&offset.to_le_bytes());
-        record[8..12].copy_from_slice(&(length as u32).to_le_bytes());
-        hasher.update(&record);
-        hasher.update(&buffer[..length]);
-
         if let Some(output) = &output {
             write_all_at(output, &buffer[..length], offset)?;
             written_bytes = written_bytes
@@ -109,7 +97,6 @@ fn process_flat_sparse_file(
     Ok(SparseArtifact {
         logical_size,
         encoded_size: logical_size,
-        sha256: digest_hex(hasher),
         non_zero_chunks,
         stats: SparseEncodeStats {
             candidate_chunks,
@@ -119,31 +106,9 @@ fn process_flat_sparse_file(
     })
 }
 
-/// Copy and synchronize a flat sparse image, computing its canonical digest.
+/// Copy and synchronize a flat sparse image.
 pub fn copy_flat_sparse_file(source: &mut fs::File, destination: &Path) -> Result<SparseArtifact> {
     process_flat_sparse_file(source, Some(destination))
-}
-
-/// Verify a flat sparse image without creating another memory file.
-pub fn verify_flat_sparse_file(
-    source: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-) -> Result<SparseArtifact> {
-    let mut source = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(source)?;
-
-    let artifact = process_flat_sparse_file(&mut source, None)?;
-    if artifact.logical_size != expected_size || artifact.sha256 != expected_sha256 {
-        return Err(CodecError::Invalid(
-            "flat sparse artifact failed size or SHA-256 validation".to_string(),
-        )
-        .into());
-    }
-
-    Ok(artifact)
 }
 
 /// Merge the listed delta ranges over a base into a synchronized flat image.
@@ -182,9 +147,6 @@ pub fn merge_flat_sparse_file(
 
     let candidate_chunks = chunks.len() as u64;
     let mut buffer = vec![0u8; SPARSE_CHUNK_SIZE];
-    let mut hasher = Sha256Context::new(&SHA256);
-    hasher.update(&header(base_size));
-
     let mut non_zero_chunks = 0u64;
     let mut candidate_bytes = 0u64;
     let mut written_bytes = 0u64;
@@ -225,12 +187,6 @@ pub fn merge_flat_sparse_file(
             continue;
         }
 
-        let mut record = [0u8; SPARSE_RECORD_SIZE];
-        record[..8].copy_from_slice(&offset.to_le_bytes());
-        record[8..12].copy_from_slice(&(length as u32).to_le_bytes());
-        hasher.update(&record);
-        hasher.update(&buffer[..length]);
-
         write_all_at(&output, &buffer[..length], offset)?;
         written_bytes = written_bytes
             .checked_add(length as u64)
@@ -251,7 +207,6 @@ pub fn merge_flat_sparse_file(
     Ok(SparseArtifact {
         logical_size: base_size,
         encoded_size: base_size,
-        sha256: digest_hex(hasher),
         non_zero_chunks,
         stats: SparseEncodeStats {
             candidate_chunks,
@@ -379,9 +334,8 @@ mod tests {
             ("unchanged", &[][..], &vec![0xa5; size][..]),
         ] {
             let output = directory.path().join(name);
-            let artifact = merge_flat_sparse_file(&base, &mut delta, ranges, &output).unwrap();
+            merge_flat_sparse_file(&base, &mut delta, ranges, &output).unwrap();
             assert_eq!(fs::read(&output).unwrap(), contents);
-            verify_flat_sparse_file(&output, size as u64, &artifact.sha256).unwrap();
         }
     }
 }

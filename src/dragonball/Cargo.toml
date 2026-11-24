@@ -40,7 +40,6 @@ log = { workspace = true }
 nix = { features = ["mman"], workspace = true }
 procfs = { workspace = true }
 prometheus = { features = ["process"], workspace = true }
-ring = { workspace = true }
 seccompiler = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }

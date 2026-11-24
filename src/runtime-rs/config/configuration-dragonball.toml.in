@@ -531,6 +531,12 @@ agent_name = "@PROJECT_TYPE@"
 # retain the checkpoint-adjacent restore directory.
 # restore_root = "/var/lib/kata-containers/restore"
 
+# Immutable rootfs handling for full-VM checkpoints.
+# "reference" resolves the immutable lower externally. "bundled" stores the
+# complete immutable lower in the checkpoint for portable cross-node restore.
+# (default: reference)
+# checkpoint_immutable_rootfs = "bundled"
+
 # disable guest seccomp
 # Determines whether container seccomp profiles are passed to the virtual
 # machine and applied by the kata agent. If set to true, seccomp is not applied

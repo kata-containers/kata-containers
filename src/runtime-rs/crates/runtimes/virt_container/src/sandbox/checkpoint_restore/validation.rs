@@ -17,14 +17,60 @@ use hypervisor::{
 };
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
 use resource::ResourceManager;
+use serde::Deserialize;
 
-use crate::factory::template::TemplateIdentity;
 use crate::sandbox::StartMode;
 
-use super::artifacts::{vm, IMMUTABLE_ROOTFS_OPTION};
-use super::identity::RUNTIME_ASSET_IDENTITY_OPTION;
-use super::manifest::{CheckpointManifest, WORKLOAD_CHECKPOINT_FORMAT_VERSION};
+use super::artifacts::{rootfs, vm};
+use super::identity::{uses_source_layout, RUNTIME_ASSET_IDENTITY_OPTION};
+use super::manifest::{
+    CheckpointManifest, WORKLOAD_CHECKPOINT_MANIFEST, WORKLOAD_CHECKPOINT_STATE,
+    WORKLOAD_CHECKPOINT_STORAGE,
+};
 use super::PendingRestore;
+
+const IMMUTABLE_ROOTFS_RESOLUTION_OPTION: &str = "io.katacontainers.checkpoint.rootfs.immutable";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImmutableRootfsResolutionOption {
+    checkpoint_key: String,
+    path: String,
+}
+
+pub(super) fn immutable_rootfs_resolutions(
+    options: &HashMap<String, String>,
+) -> Result<Option<HashMap<String, rootfs::ImmutableRootfsResolution>>> {
+    let Some(value) = options.get(IMMUTABLE_ROOTFS_RESOLUTION_OPTION) else {
+        return Ok(None);
+    };
+
+    let entries: Vec<ImmutableRootfsResolutionOption> =
+        serde_json::from_str(value).map_err(|err| {
+            CommonError::InvalidSandboxOperation(format!(
+                "decode immutable rootfs resolutions: {err}"
+            ))
+        })?;
+    let mut result = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        if entry.checkpoint_key.is_empty()
+            || entry.path.is_empty()
+            || result
+                .insert(
+                    entry.checkpoint_key,
+                    rootfs::ImmutableRootfsResolution::new(entry.path),
+                )
+                .is_some()
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "invalid or duplicate immutable rootfs resolution".to_string(),
+            )
+            .into());
+        }
+    }
+
+    Ok(Some(result))
+}
 
 /// Check runtime configuration before checkpoint or restore work begins.
 pub(super) struct RuntimeValidation<'a> {
@@ -170,21 +216,34 @@ impl CheckpointRequestValidation<'_> {
             .into());
         }
 
-        // validate checkpoint output_path
+        // Validate only the namespace owned by Kata. Other producers may keep
+        // entries in the shared directory (for example an NFS silly-rename).
         super::checkpoint_files(&req.output_path)?;
-        if fs::read_dir(&req.output_path)
-            .context("read checkpoint output directory")?
-            .next()
-            .is_some()
-        {
-            return Err(CommonError::InvalidSandboxOperation(
-                "checkpoint output directory is not empty".to_string(),
-            )
-            .into());
-        }
+        validate_checkpoint_output_names(Path::new(&req.output_path))?;
 
         Ok(())
     }
+}
+
+fn validate_checkpoint_output_names(output: &Path) -> Result<()> {
+    for name in [
+        WORKLOAD_CHECKPOINT_MANIFEST,
+        "manifest.json.partial",
+        WORKLOAD_CHECKPOINT_STATE,
+        WORKLOAD_CHECKPOINT_STORAGE,
+    ] {
+        match fs::symlink_metadata(output.join(name)) {
+            Ok(_) => {
+                return Err(CommonError::InvalidSandboxOperation(format!(
+                    "checkpoint output already contains Kata-owned entry {name}"
+                ))
+                .into())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("inspect checkpoint output namespace"),
+        }
+    }
+    Ok(())
 }
 
 /// Read live devices, check rootfs ownership and networks, and return their MACs.
@@ -280,11 +339,10 @@ impl CheckpointInventoryValidation<'_> {
     }
 }
 
-/// Check manifest counts, format, hypervisor, template, topology, and native inventory.
+/// Check manifest counts, format, hypervisor, topology, and native inventory.
 pub(super) struct RestoreManifestValidation<'a> {
     pub(super) manifest: &'a CheckpointManifest,
     pub(super) resources: &'a ResourceManager,
-    pub(super) template: Option<&'a TemplateIdentity>,
 }
 
 impl RestoreManifestValidation<'_> {
@@ -298,70 +356,50 @@ impl RestoreManifestValidation<'_> {
 
         Ok(())
     }
-
-    fn validate_template_identity(
-        checkpoint: Option<&TemplateIdentity>,
-        current: Option<&TemplateIdentity>,
-    ) -> Result<()> {
-        match (checkpoint, current) {
-            (None, None) => Ok(()),
-            (Some(checkpoint), Some(current)) if checkpoint == current => Ok(()),
-            (Some(_), Some(_)) => Err(CommonError::SandboxOperationPrecondition(
-                "checkpoint VM template identity does not match this runtime".to_string(),
-            )
-            .into()),
-            (Some(_), None) => Err(CommonError::SandboxOperationPrecondition(
-                "checkpoint requires a VM template but this runtime has none".to_string(),
-            )
-            .into()),
-            (None, Some(_)) => Err(CommonError::SandboxOperationPrecondition(
-                "VM template runtime cannot restore a non-template checkpoint".to_string(),
-            )
-            .into()),
-        }
-    }
 }
 
-impl RestoreManifestValidation<'_> {
-    pub(super) async fn validate(&self) -> Result<()> {
+impl<'a> RestoreManifestValidation<'a> {
+    pub(super) async fn validate(&self) -> Result<vm::ValidatedVmArtifacts<'a>> {
         let manifest = self.manifest;
         validate_task_count(manifest.tasks.len())?;
         validate_network_count(manifest.network_macs.len())?;
 
-        let hypervisor_name = self
-            .resources
-            .config()
-            .await
-            .runtime
-            .hypervisor_name
-            .clone();
-
-        if manifest.format_version != WORKLOAD_CHECKPOINT_FORMAT_VERSION
-            || manifest.hypervisor != hypervisor_name
-        {
+        let config = self.resources.config().await;
+        let target_hypervisor = &config.runtime.hypervisor_name;
+        let source_layout = uses_source_layout(target_hypervisor);
+        if manifest.hypervisor != *target_hypervisor {
             return Err(CommonError::InvalidSandboxOperation(
-                "unsupported workload checkpoint format or hypervisor".to_string(),
+                "checkpoint hypervisor does not match the target".to_string(),
             )
             .into());
         }
 
-        Self::validate_template_identity(manifest.template.as_ref(), self.template)?;
+        let dynamic = !config.runtime.static_sandbox_resource_mgmt;
+        if manifest.resource_baselines.is_some() != (source_layout && dynamic)
+            || manifest
+                .resource_baselines
+                .is_some_and(|base| !base.cpu.is_finite() || base.cpu < 0.0)
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "checkpoint resource baselines are incompatible with the target sizing mode".into(),
+            )
+            .into());
+        }
 
         Self::validate_topology(manifest.vm_vcpus, manifest.vm_memory_mb)?;
         let native = vm::VmCheckpointArtifact::from_manifest(&manifest.vm_state)?;
+        let hypervisor_name = manifest.hypervisor.as_str();
 
-        vm::VmArtifacts {
-            hypervisor_name: &hypervisor_name,
+        vm::VmArtifacts::validate_source_layout(hypervisor_name, &native, source_layout)?;
+        let artifacts = vm::VmArtifacts {
+            hypervisor_name,
             artifacts: native,
             topology: VmResourceTopology {
                 vcpus: manifest.vm_vcpus,
                 memory_mb: manifest.vm_memory_mb,
             },
-        }
-        .validate()
-        .await?;
-
-        Ok(())
+        };
+        artifacts.validate().await
     }
 }
 
@@ -618,7 +656,7 @@ fn validate_network_count(count: usize) -> Result<()> {
 }
 
 fn checkpoint_option_supported(key: &str) -> bool {
-    key == IMMUTABLE_ROOTFS_OPTION || key == RUNTIME_ASSET_IDENTITY_OPTION
+    key == RUNTIME_ASSET_IDENTITY_OPTION
 }
 
 #[cfg(test)]
@@ -634,40 +672,6 @@ mod tests {
                 .to_string()
                 .contains("checkpoint is missing VM resource topology"));
         }
-    }
-
-    fn template_identity(memory_sha256: &str) -> TemplateIdentity {
-        TemplateIdentity {
-            format_version: 1,
-            hypervisor: "qemu".to_string(),
-            memory_size: 1,
-            memory_sha256: memory_sha256.to_string(),
-            device_state_size: 2,
-            device_state_sha256: "device".to_string(),
-            config_sha256: "config".to_string(),
-            native_config_sha256: None,
-        }
-    }
-
-    #[test]
-    fn template_identity_match_is_required() {
-        let expected = template_identity("expected");
-        let different = template_identity("different");
-        RestoreManifestValidation::validate_template_identity(Some(&expected), Some(&expected))
-            .unwrap();
-        assert!(RestoreManifestValidation::validate_template_identity(
-            Some(&expected),
-            Some(&different),
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("does not match"));
-        assert!(
-            RestoreManifestValidation::validate_template_identity(None, Some(&expected),)
-                .unwrap_err()
-                .to_string()
-                .contains("cannot restore a non-template checkpoint")
-        );
     }
 
     #[test]
@@ -697,11 +701,54 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_options_remain_allowlisted() {
-        assert!(checkpoint_option_supported(IMMUTABLE_ROOTFS_OPTION));
+    fn checkpoint_options_exclude_restore_only_resolution() {
+        assert!(!checkpoint_option_supported(
+            "io.katacontainers.checkpoint.rootfs.immutable"
+        ));
         assert!(checkpoint_option_supported(RUNTIME_ASSET_IDENTITY_OPTION));
         assert!(!checkpoint_option_supported("unknown"));
     }
+
+    #[test]
+    fn immutable_rootfs_resolution_is_strict_and_keyed() {
+        let mut options = HashMap::from([(
+            IMMUTABLE_ROOTFS_RESOLUTION_OPTION.to_string(),
+            r#"[{"checkpoint_key":"app","path":"/cache/layer.erofs"}]"#.to_string(),
+        )]);
+        let entries = immutable_rootfs_resolutions(&options).unwrap().unwrap();
+        assert!(entries.contains_key("app"));
+
+        options.insert(IMMUTABLE_ROOTFS_RESOLUTION_OPTION.to_string(), "[]".into());
+        let entries = immutable_rootfs_resolutions(&options).unwrap().unwrap();
+        assert!(entries.is_empty());
+
+        options.insert(
+            IMMUTABLE_ROOTFS_RESOLUTION_OPTION.to_string(),
+            r#"[{"checkpoint_key":"app","path":""}]"#.to_string(),
+        );
+        assert!(immutable_rootfs_resolutions(&options).is_err());
+    }
+
+    #[test]
+    fn checkpoint_output_allows_unknown_entries_and_rejects_owned_names() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join(".nfs00000001"), b"containerd log").unwrap();
+        fs::write(directory.path().join("other-producer"), b"data").unwrap();
+        validate_checkpoint_output_names(directory.path()).unwrap();
+
+        for name in [
+            WORKLOAD_CHECKPOINT_MANIFEST,
+            "manifest.json.partial",
+            WORKLOAD_CHECKPOINT_STATE,
+            WORKLOAD_CHECKPOINT_STORAGE,
+        ] {
+            let owned = directory.path().join(name);
+            std::os::unix::fs::symlink("missing", &owned).unwrap();
+            assert!(validate_checkpoint_output_names(directory.path()).is_err());
+            fs::remove_file(owned).unwrap();
+        }
+    }
+
     fn restore_inventory() -> (RestoreSandboxRequest, CheckpointManifest) {
         let rootfs = |key: &str| {
             serde_json::json!({
@@ -720,10 +767,12 @@ mod tests {
             "virt_path": "/dev/vdc", "is_direct": null, "discard_unmap": false,
             "aio": "threads", "queue_size": 128, "num_queues": 1,
             "logical_sector_size": 512, "physical_sector_size": 512,
-            "serial_override": "", "size": 4096, "sha256": "b".repeat(64)
+            "serial_override": "", "source": {
+                "mode": "reference", "size": 4096
+            }
         });
         let manifest = serde_json::from_value(serde_json::json!({
-            "format_version": WORKLOAD_CHECKPOINT_FORMAT_VERSION, "hypervisor": "qemu",
+            "format_version": super::super::manifest::WORKLOAD_CHECKPOINT_FORMAT_VERSION, "hypervisor": "qemu",
             "tasks": [
                 {"checkpoint_key": "a", "task_id": "old-a"},
                 {"checkpoint_key": "b", "task_id": "old-b"}

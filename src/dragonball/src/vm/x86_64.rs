@@ -183,7 +183,7 @@ impl Vm {
         vm_as: GuestAddressSpaceImpl,
         request_ts: TimestampUs,
     ) -> std::result::Result<(), StartMicroVmError> {
-        self.init_microvm_with_boot_mode(epoll_mgr, vm_as, request_ts, false)
+        self.init_microvm_with_boot_mode(epoll_mgr, vm_as, request_ts, false, false)
     }
 
     /// Initialize a microVM that will resume from a snapshot.
@@ -198,8 +198,9 @@ impl Vm {
         epoll_mgr: EpollManager,
         vm_as: GuestAddressSpaceImpl,
         request_ts: TimestampUs,
+        template_device_order: bool,
     ) -> std::result::Result<(), StartMicroVmError> {
-        self.init_microvm_with_boot_mode(epoll_mgr, vm_as, request_ts, true)
+        self.init_microvm_with_boot_mode(epoll_mgr, vm_as, request_ts, true, template_device_order)
     }
 
     fn init_microvm_with_boot_mode(
@@ -208,6 +209,7 @@ impl Vm {
         vm_as: GuestAddressSpaceImpl,
         request_ts: TimestampUs,
         restore_from_snapshot: bool,
+        template_device_order: bool,
     ) -> std::result::Result<(), StartMicroVmError> {
         info!(self.logger, "VM: start initializing microvm ...");
 
@@ -217,7 +219,7 @@ impl Vm {
         self.setup_interrupt_controller()?;
         self.create_pit()?;
         if restore_from_snapshot {
-            self.init_devices_from_snapshot(epoll_mgr)?;
+            self.init_devices_from_snapshot(epoll_mgr, template_device_order)?;
         } else {
             self.init_devices(epoll_mgr)?;
         }

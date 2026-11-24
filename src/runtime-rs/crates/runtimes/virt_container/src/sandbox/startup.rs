@@ -78,7 +78,8 @@ impl VirtSandbox {
         let mut resources = resources;
 
         // Adjust base devices for restore, append checkpointed disks, and take VM restore options.
-        let (restored_topology, restore) = self.prepare_vm_restore(&mut resources, mode).await;
+        let (restore, baselines) = self.prepare_vm_restore(&mut resources, mode).await;
+        let restored_topology = restore.as_ref().map(|options| options.resource_topology);
 
         let set_up = self
             .resource_manager
@@ -120,7 +121,8 @@ impl VirtSandbox {
         self.remember_vmm_process().await;
         self.save_after(started).await?;
 
-        self.adopt_restored_vm_resources(restored_topology).await?;
+        self.adopt_restored_vm_resources(restored_topology, baselines)
+            .await?;
 
         info!(sl!(), "start vm");
 

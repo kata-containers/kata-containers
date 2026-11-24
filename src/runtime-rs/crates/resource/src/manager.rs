@@ -21,7 +21,7 @@ use tokio::sync::RwLock;
 use tracing::instrument;
 
 use crate::cdi_devices::ContainerDevice;
-use crate::cpu_mem::initial_size::InitialSizeManager;
+use crate::cpu_mem::{initial_size::InitialSizeManager, ResourceBaselines};
 use crate::network::{NetworkConfig, NetworkWithNetNsConfig};
 use crate::resource_persist::ResourceState;
 use crate::ResourceUpdateOp;
@@ -291,8 +291,20 @@ impl ResourceManager {
         inner.cgroups_resource.kill_all_processes(wait).await
     }
 
-    pub async fn adopt_restored_vm(&self, topology: VmResourceTopology) -> Result<()> {
-        self.inner.read().await.adopt_restored_vm(topology).await
+    pub async fn resource_baselines(&self) -> ResourceBaselines {
+        self.inner.read().await.resource_baselines()
+    }
+
+    pub async fn adopt_restored_vm(
+        &self,
+        topology: VmResourceTopology,
+        baselines: Option<ResourceBaselines>,
+    ) -> Result<()> {
+        self.inner
+            .write()
+            .await
+            .adopt_restored_vm(topology, baselines)
+            .await
     }
 
     pub async fn adopt_restored_rootfs(&self, device_ids: &[String]) -> Result<Arc<dyn Rootfs>> {

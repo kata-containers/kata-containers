@@ -191,6 +191,19 @@ impl From<&VmRestoreOptions> for VmResourceTopology {
 }
 
 impl VmResourceTopology {
+    /// Reject an impossible memory size before handing the snapshot to the VMM.
+    /// The backend still checks KVM limits and allocates the requested memory.
+    pub(crate) fn validate_host_memory(self) -> Result<()> {
+        let host_mib = nix::sys::sysinfo::sysinfo()?.ram_total() / (1024 * 1024);
+        if self.memory_mb == 0 || u64::from(self.memory_mb) > host_mib {
+            return Err(anyhow::anyhow!(
+                "checkpoint requires {} MiB of guest memory, target host has {host_mib} MiB",
+                self.memory_mb
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_restored(self, actual: Self) -> Result<()> {
         if self != actual {
             return Err(anyhow::anyhow!(
