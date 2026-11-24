@@ -154,7 +154,11 @@ impl Container {
         })
     }
 
-    pub async fn create(&self, mut spec: oci::Spec, sandbox_files: &[&str]) -> Result<()> {
+    pub async fn create(&self, spec: oci::Spec, sandbox_files: &[&str]) -> Result<()> {
+        self.create_inner(spec, sandbox_files).await
+    }
+
+    async fn create_inner(&self, mut spec: oci::Spec, sandbox_files: &[&str]) -> Result<()> {
         // process oci spec
         let mut inner = self.inner.write().await;
         let toml_config = self.resource_manager.config().await;
