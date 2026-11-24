@@ -16,11 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/moby/sys/mountinfo"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 
@@ -306,6 +308,119 @@ func (f *FilesystemShare) Cleanup(ctx context.Context) error {
 
 	return nil
 }
+
+// CleanupSandboxShareDir unmounts and removes a sandbox's host share directory
+// (/run/kata-containers/shared/sandboxes/<id>) using only the sandbox ID.
+//
+// It exists because FilesystemShare.Cleanup() short-circuits on the prepared
+// flag: a sandbox restored by the shim's delete path (fetchSandbox ->
+// createSandbox) never has Prepare() called, so prepared is false and the
+// directory is left behind as a stale "zombie" entry when the original shim
+// died before its own cleanup. Semantics mirror upstream runtime-rs #14060
+// (cleanup_host_share_path):
+//  1. unmount every mount point under the shared and mounts subpaths
+//     (MNT_DETACH without following symlinks);
+//  2. refuse to remove anything while a mount remains, to avoid recursively
+//     deleting host data through a surviving bind mount;
+//  3. do nothing when the directory does not exist (idempotent).
+func CleanupSandboxShareDir(id string) error {
+	if id == "" {
+		return errors.New("sandbox id is empty, refusing to cleanup share dir")
+	}
+	sandboxPath := getSandboxPath(id)
+	if fi, err := os.Lstat(sandboxPath); err != nil {
+		if os.IsNotExist(err) {
+			// Nothing to do; idempotent.
+			return nil
+		}
+		return err
+	} else if fi.Mode()&os.ModeSymlink != 0 {
+		// Refuse to follow a symlinked <id> entry, whether for the mount
+		// scan or for removal, so unrelated host data (the symlink target)
+		// is never touched: a stale rootless entry may point anywhere.
+		return fmt.Errorf("sandbox share dir %s is a symlink, refusing to clean it up", sandboxPath)
+	}
+
+	// /proc/self/mountinfo reports mount points by resolved path: mount(2)
+	// does not retain symlink aliases in the target. If the share root (for
+	// example a rootless XDG_RUNTIME_DIR) contains a symlink, match against
+	// the resolved path so no surviving bind mount is missed. Mirror
+	// upstream runtime-rs get_mount_points_under (fs::canonicalize with
+	// fallback): only the *parent* is resolved, never the <id> component,
+	// which was already verified above not to be a symlink.
+	sandboxPathResolved := sandboxPath
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(sandboxPath)); err == nil {
+		sandboxPathResolved = filepath.Join(resolved, filepath.Base(sandboxPath))
+	}
+
+	// Enumerate mounts under the sandbox share dir. Fail loudly when we
+	// cannot list them: deleting without proof that no mount survives would
+	// risk recursively removing host data through a bind mount (fail-safe).
+	mounts, err := getMounts()
+	if err != nil {
+		return fmt.Errorf("failed to enumerate mounts for %s: %w", sandboxPath, err)
+	}
+
+	// Unmount every mount point under the sandbox share dir, deepest first
+	// so nested mounts are released before their parents.
+	var mountPoints []string
+	for _, m := range mounts {
+		mp := m.Mountpoint
+		if mp == sandboxPathResolved || strings.HasPrefix(mp, sandboxPathResolved+string(os.PathSeparator)) {
+			mountPoints = append(mountPoints, mp)
+		}
+	}
+	sort.Slice(mountPoints, func(i, j int) bool {
+		return strings.Count(mountPoints[i], string(os.PathSeparator)) >
+			strings.Count(mountPoints[j], string(os.PathSeparator))
+	})
+	for _, mp := range mountPoints {
+		if err := unmountShareMountPoint(mp); err != nil {
+			// EINVAL means the path is no longer a mount point: with a
+			// mount propagation tree, unmounting a master entry also
+			// detaches its slave copies, so a later entry collected from
+			// the same snapshot may already be gone. Mirror upstream
+			// umount_all/umount_timeout and treat that as success; the
+			// re-enumeration below still refuses removal if any real mount
+			// survives.
+			if err == syscall.EINVAL {
+				continue
+			}
+			return fmt.Errorf("failed to unmount %s: %w", mp, err)
+		}
+	}
+
+	// Refuse to remove anything if a mount point still remains.
+	remaining, err := getMounts()
+	if err != nil {
+		return fmt.Errorf("failed to re-enumerate mounts for %s: %w", sandboxPath, err)
+	}
+	for _, m := range remaining {
+		mp := m.Mountpoint
+		if mp == sandboxPathResolved || strings.HasPrefix(mp, sandboxPathResolved+string(os.PathSeparator)) {
+			return fmt.Errorf("shared path %s still has mount %s", sandboxPath, mp)
+		}
+	}
+
+	// Remove the original sandbox path (not the resolved one). If the
+	// sandbox entry itself is a symlink, we must remove the entry, not its
+	// target: EvalSymlinks resolves the final component, so deleting the
+	// resolved path could remove unrelated host data and leave the stale
+	// link behind. This mirrors upstream runtime-rs, which canonicalizes
+	// only while matching mounts and removes the original host_path.
+	if err := os.RemoveAll(sandboxPath); err != nil {
+		return fmt.Errorf("failed to remove shared path %s: %w", sandboxPath, err)
+	}
+	return nil
+}
+
+// getMounts wraps mountinfo.GetMounts so tests can inject failures/overrides.
+var getMounts = func() ([]*mountinfo.Info, error) {
+	return mountinfo.GetMounts(nil)
+}
+
+// unmountShareMountPoint wraps unmountNoFollow so tests can inject failures.
+var unmountShareMountPoint = unmountNoFollow
 
 func shareFileName(containerID, source, destination, randHex string, isSandboxScoped bool) string {
 	if isSandboxScoped {
