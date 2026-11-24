@@ -14,6 +14,7 @@ libc = { workspace = true }
 nix = { workspace = true }
 oci-spec = { workspace = true }
 protobuf = { workspace = true }
+ring = { workspace = true }
 sendfd = { features = ["tokio"], version = "0.4.3" }
 serde = { features = ["derive"], workspace = true }
 serde_json = { workspace = true }

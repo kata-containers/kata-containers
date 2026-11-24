@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::ensure_artifact_deadline;
 use super::super::{
     manifest::{
         CheckpointRootfs, CheckpointTask, ImmutableRootfs, ImmutableRootfsSource,
@@ -10,16 +11,19 @@ use super::super::{
     sparse::{decode_sparse_artifact, encode_sparse_artifact, SparseMeta, SPARSE_FORMAT},
 };
 use super::{publish_noreplace, remove_owned_file, run_artifact_worker};
+use crate::sandbox::VirtSandbox;
 use anyhow::{Context, Result};
 use common::{error::Error as CommonError, types::SandboxCheckpointTask};
 use hypervisor::{BlockConfigModern, BlockDeviceAio, BlockDeviceModern, BlockSourceFormat};
 use kata_types::config::CheckpointImmutableRootfsMode;
+use resource::rootfs::writable_snapshot::{VerifiedArtifact, VerifiedArtifactIdentity};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -171,6 +175,62 @@ fn copy_pinned_immutable_rootfs(
         }
     }
     result
+}
+
+impl VirtSandbox {
+    pub(in crate::sandbox::checkpoint_restore) async fn verify_cold_restore_artifact(
+        path: PathBuf,
+        expected_size: u64,
+        deadline: Option<Instant>,
+    ) -> Result<VerifiedArtifact> {
+        tokio::task::spawn_blocking(move || {
+            ensure_artifact_deadline(deadline, "cold restore artifact verification")?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .with_context(|| format!("open cold restore artifact {}", path.display()))?;
+            let before = file.metadata()?;
+            if !before.is_file()
+                || before.len() != expected_size
+                || before.permissions().mode() & 0o222 != 0
+            {
+                return Err(CommonError::InvalidSandboxOperation(format!(
+                    "cold restore artifact {} is invalid",
+                    path.display()
+                ))
+                .into());
+            }
+
+            let after = file.metadata()?;
+            if after.len() != expected_size
+                || before.dev() != after.dev()
+                || before.ino() != after.ino()
+                || before.ctime() != after.ctime()
+                || before.ctime_nsec() != after.ctime_nsec()
+            {
+                return Err(CommonError::InvalidSandboxOperation(format!(
+                    "cold restore artifact {} changed during metadata validation",
+                    path.display()
+                ))
+                .into());
+            }
+            Ok(VerifiedArtifact {
+                path,
+                file: Arc::new(file),
+                size: after.len(),
+                identity: VerifiedArtifactIdentity {
+                    device: after.dev(),
+                    inode: after.ino(),
+                    ctime_seconds: after.ctime(),
+                    ctime_nanoseconds: after.ctime_nsec(),
+                },
+                deadline,
+            })
+        })
+        .await
+        .context("cold restore artifact worker failed")?
+    }
 }
 
 /// Prepared inputs for saving managed task rootfs devices into a checkpoint.
@@ -677,7 +737,7 @@ impl RootfsRestore<'_> {
                 sync_private_copy,
             )?;
 
-            debug!(
+            info!(
                 sl!(),
                 "decoded canonical sparse rootfs artifact";
                 "logical_bytes" => logical_size,
@@ -806,6 +866,11 @@ mod tests {
             checkpoint_key: "app".into(),
             task_id: "old-app".into(),
             rootfs_device_ids: vec!["rootfs-device".into()],
+            rootfs_external_device_ids: vec!["rootfs-device".into()],
+            writable_layer: None,
+            base_image: None,
+            reconnect_only_host_directories: Vec::new(),
+            has_undeclared_mounts: false,
         }];
         let block = BlockDeviceModern {
             device_id: "rootfs-device".into(),
@@ -854,6 +919,7 @@ mod tests {
             tasks: &[CheckpointTask {
                 checkpoint_key: "app".into(),
                 task_id: "old-app".into(),
+                ..Default::default()
             }],
             immutable_resolutions: None,
             rootfs: &artifacts,
@@ -903,6 +969,11 @@ mod tests {
             checkpoint_key: "app".into(),
             task_id: "old-app".into(),
             rootfs_device_ids: vec!["writable".into(), "lower".into()],
+            rootfs_external_device_ids: Vec::new(),
+            writable_layer: None,
+            base_image: None,
+            reconnect_only_host_directories: Vec::new(),
+            has_undeclared_mounts: false,
         };
         let block = |device_id: &str, path: &Path, is_readonly: bool| BlockDeviceModern {
             device_id: device_id.into(),
@@ -954,6 +1025,11 @@ mod tests {
             checkpoint_key: "app".into(),
             task_id: "old-app".into(),
             rootfs_device_ids: vec!["writable".into(), "lower".into()],
+            rootfs_external_device_ids: Vec::new(),
+            writable_layer: None,
+            base_image: None,
+            reconnect_only_host_directories: Vec::new(),
+            has_undeclared_mounts: false,
         }];
         let block = |device_id: &str, path: &Path, is_readonly: bool, index| BlockDeviceModern {
             device_id: device_id.into(),
@@ -997,6 +1073,7 @@ mod tests {
             tasks: &[CheckpointTask {
                 checkpoint_key: "app".into(),
                 task_id: "old-app".into(),
+                ..Default::default()
             }],
             immutable_resolutions: None,
             rootfs: &artifacts,
@@ -1037,6 +1114,11 @@ mod tests {
             checkpoint_key: "app".into(),
             task_id: "old-app".into(),
             rootfs_device_ids: vec!["writable".into(), "lower".into()],
+            rootfs_external_device_ids: Vec::new(),
+            writable_layer: None,
+            base_image: None,
+            reconnect_only_host_directories: Vec::new(),
+            has_undeclared_mounts: false,
         }];
         let make_block = |device_id: &str, path: &Path, is_readonly: bool| BlockDeviceModern {
             device_id: device_id.into(),
