@@ -206,6 +206,9 @@ pub struct VirtSandbox {
     rescan_lock: Arc<Mutex<()>>,
     cleanup_steps: Arc<Mutex<CleanupSteps>>,
     shutdown_started: Arc<AtomicBool>,
+    // Cancelled when the teardown spawned by shutdown() is done and
+    // Action::Shutdown is queued.
+    shutdown_done: CancellationToken,
     teardown_started: Arc<AtomicBool>,
     // Held until the container exit is on the channel, which shutdown() waits
     // for before it breaks the service loop.
@@ -450,6 +453,7 @@ impl VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_done: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
             exit_pending: Arc::new(watch::channel(false).0),
@@ -1965,6 +1969,8 @@ impl Sandbox for VirtSandbox {
         if !self.shutdown_started.swap(true, Ordering::AcqRel) {
             let sandbox = self.clone();
             tokio::spawn(async move {
+                // Release shutdown() waiters however this task ends.
+                let _done = sandbox.shutdown_done.clone().drop_guard();
                 sandbox.monitor.stop().await;
                 sandbox.teardown().await;
                 if let Err(err) = finish_cleanup(
@@ -1995,6 +2001,9 @@ impl Sandbox for VirtSandbox {
                 }
             });
         }
+        // `shim delete` follows the reply and kills what is left in the
+        // sandbox cgroup, this shim included, so reply after the teardown.
+        self.shutdown_done.cancelled().await;
         Ok(())
     }
 
@@ -2528,6 +2537,7 @@ impl Persist for VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_done: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
             exit_pending: Arc::new(watch::channel(false).0),
