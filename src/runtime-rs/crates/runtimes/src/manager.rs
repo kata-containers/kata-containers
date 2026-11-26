@@ -71,7 +71,7 @@ use wasm_container::WasmContainer;
 
 use crate::{shim_mgmt::server::MgmtServer, tracer::KataTracer};
 
-const TRACING_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn convert_string_to_slog_level(string_level: &str) -> slog::Level {
     match string_level {
@@ -508,7 +508,7 @@ impl RuntimeHandlerManager {
         tracer.root_span()
     }
 
-    pub async fn finish_tracing(&self, drain_requests: impl std::future::Future<Output = ()>) {
+    pub async fn finish_shutdown(&self, drain_requests: impl std::future::Future<Output = ()>) {
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
         const SHUTDOWN_MARGIN: Duration = Duration::from_millis(100);
 
@@ -517,9 +517,12 @@ impl RuntimeHandlerManager {
             let tracer = self.get_kata_tracer().await;
             let root = tracer.lock().await.root_span();
             let Some(root) = root else {
+                // Tracing is off: only drain, so replies are written before the shim exits.
+                let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain_requests).await;
                 return Ok(());
             };
-            let drain_deadline = tokio::time::Instant::now() + TRACING_DRAIN_TIMEOUT;
+            // Tracing is on: drain under the root span, then export the spans.
+            let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
             if tokio::time::timeout_at(drain_deadline, drain_requests.instrument(root))
                 .await
                 .is_err()
@@ -564,7 +567,7 @@ impl RuntimeHandlerManager {
                 .context("shut down OTLP trace provider")
         };
 
-        // Bound the entire tracing phase, including lock acquisition and span draining.
+        // Bound the entire shutdown phase, including lock acquisition and request draining.
         match tokio::time::timeout_at(deadline, finish).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(sl!(), "Failed to shut down tracing: {:?}", error),
@@ -1466,7 +1469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_finish_tracing_exports_open_span() {
+    async fn test_finish_shutdown_exports_open_span() {
         let (sender, _receiver) = channel::<Message>(8);
         let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
         let (tracer, exporter, dispatch) = crate::tracer::tests::tracer();
@@ -1479,7 +1482,7 @@ mod tests {
         );
         *manager.get_kata_tracer().await.lock().await = tracer;
         let (release, released) = oneshot::channel();
-        let finish = manager.finish_tracing(async { released.await.unwrap() });
+        let finish = manager.finish_shutdown(async { released.await.unwrap() });
         tokio::pin!(finish);
         std::future::poll_fn(|context| {
             use std::future::Future;
@@ -1502,7 +1505,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_finish_tracing_waits_for_root_close() {
+    async fn test_finish_shutdown_waits_for_root_close() {
         let (sender, _receiver) = channel::<Message>(8);
         let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
         let (tracer, exporter, dispatch) = crate::tracer::tests::tracer();
@@ -1511,7 +1514,7 @@ mod tests {
             || tracing::info_span!(parent: tracer.root_span().unwrap(), "retained-child"),
         );
         *manager.get_kata_tracer().await.lock().await = tracer;
-        let finish = manager.finish_tracing(std::future::ready(()));
+        let finish = manager.finish_shutdown(std::future::ready(()));
         tokio::pin!(finish);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut finish)
             .await
@@ -1532,13 +1535,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_finish_tracing_bounds_request_drain() {
+    async fn test_finish_shutdown_bounds_request_drain() {
         let (sender, _receiver) = channel::<Message>(8);
         let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
         let (tracer, exporter, _dispatch) = crate::tracer::tests::tracer();
         *manager.get_kata_tracer().await.lock().await = tracer;
         let drain_started = std::cell::Cell::new(false);
-        let finish = manager.finish_tracing(async {
+        let finish = manager.finish_shutdown(async {
             drain_started.set(true);
             std::future::pending::<()>().await;
         });
@@ -1559,6 +1562,19 @@ mod tests {
             .unwrap()
             .iter()
             .any(|span| span.name == "root-span"));
+    }
+
+    #[tokio::test]
+    async fn test_finish_shutdown_drains_with_tracing_off() {
+        let (sender, _receiver) = channel::<Message>(8);
+        let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
+        let drained = std::cell::Cell::new(false);
+        manager
+            .finish_shutdown(async {
+                drained.set(true);
+            })
+            .await;
+        assert!(drained.get(), "disabled tracing must still drain requests");
     }
 
     #[rstest]
@@ -1657,11 +1673,11 @@ mod tests {
         assert!(matches!(msg.action, Action::Shutdown));
 
         tokio::time::timeout(
-            Duration::from_millis(500),
-            manager.finish_tracing(std::future::pending()),
+            SHUTDOWN_DRAIN_TIMEOUT + Duration::from_millis(500),
+            manager.finish_shutdown(std::future::pending()),
         )
         .await
-        .expect("disabled tracing must not delay service shutdown");
+        .expect("disabled tracing must bound the request drain");
     }
 
     // Records every process a waiter is spawned for.
