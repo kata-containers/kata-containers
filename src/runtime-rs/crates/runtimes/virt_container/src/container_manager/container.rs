@@ -316,6 +316,22 @@ impl Container {
         Ok(())
     }
 
+    pub async fn check_start(&self, process: &ContainerProcess) -> Result<()> {
+        let inner = self.inner.read().await;
+        match process.process_type {
+            ProcessType::Container => inner.init_process.check_start().await,
+            ProcessType::Exec => {
+                inner
+                    .exec_processes
+                    .get(&process.exec_id)
+                    .ok_or_else(|| Error::ProcessNotFound(process.clone()))?
+                    .process
+                    .check_start()
+                    .await
+            }
+        }
+    }
+
     pub async fn start(
         &self,
         containers: Arc<RwLock<HashMap<String, Container>>>,

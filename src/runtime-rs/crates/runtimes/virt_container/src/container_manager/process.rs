@@ -15,6 +15,7 @@ use common::{
     error::{is_no_such_process_error, Error},
     types::{ContainerProcess, ProcessExitStatus, ProcessStateInfo, ProcessStatus, PID},
 };
+use nix::sys::signal::Signal;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
@@ -81,14 +82,22 @@ pub struct Process {
     // io streams using vsock fd passthrough feature
     pub passfd_io: Option<PassfdIo>,
 
-    failed_start_wait: Option<JoinHandle<()>>,
+    failed_start_wait: Option<ScopedTask>,
 }
 
-impl Drop for Process {
+/// A task that is aborted when its owner drops it.
+#[derive(Debug)]
+pub(crate) struct ScopedTask(JoinHandle<()>);
+
+impl ScopedTask {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl Drop for ScopedTask {
     fn drop(&mut self) {
-        if let Some(wait) = &self.failed_start_wait {
-            wait.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -513,7 +522,8 @@ impl Process {
         self.exit_watcher_tx.take();
     }
 
-    pub async fn fail_exec_start(&mut self, agent: Arc<dyn Agent>) {
+    /// `kill_confirmed` tells whether the cleanup SIGKILL reached the guest.
+    pub async fn fail_exec_start(&mut self, agent: Arc<dyn Agent>, kill_confirmed: bool) {
         let guest_started = self.get_status().await == ProcessStatus::Running;
         let status = if guest_started {
             ProcessStatus::Running
@@ -527,11 +537,34 @@ impl Process {
 
         // Signaling is not proof of exit. Reap the guest even though Wait has
         // already received the failed-start result, without replacing that result.
+        // Delete can remove this process once Wait returns, leaving Kill nothing
+        // to address, so this task also retries the kill until it is confirmed.
         let process = self.process.clone();
         let status = self.status.clone();
         let logger = self.logger.clone();
-        self.failed_start_wait = Some(tokio::spawn(async move {
+        self.failed_start_wait = Some(ScopedTask(tokio::spawn(async move {
+            let mut killed = kill_confirmed;
             loop {
+                if !killed {
+                    let request = agent::SignalProcessRequest {
+                        process_id: process.clone().into(),
+                        signal: Signal::SIGKILL as u32,
+                    };
+                    match agent
+                        .signal_process(request)
+                        .await
+                        .map_err(convert_agent_error)
+                    {
+                        Ok(_) => killed = true,
+                        Err(err) if is_no_such_process_error(&err) => break,
+                        Err(err) => {
+                            warn!(logger, "failed to stop exec after start failure: {:?}", err);
+                            // Waiting would block on a live guest; retry the kill first.
+                            tokio::time::sleep(FAILED_START_WAIT_RETRY_INTERVAL).await;
+                            continue;
+                        }
+                    }
+                }
                 let request = agent::WaitProcessRequest {
                     process_id: process.clone().into(),
                 };
@@ -554,7 +587,15 @@ impl Process {
                 }
             }
             *status.write().await = ProcessStatus::Stopped;
-        }));
+        })));
+    }
+
+    /// Hand over a failed start's reaper that has not finished yet, so that it
+    /// can outlive this process entry.
+    pub(crate) fn take_failed_start_wait(&mut self) -> Option<ScopedTask> {
+        self.failed_start_wait
+            .take()
+            .filter(|task| !task.is_finished())
     }
 
     /// Close the stdin of the process in container.

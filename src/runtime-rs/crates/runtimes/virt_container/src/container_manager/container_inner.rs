@@ -23,7 +23,7 @@ use crate::container_manager::{convert_agent_error, is_termination_signal, logge
 use super::{
     container::Container,
     io::ContainerIo,
-    process::{Process, ProcessWatcher},
+    process::{Process, ProcessWatcher, ScopedTask},
     Exec,
 };
 
@@ -37,6 +37,8 @@ pub struct ContainerInner {
     pub(crate) devices: Vec<String>, // device ids of devices hotplugged to the container
     pub(crate) linux_resources: Option<LinuxResources>,
     removed_from_agent: bool,
+    // Reapers of deleted execs whose failed start left a guest process behind.
+    deleted_exec_reapers: Vec<ScopedTask>,
 }
 
 impl ContainerInner {
@@ -56,6 +58,7 @@ impl ContainerInner {
             devices: vec![],
             linux_resources,
             removed_from_agent: false,
+            deleted_exec_reapers: Vec::new(),
         }
     }
 
@@ -152,22 +155,27 @@ impl ContainerInner {
         .await;
 
         if result.is_err() {
-            if let Err(err) = self
+            let kill_confirmed = match self
                 .signal_process(process, Signal::SIGKILL as u32, false)
                 .await
             {
-                if !is_no_such_process_error(&err) {
+                Ok(()) => true,
+                Err(err) if is_no_such_process_error(&err) => true,
+                Err(err) => {
                     warn!(
                         self.logger,
                         "failed to stop exec after start failure: {:?}", err
                     );
+                    false
                 }
-            }
+            };
             let exec = self
                 .exec_processes
                 .get_mut(&process.exec_id)
                 .ok_or_else(|| Error::ProcessNotFound(process.clone()))?;
-            exec.process.fail_exec_start(self.agent.clone()).await;
+            exec.process
+                .fail_exec_start(self.agent.clone(), kill_confirmed)
+                .await;
         }
         result
     }
@@ -261,7 +269,15 @@ impl ContainerInner {
 
     pub(crate) async fn delete_exec_process(&mut self, eid: &str) -> Result<()> {
         match self.exec_processes.remove(eid) {
-            Some(_) => {
+            Some(mut exec) => {
+                // Wait has already returned for a failed start, so Delete can
+                // arrive before its guest process is confirmed gone. Keep
+                // killing and reaping it until the container itself is dropped,
+                // by which point the agent has been asked to remove the container.
+                if let Some(reaper) = exec.process.take_failed_start_wait() {
+                    self.deleted_exec_reapers.retain(|r| !r.is_finished());
+                    self.deleted_exec_reapers.push(reaper);
+                }
                 debug!(self.logger, " delete process eid {}", eid);
                 Ok(())
             }
@@ -638,6 +654,8 @@ mod tests {
         wait_release: tokio::sync::Notify,
         signals: std::sync::Mutex<Vec<(String, u32)>>,
         signal_failure: Option<SignalFailure>,
+        // How many signals fail with signal_failure; at least one.
+        signal_failures: usize,
     }
 
     #[async_trait]
@@ -680,8 +698,8 @@ mod tests {
         async fn signal_process(&self, req: agent::SignalProcessRequest) -> Result<agent::Empty> {
             let mut signals = self.signals.lock().unwrap();
             signals.push((req.process_id.exec_id, req.signal));
-            // Only the cleanup attempt fails; a subsequent Kill can succeed.
-            if signals.len() == 1 {
+            // By default only the cleanup attempt fails; a subsequent Kill can succeed.
+            if signals.len() <= self.signal_failures.max(1) {
                 if let Some(failure) = self.signal_failure {
                     return Err(failure.error());
                 }
@@ -1373,12 +1391,20 @@ mod tests {
                         .await
                         .is_err());
                     assert_eq!(agent.exec_calls.load(Ordering::SeqCst), 1);
-                    assert_eq!(agent.signals.lock().unwrap().len(), 1);
+                    // The reaper repeats a cleanup kill that did not reach the guest
+                    // before it waits.
+                    let retried_kill = guest_started
+                        && matches!(
+                            failure,
+                            Some(SignalFailure::ConnectionClosed | SignalFailure::Io(libc::EIO))
+                        );
                     if guest_started {
                         wait_for_agent_wait(&agent, 1).await;
                     } else {
                         assert_eq!(agent.wait_calls.load(Ordering::SeqCst), 0);
                     }
+                    let signals = 1 + usize::from(retried_kill);
+                    assert_eq!(agent.signals.lock().unwrap().len(), signals);
 
                     // Exercise the same Kill path as the RPC, including its STOPPED guard.
                     inner
@@ -1387,7 +1413,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(
                         agent.signals.lock().unwrap().len(),
-                        1 + usize::from(guest_started)
+                        signals + usize::from(guest_started)
                     );
                     if guest_started {
                         agent.wait_release.notify_one();
@@ -1403,7 +1429,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(
                         agent.signals.lock().unwrap().len(),
-                        1 + usize::from(guest_started)
+                        signals + usize::from(guest_started)
                     );
                     inner.delete_exec_process(&process.exec_id).await.unwrap();
                     assert!(!inner.exec_processes.contains_key(&process.exec_id));
@@ -1420,7 +1446,6 @@ mod tests {
                 SignalFailure::Io(libc::EIO),
             ] {
                 let agent = Arc::new(FakeAgent {
-                    signal_failure: Some(SignalFailure::Io(libc::EIO)),
                     wait_failures: 1,
                     wait_failure: Some(failure),
                     wait_blocked: true,
@@ -1441,7 +1466,7 @@ mod tests {
                     .start_exec(Arc::default(), &process, None)
                     .await
                     .is_err());
-                // The guest can exit by itself while the failed cleanup remains unresolved.
+                // The guest can exit by itself while its exit remains unconfirmed.
                 agent.wait_release.notify_one();
                 wait_for_guest_exit(&inner, &process).await;
                 let after = wait_for_exit(&inner, &process).await;
@@ -1472,8 +1497,52 @@ mod tests {
         }
     }
 
+    async fn wait_for_agent_refs(agent: &Arc<FakeAgent>, refs: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while Arc::strong_count(agent) != refs {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("guest reaper did not release the agent");
+    }
+
     #[tokio::test]
-    async fn deleting_failed_start_cancels_its_guest_wait() {
+    async fn deleted_failed_start_keeps_killing_and_reaping_its_guest() {
+        for passfd in [false, true] {
+            // The cleanup kill and the reaper's first retry fail.
+            let agent = Arc::new(FakeAgent {
+                signal_failure: Some(SignalFailure::ConnectionClosed),
+                signal_failures: 2,
+                wait_blocked: true,
+                ..Default::default()
+            });
+            let (mut inner, _) = new_container(agent.clone()).await;
+            let process = fail_started_exec(&mut inner, passfd).await;
+            assert_eq!(
+                wait_for_exit(&inner, &process).await.exit_code,
+                crate::UNKNOWN_EXIT_STATUS
+            );
+            // Wait has returned, so Delete may remove the exec before the guest is gone.
+            inner.delete_exec_process(&process.exec_id).await.unwrap();
+            assert!(!inner.exec_processes.contains_key(&process.exec_id));
+
+            // A blocking wait on a guest that was never killed could hang forever.
+            wait_for_agent_wait(&agent, 1).await;
+            let signals = agent.signals.lock().unwrap().clone();
+            assert_eq!(signals.len(), 3);
+            assert!(signals
+                .iter()
+                .all(|s| *s == ("test-exec".to_string(), Signal::SIGKILL as u32)));
+
+            agent.wait_release.notify_one();
+            wait_for_agent_refs(&agent, 2).await;
+            assert_eq!(agent.wait_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_container_cancels_deleted_exec_reaper() {
         let agent = Arc::new(FakeAgent {
             wait_blocked: true,
             ..Default::default()
@@ -1481,15 +1550,13 @@ mod tests {
         let (mut inner, _) = new_container(agent.clone()).await;
         let process = fail_started_exec(&mut inner, false).await;
         wait_for_agent_wait(&agent, 1).await;
-        // Low-level deletion can also happen during teardown while the agent is gone.
         inner.delete_exec_process(&process.exec_id).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while Arc::strong_count(&agent) != 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("guest waiter retained the agent after process deletion");
+        tokio::task::yield_now().await;
+        // The reaper still holds a reference after the exec is deleted.
+        assert_eq!(Arc::strong_count(&agent), 3);
+        // Teardown can drop the container while the agent is gone.
+        drop(inner);
+        wait_for_agent_refs(&agent, 1).await;
     }
 
     #[tokio::test]

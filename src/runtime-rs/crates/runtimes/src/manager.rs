@@ -944,6 +944,12 @@ impl RuntimeHandlerManager {
                 Ok(TaskResponse::WaitProcess(exit_status))
             }
             TaskRequest::StartProcess(process_id) => {
+                // The rescan below can save sandbox state and attach
+                // interfaces, so a rejected Start must fail before it.
+                cm.check_start_process(&process_id)
+                    .await
+                    .context("start process")?;
+
                 // Docker 26+ configures the veth between the Create and Start
                 // RPCs.  Rescan now so interfaces are wired before the process
                 // starts.  The rescan uses a lightweight netlink probe during
@@ -1667,6 +1673,7 @@ mod tests {
     // Records every process a waiter is spawned for.
     struct WaiterRecordingSandbox {
         waiters: tokio::sync::mpsc::UnboundedSender<ContainerProcess>,
+        rescans: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1721,6 +1728,8 @@ mod tests {
         }
         async fn wait_exit_published(&self) {}
         async fn rescan_network(&self) -> Result<()> {
+            self.rescans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
         async fn save_container_intents(&self, _spec: &oci::Spec) -> Result<()> {
@@ -1737,7 +1746,10 @@ mod tests {
         }
     }
 
-    struct StartingContainerManager;
+    #[derive(Default)]
+    struct StartingContainerManager {
+        reject_start: bool,
+    }
 
     #[async_trait::async_trait]
     impl common::ContainerManager for StartingContainerManager {
@@ -1787,10 +1799,20 @@ mod tests {
         async fn resize_process_pty(&self, _req: &common::types::ResizePTYRequest) -> Result<()> {
             unimplemented!()
         }
+        async fn check_start_process(&self, _process_id: &ContainerProcess) -> Result<()> {
+            if self.reject_start {
+                return Err(common::error::Error::FailedPrecondition(
+                    "cannot start process in state Running".to_owned(),
+                )
+                .into());
+            }
+            Ok(())
+        }
         async fn start_process(
             &self,
             _process_id: &ContainerProcess,
         ) -> Result<common::types::PID> {
+            assert!(!self.reject_start, "start_process ran after a rejection");
             Ok(common::types::PID::new(42))
         }
         async fn state_process(
@@ -1834,8 +1856,9 @@ mod tests {
         manager.inner.write().await.runtime_instance = Some(Arc::new(RuntimeInstance {
             sandbox: Arc::new(WaiterRecordingSandbox {
                 waiters: waiters_tx,
+                rescans: Default::default(),
             }),
-            container_manager: Arc::new(StartingContainerManager),
+            container_manager: Arc::new(StartingContainerManager::default()),
         }));
 
         let process_id = ContainerProcess::new("test-cid", exec_id).unwrap();
@@ -1857,6 +1880,38 @@ mod tests {
                 exec_id, waiter_expected, waited
             ),
         }
+    }
+
+    // The network rescan saves sandbox state, so a replayed Start must be
+    // rejected first, and with its FAILED_PRECONDITION cause intact.
+    #[rstest]
+    #[case::container("")]
+    #[case::exec("exec-1")]
+    #[tokio::test]
+    async fn test_rejected_start_skips_network_rescan(#[case] exec_id: &str) {
+        let (sender, _receiver) = channel::<Message>(8);
+        let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
+        let (waiters_tx, mut waiters_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sandbox = Arc::new(WaiterRecordingSandbox {
+            waiters: waiters_tx,
+            rescans: Default::default(),
+        });
+        manager.inner.write().await.runtime_instance = Some(Arc::new(RuntimeInstance {
+            sandbox: sandbox.clone(),
+            container_manager: Arc::new(StartingContainerManager { reject_start: true }),
+        }));
+
+        let process_id = ContainerProcess::new("test-cid", exec_id).unwrap();
+        let err = manager
+            .handler_task_request(TaskRequest::StartProcess(process_id))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<common::error::Error>(),
+            Some(common::error::Error::FailedPrecondition(_))
+        ));
+        assert_eq!(sandbox.rescans.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(waiters_rx.try_recv().is_err());
     }
 
     #[test]
