@@ -31,6 +31,15 @@ test_volume_size=$((64 * 1024 * 1024))
 work_dir=$(mktemp -d -t csi-kata-directvolume-sanity.XXXXXX)
 driver_pid=""
 
+# /proc/self/mounts escapes whitespace and backslashes, so the cleanup could
+# miss a mount below such a work directory: refuse it.
+bad_chars='[[:space:]\\]'
+if [[ "${work_dir}" =~ ${bad_chars} ]]; then
+	rmdir "${work_dir}"
+	echo "the work directory ${work_dir} must not contain whitespace or backslashes, set TMPDIR" >&2
+	exit 1
+fi
+
 cleanup() {
 	local rc=$?
 	# Clean up as much as possible and keep the exit code of the test.
@@ -39,18 +48,28 @@ cleanup() {
 		kill "${driver_pid}" 2>/dev/null || true
 		wait "${driver_pid}" 2>/dev/null || true
 	fi
-	if [[ -n "${ARTIFACTS}" ]]; then
-		mkdir -p "${ARTIFACTS}"
-		cp "${work_dir}/driver.log" "${ARTIFACTS}/csi-sanity-driver.log" 2>/dev/null || true
-	elif [[ "${rc}" -ne 0 ]]; then
+	local saved=false
+	if [[ -n "${ARTIFACTS}" ]] && mkdir -p "${ARTIFACTS}" &&
+		cp "${work_dir}/driver.log" "${ARTIFACTS}/csi-sanity-driver.log" 2>/dev/null; then
+		saved=true
+	fi
+	# Without a saved copy, show the end of the log of a failed run.
+	if [[ "${rc}" -ne 0 && "${saved}" != true ]]; then
 		echo "driver log:" >&2
 		tail -n 200 "${work_dir}/driver.log" >&2 || true
 	fi
-	# Unmount whatever a failed test left behind before removing it.
+	# Unmount whatever a failed test left behind before removing it. If a
+	# mount stays, removing the directory could delete files through it.
 	grep -F " ${work_dir}/" /proc/self/mounts | awk '{print $2}' | sort -r | while read -r mnt; do
 		umount "${mnt}" || true
 	done
-	rm -rf "${work_dir}"
+	if grep -qF " ${work_dir}/" /proc/self/mounts; then
+		echo "mounts are left below ${work_dir}, which is kept:" >&2
+		grep -F " ${work_dir}/" /proc/self/mounts >&2
+		[[ "${rc}" -ne 0 ]] || rc=1
+	else
+		rm -rf "${work_dir}"
+	fi
 	exit "${rc}"
 }
 trap cleanup EXIT
