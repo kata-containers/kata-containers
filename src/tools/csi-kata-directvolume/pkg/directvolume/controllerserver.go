@@ -131,6 +131,10 @@ func (dv *directVolume) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 		}
 		if err != nil {
 			klog.V(4).Infof("VolumeSource error: %v", err)
+			// deleteVolume only drops the record, release the backend first.
+			if relErr := dv.releaseBackend(*vol); relErr != nil {
+				klog.Warningf("failed to release the backend of volume %s: %v", volumeID, relErr)
+			}
 			if delErr := dv.deleteVolume(volumeID); delErr != nil {
 				klog.Infof("deleting direct volume %v failed: %v", volumeID, delErr)
 			}
@@ -190,6 +194,18 @@ func (dv *directVolume) repeatedCreateVolume(req *csi.CreateVolumeRequest, exVol
 	// volume and allocating its backing device, so allocate again.
 	if params.volumeType == utils.DirectVolumeTypeName {
 		if err := dv.ensureDirectBackingDevice(&exVol); err != nil {
+			if status.Code(err) == codes.ResourceExhausted {
+				// The volume has no raw disk (an existing one is reused):
+				// drop it like a new volume, so that its reservation does
+				// not stay behind when the volume is rescheduled.
+				if rmErr := utils.RemoveDirectBlockDevice(exVol.VolID, dv.config.StoragePath); rmErr != nil {
+					klog.Warningf("failed to remove backing device of volume %s: %v", exVol.VolID, rmErr)
+				}
+				if delErr := dv.deleteVolume(exVol.VolID); delErr != nil {
+					return nil, status.Errorf(codes.Internal, "volume %s has no space for its raw disk and could not be dropped: %v",
+						exVol.VolID, delErr)
+				}
+			}
 			return nil, err
 		}
 	}
@@ -296,6 +312,11 @@ func (dv *directVolume) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeR
 // and records its path in the volume state. It is idempotent.
 func (dv *directVolume) ensureDirectBackingDevice(vol *state.Volume) error {
 	devicePath, err := dv.storage.CreateRawDisk(dv.config.StoragePath, vol.VolID, vol.VolSize)
+	if errors.Is(err, utils.ErrNoSpace) {
+		// Another writer took the space after the admission check: let the
+		// external-provisioner reschedule the volume.
+		return status.Errorf(codes.ResourceExhausted, "no space for the backing device of volume %s: %v", vol.VolID, err)
+	}
 	if err != nil {
 		return status.Errorf(codes.Internal, "failed to allocate backing device for volume %s: %v", vol.VolID, err)
 	}
