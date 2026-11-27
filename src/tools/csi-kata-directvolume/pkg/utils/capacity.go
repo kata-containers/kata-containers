@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -120,6 +121,13 @@ func parseCapacityEntry(entry string) (string, resource.Quantity, error) {
 	}
 	if quantity.Sign() < 0 {
 		return "", resource.Quantity{}, fmt.Errorf("size of capacity pool %q must not be negative, got %s", pool, size)
+	}
+	// ParseQuantity caps SI quantities which do not fit into an int64 at
+	// the largest int64, so that value is rejected as well. Exponent forms
+	// such as 1e19 are not capped.
+	if quantity.Cmp(*resource.NewQuantity(math.MaxInt64, resource.BinarySI)) >= 0 {
+		return "", resource.Quantity{}, fmt.Errorf("size of capacity pool %q must be less than %d bytes, got %s",
+			pool, int64(math.MaxInt64), size)
 	}
 
 	return pool, quantity, nil

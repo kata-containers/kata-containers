@@ -196,3 +196,14 @@ func TestLoadNodeCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestCapacityPoolSizeLimit(t *testing.T) {
+	// ParseQuantity caps 8Ei at the largest int64, 1e19 is not capped.
+	for _, size := range []string{"8Ei", "1e19", "9223372036854775807"} {
+		_, err := ParseCapacityConfig("fast=" + size)
+		require.ErrorContains(t, err, "must be less than", size)
+	}
+	capacity, err := ParseCapacityConfig("fast=7Ei")
+	require.NoError(t, err)
+	require.Equal(t, "fast=7Ei", capacity.String())
+}
