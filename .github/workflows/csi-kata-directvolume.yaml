@@ -1,3 +1,8 @@
+#
+# Copyright (c) 2026 Kata Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+#
 # Runs the csi-sanity suite of kubernetes-csi/csi-test against the
 # csi-kata-directvolume CSI driver. Its unit tests run in the build checks.
 name: csi-kata-directvolume
@@ -7,6 +12,8 @@ on:
     paths:
       - src/tools/csi-kata-directvolume/**
       - .github/workflows/csi-kata-directvolume.yaml
+      # The job reads the Go and csi-test versions from it.
+      - versions.yaml
   workflow_dispatch:
 
 permissions: {}
@@ -38,8 +45,8 @@ jobs:
 
       - name: Read properties from versions.yaml
         run: |
-          go_version="$(yq '.languages.golang.version' versions.yaml)"
-          csi_test_version="$(yq '.externals.csi-test.version' versions.yaml)"
+          go_version="$(yq -e '.languages.golang.version' versions.yaml)"
+          csi_test_version="$(yq -e '.externals.csi-test.version' versions.yaml)"
           [[ -n "${go_version}" && -n "${csi_test_version}" ]]
           echo "GO_VERSION=${go_version}" >> "${GITHUB_ENV}"
           echo "CSI_TEST_VERSION=${csi_test_version}" >> "${GITHUB_ENV}"
