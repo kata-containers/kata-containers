@@ -1982,6 +1982,19 @@ func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.C
 		return fmt.Errorf("restore agent URL setup failed: %w", err)
 	}
 
+	// Confirm the agent answers before the real RPCs below. RestoreVM resets
+	// every vsock connection that was open at snapshot time, so the first
+	// request after resume can ride a transport the guest will never answer;
+	// it then blocks for the whole RPC timeout and the sandbox create fails.
+	// check() heals exactly this: on DeadlineExceeded it rebuilds the client
+	// and retries once on the fresh connection. Cold boot does the same via
+	// startSandbox; the restore path previously skipped it, which showed up as
+	// intermittent "create container timeout" right after a confirmed VM
+	// snapshot load.
+	if err := s.agent.check(ctx); err != nil {
+		return fmt.Errorf("restore agent liveness check failed: %w", err)
+	}
+
 	if err := s.getAndStoreGuestDetails(ctx); err != nil {
 		return fmt.Errorf("restore guest details query failed: %w", err)
 	}
