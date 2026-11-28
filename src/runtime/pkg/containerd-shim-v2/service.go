@@ -1548,10 +1548,16 @@ func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, pa
 
 // writeCheckpointRootfsDiffs exports every writable workload rootfs block
 // drive to a sparse raw image (rootfs-diff.<driveID>) inside the checkpoint
-// directory. dd conv=sparse keeps the export proportional to written data
-// (10G thin device with 23-31M used exports at ~30M), matching the
-// cross-generational restore requirement: the target re-binds the image to
-// the same Firecracker drive slot recorded in config.dump.
+// directory. We export all drives concurrently because the two writable drives
+// (workload + infra rootfs) are independent thin devices; serializing them
+// doubled the pause window, which directly delays the source VM resuming.
+//
+// dd conv=sparse keeps each export proportional to written data (10G thin
+// device with 23-31M used exports at ~30M). SEEK_DATA cannot be used here: the
+// source is a devmapper block device, where SEEK_DATA returns EINVAL, so a
+// sparse-copy would fall back to materializing the full device. The target
+// re-binds the image to the same Firecracker drive slot recorded in
+// config.dump.
 func (s *service) writeCheckpointRootfsDiffs(checkpointPath string) ([]checkpointBlockDrive, error) {
 	if s == nil || s.sandbox == nil {
 		return nil, fmt.Errorf("missing sandbox for rootfs diff export")
@@ -1561,39 +1567,62 @@ func (s *service) writeCheckpointRootfsDiffs(checkpointPath string) ([]checkpoin
 		return nil, nil
 	}
 
-	var exported []checkpointBlockDrive
-	for _, d := range drives {
-		stat, err := os.Stat(d.DriveFile)
-		if err != nil {
-			return nil, fmt.Errorf("stat rootfs drive %s: %w", d.DriveFile, err)
+	results := make([]rootfsDiffExport, len(drives))
+	var wg sync.WaitGroup
+	for i, d := range drives {
+		wg.Add(1)
+		go func(i int, d vc.ContainerBlockDrive) {
+			defer wg.Done()
+			results[i] = exportRootfsDiff(checkpointPath, d)
+		}(i, d)
+	}
+	wg.Wait()
+
+	exported := make([]checkpointBlockDrive, 0, len(drives))
+	for i, r := range results {
+		if r.err != nil {
+			return nil, fmt.Errorf("export rootfs drive %s (%s): %w", drives[i].BlockDriveID, drives[i].DriveFile, r.err)
 		}
-		name := fmt.Sprintf("rootfs-diff.%s", d.BlockDriveID)
-		dst := filepath.Join(checkpointPath, name)
-		// bs=4M keeps the dd runtime bounded on multi-GB devices while
-		// conv=sparse preserves hole structure of the thin device.
-		cmd := sysexec.Command("dd", fmt.Sprintf("if=%s", d.DriveFile), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse,noerror")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			os.Remove(dst)
-			return nil, fmt.Errorf("export rootfs drive %s (%s): %w: %s", d.BlockDriveID, d.DriveFile, err, string(out))
-		}
-		exported = append(exported, checkpointBlockDrive{
-			ContainerID:  d.ContainerID,
-			GuestID:      d.GuestID,
-			BlockDriveID: d.BlockDriveID,
-			Slot:         d.Slot,
-			File:         name,
-			Format:       "raw",
-			Size:         stat.Size(),
-		})
-		shimLog.WithFields(logrus.Fields{
-			"container":    d.ContainerID,
-			"block_drive":  d.BlockDriveID,
-			"drive_file":   d.DriveFile,
-			"export":       dst,
-			"device_bytes": stat.Size(),
-		}).Info("checkpoint rootfs diff exported")
+		exported = append(exported, r.drive)
 	}
 	return exported, nil
+}
+
+type rootfsDiffExport struct {
+	drive checkpointBlockDrive
+	err   error
+}
+
+func exportRootfsDiff(checkpointPath string, d vc.ContainerBlockDrive) (result rootfsDiffExport) {
+	stat, err := os.Stat(d.DriveFile)
+	if err != nil {
+		return rootfsDiffExport{err: fmt.Errorf("stat rootfs drive %s: %w", d.DriveFile, err)}
+	}
+	name := fmt.Sprintf("rootfs-diff.%s", d.BlockDriveID)
+	dst := filepath.Join(checkpointPath, name)
+	// bs=4M keeps the dd runtime bounded on multi-GB devices while
+	// conv=sparse preserves hole structure of the thin device.
+	cmd := sysexec.Command("dd", fmt.Sprintf("if=%s", d.DriveFile), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse,noerror")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		os.Remove(dst)
+		return rootfsDiffExport{err: fmt.Errorf("%w: %s", err, string(out))}
+	}
+	shimLog.WithFields(logrus.Fields{
+		"container":    d.ContainerID,
+		"block_drive":  d.BlockDriveID,
+		"drive_file":   d.DriveFile,
+		"export":       dst,
+		"device_bytes": stat.Size(),
+	}).Info("checkpoint rootfs diff exported")
+	return rootfsDiffExport{drive: checkpointBlockDrive{
+		ContainerID:  d.ContainerID,
+		GuestID:      d.GuestID,
+		BlockDriveID: d.BlockDriveID,
+		Slot:         d.Slot,
+		File:         name,
+		Format:       "raw",
+		Size:         stat.Size(),
+	}}
 }
 
 func (s *service) writeCheckpointVMSnapshot(checkpointPath string) error {

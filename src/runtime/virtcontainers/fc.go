@@ -27,6 +27,7 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	hv "github.com/kata-containers/kata-containers/src/runtime/pkg/hypervisors"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils/katatrace"
+	"github.com/kata-containers/kata-containers/src/runtime/pkg/sparsediff"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/fs"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/firecracker/client"
 	models "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/firecracker/client/models"
@@ -575,17 +576,20 @@ func (fc *firecracker) stageRestoreRootfsDiffs() error {
 		}
 		// The jailed path is the placeholder created by createDiskPool; the
 		// host-side file lives under the jailer root with the same name.
-		// dd conv=sparse keeps the copy proportional to written data: the
-		// exported image is a multi-GB nominal-size thin device and a plain
-		// byte copy would materialize it fully on the /run tmpfs.
+		// The exported image is a sparse regular file: apparent size is the
+		// full multi-GB drive, allocated extents are tens of MB. Copy only the
+		// data extents (SEEK_DATA) rather than walking every block with
+		// dd conv=sparse, which dominates restore staging time.
 		dst := filepath.Join(fc.jailerRoot, driveID)
-		cmd := exec.Command("dd", fmt.Sprintf("if=%s", diff.ImagePath), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("stage rootfs diff %s to %s: %w: %s", diff.ImagePath, dst, err, string(out))
+		copied, sparse, err := sparsediff.CopySparse(diff.ImagePath, dst)
+		if err != nil {
+			return fmt.Errorf("stage rootfs diff %s to %s: %w", diff.ImagePath, dst, err)
 		}
 		fc.Logger().WithFields(logrus.Fields{
-			"drive":       driveID,
-			"rootfs_diff": diff.ImagePath,
+			"drive":          driveID,
+			"rootfs_diff":    diff.ImagePath,
+			"copied_bytes":   copied,
+			"sparse_extents": sparse,
 		}).Info("staged Firecracker restore rootfs diff")
 	}
 	return nil
