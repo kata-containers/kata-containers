@@ -77,8 +77,10 @@ failure.
 Link or name the relevant source paths and the commit or version examined.
 The [runtime comparison
 map](https://github.com/kata-containers/kata-containers/blob/main/AGENTS.md#how-to-look)
-in the repository's agent guide identifies the Go and Rust implementations for
-each component. Explain whether `main` is the
+in the repository's agent guide identifies Go and Rust runtime counterparts.
+For other components, including the guest agent, consult its
+[project overview](https://github.com/kata-containers/kata-containers/blob/main/AGENTS.md#project-overview).
+Explain whether `main` is the
 version that failed or is being inspected only for comparison. Do not present
 an observed return value and a suspected cause as the same kind of evidence.
 

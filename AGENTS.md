@@ -441,8 +441,10 @@ For production failures, also use
 [`docs/how-to/report-a-production-failure.md`](docs/how-to/report-a-production-failure.md).
 It helps distinguish incident evidence from a later reproduction and identify
 the precise container manager, shim, guest agent or hypervisor operation that
-failed. Use the [runtime comparison map](#how-to-look) to find those
-components; do not reproduce disruptively merely to satisfy the checklist.
+failed. Use the [runtime comparison map](#how-to-look) for Go and Rust
+runtime counterparts, and consult the [project overview](#project-overview)
+for other components, including the guest agent. Do not reproduce disruptively
+merely to satisfy the checklist.
 
 When a deeper investigation is needed, read the troubleshooting guide's
 [debug console instructions](docs/Developer-Guide.md#set-up-a-debug-console)
