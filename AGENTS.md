@@ -449,7 +449,7 @@ When a deeper investigation is needed, read the troubleshooting guide's
 and [`docs/Debug-shim-guide.md`](docs/Debug-shim-guide.md) for runtime
 debugging. These require additional runtime setup, and the latter currently
 covers the Go shim with Delve; check applicability to `runtime-rs` rather than
-assuming it. Use the [project glossary](docs/Glossary.md) for terminology
+assuming it. Use the [project glossary](Glossary.md) for terminology
 rather than inventing names for existing components.
 
 Hand these materials to the user and let them write the report, following the
@@ -476,6 +476,6 @@ bug [template](https://github.com/kata-containers/.github/blob/main/.github/ISSU
 - [`docs/how-to/how-to-set-sandbox-config-kata.md`](docs/how-to/how-to-set-sandbox-config-kata.md) — the annotation reference
 - [`docs/Documentation-Requirements.md`](docs/Documentation-Requirements.md) — documentation style rules
 - [`docs/doc-contributing.md`](docs/doc-contributing.md) — documentation site, navigation and local preview
-- [`docs/Glossary.md`](docs/Glossary.md) — the project terminology reference
+- [`Glossary.md`](Glossary.md) — the project terminology reference
 - [`tests/README.md`](tests/README.md) — the test suites and how to run them
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — the project-wide process, patch format and review flow
