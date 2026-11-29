@@ -344,7 +344,7 @@ impl ResourceManagerInner {
         // thread's result instead of joining it; see on_network_thread().
         let device_manager = self.device_manager.clone();
         let network = on_network_thread(move || {
-            let rt = runtime::Builder::new_current_thread().enable_io().build()?;
+            let rt = network_runtime()?;
             rt.block_on(network::new(&network_config, device_manager))
                 .context("new network")
         })
@@ -367,7 +367,7 @@ impl ResourceManagerInner {
             .ok_or_else(|| anyhow!("no network was created"))?
             .clone();
         on_network_thread(move || {
-            let rt = runtime::Builder::new_current_thread().enable_io().build()?;
+            let rt = network_runtime()?;
             rt.block_on(network.setup()).context("setup network")
         })
         .await
@@ -1133,9 +1133,7 @@ impl ResourceManagerInner {
                 let network = network.clone();
                 let hypervisor = self.hypervisor.clone();
                 let removed = on_network_thread(move || {
-                    let rt = runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
+                    let rt = network_runtime()?;
                     rt.block_on(network.remove(hypervisor.as_ref()))
                 })
                 .await;
@@ -1569,6 +1567,12 @@ fn device_cgroup_access_is_readonly(
     false
 }
 
+/// The runtime a network thread blocks on. It needs timers as well as I/O: the network models
+/// sleep between retries, and a sleep on a runtime without timers panics.
+fn network_runtime() -> std::io::Result<runtime::Runtime> {
+    runtime::Builder::new_current_thread().enable_all().build()
+}
+
 /// Run `f` on its own OS thread, for the netns reasons create_network()
 /// explains, and await its result instead of joining the thread: a parked
 /// executor thread can stall every task scheduled on it, or deadlock the
@@ -1694,6 +1698,13 @@ mod tests {
             device_cgroup_access_is_readonly(&linux, LinuxDeviceType::B, MAJOR, MINOR),
             expected
         );
+    }
+
+    #[test]
+    fn network_runtime_has_timers() {
+        super::network_runtime()
+            .unwrap()
+            .block_on(async { tokio::time::sleep(std::time::Duration::from_millis(1)).await });
     }
 
     #[test]
