@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/containerd/cgroups/v3"
@@ -479,6 +480,18 @@ func (c *LinuxCgroup) UpdateCpuSet(cpuset, memset string) error {
 			CPU: c.cpusets,
 		})
 	case *cgroup2.Manager:
+		// The cgroup may have been created without the cpuset controller:
+		// cgroup2.NewManager only enables it when the initial resources set
+		// cpus or mems, and Update never enables controllers. Writing
+		// cpuset.cpus or cpuset.mems would then fail with EACCES, as the
+		// files don't exist, so enable the controller first if it's missing.
+		if c.cpusets != nil && (c.cpusets.Cpus != "" || c.cpusets.Mems != "") {
+			if controllers, err := cg.Controllers(); err != nil || !slices.Contains(controllers, "cpuset") {
+				if err := cg.ToggleControllers([]string{"cpuset"}, cgroup2.Enable); err != nil {
+					return err
+				}
+			}
+		}
 		return cg.Update(cgroup2.ToResources(&specs.LinuxResources{
 			CPU: c.cpusets,
 		}))
