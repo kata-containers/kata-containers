@@ -754,6 +754,7 @@ shims:
     enabled: ~
     supportedArches:
       - amd64
+      - arm64
     allowedHypervisorAnnotations: []
     hypervisor:
       rootless: false
