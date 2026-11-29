@@ -26,7 +26,8 @@ they read images through whatever snapshotter containerd already uses, and ask
 nothing of the host beyond hardware virtualization:
 
 - `qemu` and `qemu-runtime-rs` — QEMU (amd64, arm64, s390x, ppc64le)
-- `clh` and `clh-runtime-rs` — Cloud Hypervisor (amd64)
+- `clh` — Cloud Hypervisor (amd64)
+- `clh-runtime-rs` — Cloud Hypervisor (amd64, arm64)
 - `clh-azure`, `clh-azure-runtime-rs` and `openvmm-azure-runtime-rs` — Microsoft
   Hypervisor (mshv) hosts (amd64)
 - `dragonball` — Dragonball (amd64)
