@@ -7,7 +7,8 @@
 #[cfg(target_arch = "s390x")]
 use crate::ccw;
 use crate::device::{
-    pcipath_to_sysfs, DeviceContext, DeviceHandler, DeviceInfo, SpecUpdate, BLOCK,
+    pcipath_to_sysfs, rescan_pci_bus_for_device, DeviceContext, DeviceHandler, DeviceInfo,
+    SpecUpdate, BLOCK,
 };
 #[cfg(target_arch = "s390x")]
 use crate::linux_abi::CCW_ROOT_BUS_PATH;
@@ -121,6 +122,8 @@ pub async fn get_virtio_blk_pci_device_name(
     let root_bus_sysfs = format!("{}{}", SYSFS_DIR, create_pci_root_bus_path(root_complex));
     let sysfs_rel_path = pcipath_to_sysfs(&root_bus_sysfs, pcipath)?;
     let matcher = VirtioBlkPciMatcher::new(&sysfs_rel_path, root_complex);
+
+    rescan_pci_bus_for_device(root_complex, pcipath)?;
 
     let uev = wait_for_uevent(sandbox, matcher).await?;
     Ok(format!("{}/{}", SYSTEM_DEV_PATH, uev.devname))

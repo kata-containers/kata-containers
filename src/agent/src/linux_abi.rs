@@ -15,7 +15,6 @@ use std::fs;
 pub const SYSFS_DIR: &str = "/sys";
 // The platform devices, relative to SYSFS_DIR. The PCI host bridge of a device
 // tree is one of them.
-#[cfg(target_arch = "aarch64")]
 const PLATFORM_DEVICES_PATH: &str = "/devices/platform/";
 #[cfg(any(
     all(target_arch = "powerpc64", target_endian = "little"),
@@ -146,6 +145,15 @@ fn create_pci_root_bus_path_in(sysfs_root: &str, root_complex: &str) -> String {
     ret
 }
 
+// Tells whether a root bus path from create_pci_root_bus_path() is the root
+// bus of a host bridge that the kernel found in a device tree. Such a host
+// bridge is a platform device, a host bridge from ACPI is not. The kernel
+// uses either the device tree or ACPI, so the guest of such a root bus runs
+// with ACPI turned off.
+pub fn is_device_tree_pci_root_bus(root_bus_path: &str) -> bool {
+    root_bus_path.starts_with(PLATFORM_DEVICES_PATH)
+}
+
 cfg_if! {
     if #[cfg(target_arch = "s390x")] {
         pub const CCW_ROOT_BUS_PATH: &str = "/devices/css0";
@@ -173,6 +181,8 @@ pub const SYSFS_SCSI_HOST_PATH: &str = "/sys/class/scsi_host";
 pub const SYSFS_NET_PATH: &str = "/sys/class/net";
 
 pub const SYSFS_BUS_PCI_PATH: &str = "/sys/bus/pci";
+// Relative to SYSFS_DIR, like the path from create_pci_root_bus_path()
+pub const PCI_BUS_RESCAN_PATH: &str = "/bus/pci/rescan";
 
 pub const SYSFS_CGROUPPATH: &str = "/sys/fs/cgroup";
 pub const SYSFS_ONLINE_FILE: &str = "online";
@@ -222,6 +232,21 @@ mod tests {
         assert_eq!(path.len(), 2);
         assert_eq!(path[0].slot(), 0x00);
         assert_eq!(path[1].slot(), 0x02);
+    }
+
+    #[test]
+    fn test_is_device_tree_pci_root_bus() {
+        // Root bus of a host bridge from ACPI
+        assert!(!is_device_tree_pci_root_bus("/devices/pci0000:00"));
+        assert!(!is_device_tree_pci_root_bus("/devices/pci0000:20"));
+
+        // Root bus of a host bridge from a device tree
+        assert!(is_device_tree_pci_root_bus(
+            "/devices/platform/4010000000.pcie/pci0000:00"
+        ));
+        assert!(is_device_tree_pci_root_bus(
+            "/devices/platform/30000000.pci/pci0000:00"
+        ));
     }
 
     // Creates a mock /sys with the given directories

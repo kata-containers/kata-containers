@@ -8,6 +8,9 @@ use self::block_device_handler::{VirtioBlkMmioDeviceHandler, VirtioBlkPciDeviceH
 use self::nvdimm_device_handler::VirtioNvdimmDeviceHandler;
 use self::scsi_device_handler::ScsiDeviceHandler;
 use self::vfio_device_handler::{VfioApDeviceHandler, VfioPciDeviceHandler};
+use crate::linux_abi::{
+    create_pci_root_bus_path, is_device_tree_pci_root_bus, PCI_BUS_RESCAN_PATH, SYSFS_DIR,
+};
 use crate::pci;
 use crate::sandbox::PciHostGuestMapping;
 use crate::sandbox::Sandbox;
@@ -946,6 +949,64 @@ pub fn pcipath_to_sysfs(root_bus_sysfs: &str, pcipath: &pci::Path) -> Result<Str
     }
 
     Ok(relpath)
+}
+
+// rescan_pci_bus_for_device makes the guest kernel scan the PCI bus when
+// that is the only way for it to find the hot plugged device at `pcipath`.
+//
+// A device that is plugged into the root bus has no PCIe port and no SHPC
+// bridge above it, so only ACPI can tell the kernel that the device is
+// there. A guest that booted with a device tree runs with ACPI turned off
+// and gets no event at all. A Cloud Hypervisor guest on aarch64 is such a
+// guest: Cloud Hypervisor plugs each device into the root bus.
+//
+// The agent does not scan the bus in any other case, because a scan can
+// race with the hotplug driver of a PCIe port or of a bridge and leave the
+// device in a broken state. So this does nothing for a device behind a
+// bridge, for a root bus that the kernel found through ACPI, and for a
+// device that the kernel knows already.
+#[instrument]
+pub fn rescan_pci_bus_for_device(root_complex: &str, pcipath: &pci::Path) -> Result<()> {
+    let root_bus = create_pci_root_bus_path(root_complex);
+
+    rescan_pci_bus_for_device_in(SYSFS_DIR, &root_bus, pcipath).map(|_| ())
+}
+
+// Does the work of rescan_pci_bus_for_device() in the sysfs tree at
+// `sysfs_root`, for the root bus path `root_bus` relative to it. Returns
+// true if it asked the kernel to scan the bus.
+#[instrument]
+fn rescan_pci_bus_for_device_in(
+    sysfs_root: &str,
+    root_bus: &str,
+    pcipath: &pci::Path,
+) -> Result<bool> {
+    if !is_device_tree_pci_root_bus(root_bus) || pcipath.len() != 1 {
+        return Ok(false);
+    }
+
+    let root_bus_sysfs = format!("{sysfs_root}{root_bus}");
+    let devpath = format!(
+        "{root_bus_sysfs}{}",
+        pcipath_to_sysfs(&root_bus_sysfs, pcipath)?
+    );
+    if fs::metadata(&devpath).is_ok() {
+        return Ok(false);
+    }
+
+    info!(
+        slog_scope::logger(),
+        "rescanning the PCI bus for a device that the guest gets no hotplug event for";
+        "pci-path" => pcipath.to_string(),
+        "root-bus" => root_bus,
+    );
+
+    let rescan_path = format!("{sysfs_root}{PCI_BUS_RESCAN_PATH}");
+    fs::write(&rescan_path, "1").with_context(|| {
+        format!("failed to rescan the PCI bus for device {pcipath} with {rescan_path}")
+    })?;
+
+    Ok(true)
 }
 
 #[instrument]
@@ -2023,6 +2084,60 @@ mod tests {
 
         let relpath = pcipath_to_sysfs(rootbuspath, &path23);
         assert_eq!(relpath.unwrap(), "/0000:00:02.0/0000:01:03.0");
+    }
+
+    const DEVICE_TREE_ROOT_BUS: &str = "/devices/platform/30000000.pci/pci0000:00";
+    const ACPI_ROOT_BUS: &str = "/devices/pci0000:00";
+
+    #[rstest]
+    // Only a device that is missing on a root bus from a device tree needs a rescan
+    #[case::device_tree_root_bus_device_missing(DEVICE_TREE_ROOT_BUS, "07", false, true)]
+    #[case::device_tree_root_bus_device_present(DEVICE_TREE_ROOT_BUS, "07", true, false)]
+    #[case::device_tree_behind_bridge_device_missing(DEVICE_TREE_ROOT_BUS, "02/03", false, false)]
+    #[case::acpi_root_bus_device_missing(ACPI_ROOT_BUS, "07", false, false)]
+    #[case::acpi_root_bus_device_present(ACPI_ROOT_BUS, "07", true, false)]
+    #[case::acpi_behind_bridge_device_missing(ACPI_ROOT_BUS, "02/03", false, false)]
+    fn test_rescan_pci_bus_for_device_in(
+        #[case] root_bus: &str,
+        #[case] pcipath: &str,
+        #[case] device_present: bool,
+        #[case] expect_rescan: bool,
+    ) {
+        let testdir = tempdir().expect("failed to create tmpdir");
+        let sysfs = testdir.path().to_str().unwrap(); // mock /sys
+        let rescan_file = testdir.path().join("bus/pci/rescan");
+        let pcipath = pci::Path::from_str(pcipath).unwrap();
+
+        fs::create_dir_all(rescan_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(format!("{sysfs}{root_bus}")).unwrap();
+        if device_present {
+            fs::create_dir_all(format!("{sysfs}{root_bus}/0000:00:{}", pcipath[0])).unwrap();
+        }
+
+        let rescanned = rescan_pci_bus_for_device_in(sysfs, root_bus, &pcipath).unwrap();
+
+        assert_eq!(rescanned, expect_rescan);
+        assert_eq!(rescan_file.exists(), expect_rescan);
+        if expect_rescan {
+            assert_eq!(fs::read_to_string(&rescan_file).unwrap(), "1");
+        }
+    }
+
+    #[test]
+    fn test_rescan_pci_bus_for_device_in_write_fails() {
+        let testdir = tempdir().expect("failed to create tmpdir");
+        let sysfs = testdir.path().to_str().unwrap(); // mock /sys with no bus/pci
+        let pcipath = pci::Path::from_str("07").unwrap();
+
+        fs::create_dir_all(format!("{sysfs}{DEVICE_TREE_ROOT_BUS}")).unwrap();
+
+        let err = rescan_pci_bus_for_device_in(sysfs, DEVICE_TREE_ROOT_BUS, &pcipath).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("failed to rescan the PCI bus for device 07.0 with "),
+            "{}",
+            err
+        );
     }
 
     // We use device specific variants of this for real cases, but
