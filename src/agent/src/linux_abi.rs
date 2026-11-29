@@ -13,6 +13,10 @@ use std::str::FromStr;
 use std::fs;
 
 pub const SYSFS_DIR: &str = "/sys";
+// The platform devices, relative to SYSFS_DIR. The PCI host bridge of a device
+// tree is one of them.
+#[cfg(target_arch = "aarch64")]
+const PLATFORM_DEVICES_PATH: &str = "/devices/platform/";
 #[cfg(any(
     all(target_arch = "powerpc64", target_endian = "little"),
     target_arch = "riscv64",
@@ -67,11 +71,38 @@ pub fn pcipath_from_dev_tree_path(dev_tree_path: &str) -> Result<(&str, pci::Pat
 
 #[cfg(target_arch = "aarch64")]
 pub fn create_pci_root_bus_path(root_complex: &str) -> String {
+    create_pci_root_bus_path_in(SYSFS_DIR, root_complex)
+}
+
+// Looks for the platform device that holds the PCI root bus of `root_complex`
+// in the sysfs tree at `sysfs_root`. This is the host bridge that the kernel
+// found in a device tree. The device has the name of its device tree node,
+// which differs between hypervisors: "4010000000.pcie" on QEMU, "30000000.pci"
+// on Cloud Hypervisor.
+#[cfg(target_arch = "aarch64")]
+fn find_device_tree_pci_root_bus_path(sysfs_root: &str, root_complex: &str) -> Option<String> {
+    let entries = fs::read_dir(format!("{sysfs_root}{PLATFORM_DEVICES_PATH}")).ok()?;
+
+    for entry in entries.flatten() {
+        if let Some(dir_name) = entry.file_name().to_str() {
+            let root_bus_path = format!("{PLATFORM_DEVICES_PATH}{dir_name}/pci0000:{root_complex}");
+            if fs::metadata(format!("{sysfs_root}{root_bus_path}")).is_ok() {
+                return Some(root_bus_path);
+            }
+        }
+    }
+
+    None
+}
+
+// Does the work of create_pci_root_bus_path() in the sysfs tree at `sysfs_root`
+#[cfg(target_arch = "aarch64")]
+fn create_pci_root_bus_path_in(sysfs_root: &str, root_complex: &str) -> String {
     let ret = format!("/devices/platform/4010000000.pcie/pci0000:{root_complex}");
 
     let acpi_root_bus_path = format!("/devices/pci0000:{root_complex}");
-    let mut acpi_sysfs_dir = String::from(SYSFS_DIR);
-    let mut sysfs_dir = String::from(SYSFS_DIR);
+    let mut acpi_sysfs_dir = String::from(sysfs_root);
+    let mut sysfs_dir = String::from(sysfs_root);
     let mut start_root_bus_path = String::from("/devices/platform/");
     let end_root_bus_path = format!("/pci0000:{root_complex}");
 
@@ -79,6 +110,11 @@ pub fn create_pci_root_bus_path(root_complex: &str) -> String {
     acpi_sysfs_dir.push_str(&acpi_root_bus_path);
     if fs::metadata(&acpi_sysfs_dir).is_ok() {
         return acpi_root_bus_path;
+    }
+
+    // check if a host bridge of a device tree holds the pci bus
+    if let Some(root_bus_path) = find_device_tree_pci_root_bus_path(sysfs_root, root_complex) {
+        return root_bus_path;
     }
 
     sysfs_dir.push_str(&start_root_bus_path);
@@ -186,5 +222,106 @@ mod tests {
         assert_eq!(path.len(), 2);
         assert_eq!(path[0].slot(), 0x00);
         assert_eq!(path[1].slot(), 0x02);
+    }
+
+    // Creates a mock /sys with the given directories
+    #[cfg(target_arch = "aarch64")]
+    fn mock_sysfs(dirs: &[&str]) -> tempfile::TempDir {
+        let sysfs = tempfile::tempdir().expect("failed to create tmpdir");
+        for dir in dirs {
+            fs::create_dir_all(sysfs.path().join(dir)).unwrap();
+        }
+        sysfs
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_create_pci_root_bus_path_acpi() {
+        // The root bus from ACPI wins over a host bridge of a device tree
+        let sysfs = mock_sysfs(&[
+            "devices/pci0000:00",
+            "devices/pci0000:20",
+            "devices/platform/4010000000.pcie/pci0000:00",
+        ]);
+        let sysfs = sysfs.path().to_str().unwrap();
+
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs, "00"),
+            "/devices/pci0000:00"
+        );
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs, "20"),
+            "/devices/pci0000:20"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_create_pci_root_bus_path_device_tree_qemu() {
+        let sysfs = mock_sysfs(&[
+            "devices/platform/9000000.pl011",
+            "devices/platform/4010000000.pcie/pci0000:00",
+        ]);
+        let sysfs = sysfs.path().to_str().unwrap();
+
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs, "00"),
+            "/devices/platform/4010000000.pcie/pci0000:00"
+        );
+        // No root bus for this root complex: the ".pcie" device is taken
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs, "20"),
+            "/devices/platform/4010000000.pcie/pci0000:20"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_create_pci_root_bus_path_device_tree_cloud_hypervisor() {
+        // One host bridge for each PCI segment, the first one holds pci0000:00
+        let sysfs = mock_sysfs(&[
+            "devices/platform/9010000.rtc",
+            "devices/platform/30100000.pci/pci0001:00",
+            "devices/platform/30000000.pci/pci0000:00",
+        ]);
+        let sysfs = sysfs.path().to_str().unwrap();
+
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs, "00"),
+            "/devices/platform/30000000.pci/pci0000:00"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_create_pci_root_bus_path_no_root_bus() {
+        let qemu_virt_root_bus = "/devices/platform/4010000000.pcie/pci0000:00";
+
+        // Platform devices, but none of them holds a PCI root bus
+        let sysfs = mock_sysfs(&[
+            "devices/platform/9000000.pl011",
+            "devices/platform/30000000.pci",
+        ]);
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs.path().to_str().unwrap(), "00"),
+            qemu_virt_root_bus
+        );
+
+        // A ".pcie" device is taken even if it holds no root bus
+        let sysfs = mock_sysfs(&[
+            "devices/platform/9000000.pl011",
+            "devices/platform/3f000000.pcie",
+        ]);
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs.path().to_str().unwrap(), "00"),
+            "/devices/platform/3f000000.pcie/pci0000:00"
+        );
+
+        // No platform device at all
+        let sysfs = mock_sysfs(&["devices"]);
+        assert_eq!(
+            create_pci_root_bus_path_in(sysfs.path().to_str().unwrap(), "00"),
+            qemu_virt_root_bus
+        );
     }
 }
