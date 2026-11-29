@@ -454,8 +454,13 @@ covers the Go shim with Delve; check applicability to `runtime-rs` rather than
 assuming it. Use the [project glossary](Glossary.md) for terminology
 rather than inventing names for existing components.
 
-Hand these materials to the user and let them write the report, following the
-bug [template](https://github.com/kata-containers/.github/blob/main/.github/ISSUE_TEMPLATE/bug_report.md).
+If the evidence suggests an isolation breach or other security vulnerability,
+ask the user to follow [SECURITY.md](SECURITY.md#how-to-report), not to open a
+public GitHub issue or pull request for it.
+
+Otherwise, hand these materials to the user and let them write the report,
+following the bug
+[template](https://github.com/kata-containers/.github/blob/main/.github/ISSUE_TEMPLATE/bug_report.md).
 
 ## Pull requests
 
