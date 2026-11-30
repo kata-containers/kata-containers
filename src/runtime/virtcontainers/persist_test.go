@@ -67,6 +67,36 @@ func TestVsockFSConfigPersistence(t *testing.T) {
 	assert.Equal(t, "/custom/kubelet", loaded.KubeletRootDir)
 }
 
+func TestFirecrackerMemoryHotplugConfigPersistence(t *testing.T) {
+	id := t.Name()
+	sandbox := Sandbox{config: &SandboxConfig{
+		HypervisorType: FirecrackerHypervisor,
+		HypervisorConfig: HypervisorConfig{
+			VirtioMem:            true,
+			MemorySize:           512,
+			DefaultMaxMemorySize: 16384,
+		},
+	}}
+	var state persistapi.SandboxState
+	sandbox.dumpConfig(&state)
+	state.SandboxContainer = id
+	store, err := persist.GetDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Destroy(id)
+	if err := store.ToDisk(state, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadSandboxConfig(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.True(t, loaded.HypervisorConfig.VirtioMem)
+	assert.EqualValues(t, 512, loaded.HypervisorConfig.MemorySize)
+	assert.EqualValues(t, 16384, loaded.HypervisorConfig.DefaultMaxMemorySize)
+}
+
 func TestSandboxRestore(t *testing.T) {
 	var err error
 	assert := assert.New(t)

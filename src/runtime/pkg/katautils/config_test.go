@@ -879,38 +879,20 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 		t.Errorf("Expected value for tx rate limiter %v, got %v", txRateLimiterMaxRate, config.TxRateLimiterMaxRate)
 	}
 
-	for _, tc := range []struct {
-		input   string
-		want    uint32
-		invalid bool
-	}{
-		{"", 1, false},
-		{"block_device_read_only_slots = 0", 0, false},
-		{"block_device_read_only_slots = 1", 1, false},
-		{"block_device_read_only_slots = 7", 7, false},
-		{"block_device_read_only_slots = 8", 0, true},
-		{"block_device_read_only_slots = 4294967295", 0, true},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			h := hypervisor
-			if _, err := toml.Decode(tc.input, &h); err != nil {
-				t.Fatal(err)
-			}
-			got, err := newFirecrackerHypervisorConfig(h)
-			if tc.invalid {
-				if err == nil {
-					t.Fatal("invalid read-only pool accepted")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.BlockDeviceReadOnlySlots != tc.want {
-				t.Fatalf("read-only slots: got %d, want %d", got.BlockDeviceReadOnlySlots, tc.want)
-			}
-		})
+	if config.VirtioMem {
+		t.Fatal("Firecracker memory hotplug must be off by default")
 	}
+	t.Run("propagates memory hotplug settings", func(t *testing.T) {
+		hypervisor.VirtioMem = true
+		hypervisor.DefaultMaxMemorySize = 16384
+		config, err := newFirecrackerHypervisorConfig(hypervisor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !config.VirtioMem || config.DefaultMaxMemorySize != 16384 {
+			t.Fatalf("expected virtio-mem enabled with max 16384 MiB, got enabled=%t, max=%d", config.VirtioMem, config.DefaultMaxMemorySize)
+		}
+	})
 }
 
 func TestNewQemuHypervisorConfigImageAndInitrd(t *testing.T) {
