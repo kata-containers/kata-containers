@@ -257,6 +257,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "flaky in CI, KVM_SET_SREGS intermittently fails with EINVAL: https://github.com/kata-containers/kata-containers/issues/14606"]
     fn test_setup_page_tables() {
         test_utils::skip_if_kvm_unaccessable!();
         let kvm = Kvm::new().unwrap();
