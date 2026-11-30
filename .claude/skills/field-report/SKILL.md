@@ -1,6 +1,6 @@
 ---
 name: field-report
-description: Assemble evidence for a Kata Containers failure observed on a production deployment. Use when investigating an incident, reducing a reproducer, checking logs or preparing materials for a bug report — even if the user has not requested an issue. Distinguish incident captures, reproductions and source-only hypotheses, then hand the materials to the user. Use mkdocs-docs when editing documentation under docs/.
+description: Assemble evidence for a Kata Containers failure observed on a production deployment. Use when investigating an incident, reducing a reproducer, checking logs or preparing materials for a bug report — even if the user has not requested an issue. Distinguish incident captures and reproductions, then hand the materials to the user. Use mkdocs-docs when editing documentation under docs/.
 ---
 
 # Production field reports
@@ -19,7 +19,6 @@ For each material claim, label its evidence as one of:
 
 - **Reproduced**: executed and demonstrated the failure.
 - **Observed**: captured during operation.
-- **Inferred**: analysis without verification by execution or capture.
 
 Preserve original evidence before a disruptive reproduction. Keep incident
 captures and later reproduction separate; do not discard useful observations

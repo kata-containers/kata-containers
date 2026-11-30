@@ -44,8 +44,6 @@ For each log or claim, identify its origin:
 - **Reproduced**: the steps were executed and demonstrated the failure.
 - **Observed**: the event was captured during operation; no reproduction is
   claimed.
-- **Inferred**: source analysis or another explanation has not been verified
-  by execution or capture.
 
 For each relevant capture, provide the collection procedure, component or
 source, and a bounded time interval. Refer to the [Developer
