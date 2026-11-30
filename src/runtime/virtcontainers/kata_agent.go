@@ -319,6 +319,12 @@ type kataAgent struct {
 	ctx      context.Context
 	vmSocket interface{}
 
+	// Stop background dials before taking the client lock: a reconnect
+	// holds that lock while it waits for the guest transport.
+	dialOnce   sync.Once
+	dialCtx    context.Context
+	cancelDial context.CancelFunc
+
 	client *kataclient.AgentClient
 
 	// lock protects the client pointer
@@ -1189,10 +1195,39 @@ func (k *kataAgent) stopSandbox(ctx context.Context, sandbox *Sandbox) error {
 
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "stopSandbox", kataAgentTracingTags)
 	defer span.End()
+	k.stopDialing()
 
-	req := &grpc.DestroySandboxRequest{}
+	// A reconnect that passed its last cancellation check may still be
+	// about to disconnect the old client. Let it finish before selecting
+	// the client for the final RPC. Its dial has already been canceled.
+	k.reconnectMu.Lock()
+	k.Lock()
+	client := k.client
+	k.Unlock()
+	k.reconnectMu.Unlock()
+	if client == nil {
+		// Short-lived connections and failed reconnects may leave no client.
+		// Give the final RPC a bounded dial of its own, without publishing
+		// that connection to background callers or delaying host cleanup
+		// by the normal agent dial timeout.
+		const destroyDialBudget = 500 * time.Millisecond
+		dialCtx, cancel := context.WithTimeout(ctx, destroyDialBudget)
+		var err error
+		client, err = kataclient.NewAgentClient(dialCtx, k.state.URL, k.dialTimout)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("dial agent for DestroySandbox: %w", err)
+		}
+		defer client.Close()
+	}
 
-	if _, err := k.sendReq(ctx, req); err != nil {
+	start := time.Now()
+	defer func() {
+		agentRPCDurationsHistogram.WithLabelValues(grpcDestroySandboxRequest).Observe(time.Since(start).Seconds())
+	}()
+	rpcCtx, cancel := k.getReqContext(ctx, grpcDestroySandboxRequest)
+	defer cancel()
+	if _, err := client.AgentServiceClient.DestroySandbox(rpcCtx, &grpc.DestroySandboxRequest{}); err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
 			return grpcStatus.Errorf(codes.DeadlineExceeded, "DestroySandboxRequest timed out")
 		}
@@ -2608,33 +2643,54 @@ func (k *kataAgent) statsContainer(ctx context.Context, sandbox *Sandbox, c Cont
 	return containerStats, nil
 }
 
+func (k *kataAgent) dialingContext() context.Context {
+	k.dialOnce.Do(func() {
+		parent := k.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		k.dialCtx, k.cancelDial = context.WithCancel(parent)
+	})
+	return k.dialCtx
+}
+
+func (k *kataAgent) stopDialing() {
+	k.dialingContext()
+	k.cancelDial()
+}
+
 func (k *kataAgent) connect(ctx context.Context) error {
 	if k.stopped.Load() {
 		return errors.New("Agent stopped")
 	}
-	if k.dead {
-		return errors.New("Dead agent")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	// lockless quick pass
-	if k.client != nil {
-		return nil
+	dialCtx := k.dialingContext()
+	if err := dialCtx.Err(); err != nil {
+		return err
 	}
 
 	span, _ := katatrace.Trace(ctx, k.Logger(), "connect", kataAgentTracingTags)
 	defer span.End()
 
-	// This is for the first connection only, to prevent race
 	k.Lock()
 	defer k.Unlock()
 	if k.stopped.Load() {
 		return errors.New("Agent stopped")
+	}
+	if err := dialCtx.Err(); err != nil {
+		return err
+	}
+	if k.dead {
+		return errors.New("Dead agent")
 	}
 	if k.client != nil {
 		return nil
 	}
 
 	k.Logger().WithField("url", k.state.URL).Info("New client")
-	client, err := kataclient.NewAgentClient(k.ctx, k.state.URL, k.dialTimout)
+	client, err := kataclient.NewAgentClient(dialCtx, k.state.URL, k.dialTimout)
 	if err != nil {
 		k.dead.Store(true)
 		return err
@@ -2665,10 +2721,24 @@ func (k *kataAgent) reconnectAtGen(ctx context.Context, failedGen uint64) error 
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "reconnect", kataAgentTracingTags)
 	defer span.End()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dialCtx := k.dialingContext()
+	if err := dialCtx.Err(); err != nil {
+		return err
+	}
+
 	k.reconnectMu.Lock()
 	defer k.reconnectMu.Unlock()
 	if k.stopped.Load() {
 		return errors.New("Agent stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := dialCtx.Err(); err != nil {
+		return err
 	}
 
 	if k.clientGen.Load() > failedGen {
