@@ -13,6 +13,7 @@ use awaitgroup::{WaitGroup, Worker as WaitGroupWorker};
 use common::types::{ContainerProcess, ProcessExitStatus, ProcessStateInfo, ProcessStatus, PID};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
+use tracing::{info_span, Instrument, Span};
 
 use super::container::Container;
 use super::io::{BinaryLogger, ContainerIo, PassfdIo, ShimIo};
@@ -100,6 +101,20 @@ fn is_binary_stdio(value: &str) -> bool {
 }
 
 impl Process {
+    fn wait_span(&self) -> Span {
+        let request = Span::current();
+        if request.is_none() {
+            return Span::none();
+        }
+        // The wait outlives the request that spawns it, so it follows from the
+        // request rather than keeping it open as a parent.
+        let span = info_span!(parent: None, "agent.process.wait",
+            container_id = %self.process.container_id(),
+            exec_id = %self.process.exec_id());
+        span.follows_from(request);
+        span
+    }
+
     pub fn new(
         process: &ContainerProcess,
         pid: u32,
@@ -196,12 +211,13 @@ impl Process {
     ) -> Result<()> {
         let logger = self.logger.clone();
         info!(logger, "start passfd io wait");
+        let wait_span = self.wait_span();
         let process = self.process.clone();
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
 
-        tokio::spawn(async move {
+        let wait_task = async move {
             let req = agent::WaitProcessRequest {
                 process_id: process.clone().into(),
             };
@@ -248,7 +264,8 @@ impl Process {
 
             drop(exit_notifier);
             info!(logger, "end passfd io wait thread");
-        });
+        };
+        tokio::spawn(wait_task.instrument(wait_span));
         Ok(())
     }
 
@@ -373,12 +390,13 @@ impl Process {
     ) -> Result<()> {
         let logger = self.logger.clone();
         info!(logger, "start run io wait");
+        let wait_span = self.wait_span();
         let process = self.process.clone();
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
 
-        tokio::spawn(async move {
+        let wait_task = async move {
             // wait on all of the container's io stream terminated
             info!(logger, "begin wait group io");
             wg.wait().await;
@@ -434,7 +452,8 @@ impl Process {
 
             drop(exit_notifier);
             info!(logger, "end io wait thread");
-        });
+        };
+        tokio::spawn(wait_task.instrument(wait_span));
         Ok(())
     }
 
