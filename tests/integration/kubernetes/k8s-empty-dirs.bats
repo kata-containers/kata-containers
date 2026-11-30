@@ -21,7 +21,7 @@ assert_equal() {
 
 setup() {
 	pod_name="sharevol-kata"
-	pod_logs_file=""
+	pod_logs_dir=""
 	setup_common || die "setup_common failed"
 
 	policy_settings_dir="$(create_tmp_policy_settings_dir "${pod_config_dir}")"
@@ -83,13 +83,17 @@ setup() {
 	cmd="kubectl get pods ${pod_name} | grep Completed"
 	waitForProcess "${wait_time}" "${sleep_time}" "${cmd}"
 
-	pod_logs_file="$(mktemp)"
+	pod_logs_dir="$(mktemp -d)"
 	for container in mounttest-container mounttest-container-2; do
+		pod_logs_file="${pod_logs_dir}/${container}"
 		bats_unbuffered_info "Getting logs for $container"
 		kubectl logs "$pod_name" "$container" > "$pod_logs_file"
 		logs=$(cat $pod_logs_file)
 		bats_unbuffered_info "Logs: $logs"
+	done
 
+	for container in mounttest-container mounttest-container-2; do
+		pod_logs_file="${pod_logs_dir}/${container}"
 		# Check owner UID of file
 		uid=$(cat $pod_logs_file | grep 'owner UID of' | sed 's/.*:\s//')
 		assert_equal "1001" "$uid"
@@ -111,7 +115,7 @@ setup() {
 }
 
 teardown() {
-	[ ! -f "$pod_logs_file" ] || rm -f "$pod_logs_file"
+	[ ! -d "$pod_logs_dir" ] || rm -rf "$pod_logs_dir"
 	[[ -n "${pod_config_dir:-}" ]] && rm -f "${pod_config_dir}/pod-empty-dir-fsgroup.yaml"
 
 	delete_tmp_policy_settings_dir "${policy_settings_dir}"
