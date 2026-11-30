@@ -65,6 +65,7 @@ setup() {
 	local pod_yaml
 	local pod_yaml_in
 	local uid
+	local wait_failed=0
 
 	# This is a reproducer of k8s e2e "[sig-storage] EmptyDir volumes when FSGroup is specified [LinuxOnly] [NodeFeature:FSGroup] new files should be created with FSGroup ownership when container is non-root" test
 	pod_yaml_in="${pod_config_dir}/pod-empty-dir-fsgroup.yaml.in"
@@ -81,16 +82,17 @@ setup() {
 	# Try to avoid timeout by prefetching the image.
 	kubectl create -f "${pod_yaml}"
 	cmd="kubectl get pods ${pod_name} | grep Completed"
-	waitForProcess "${wait_time}" "${sleep_time}" "${cmd}"
+	waitForProcess "${wait_time}" "${sleep_time}" "${cmd}" || wait_failed=1
 
 	pod_logs_dir="$(mktemp -d)"
 	for container in mounttest-container mounttest-container-2; do
 		pod_logs_file="${pod_logs_dir}/${container}"
 		bats_unbuffered_info "Getting logs for $container"
-		kubectl logs "$pod_name" "$container" > "$pod_logs_file"
+		kubectl logs "$pod_name" "$container" > "$pod_logs_file" 2>&1 || true
 		logs=$(cat $pod_logs_file)
 		bats_unbuffered_info "Logs: $logs"
 	done
+	[ "${wait_failed}" -eq 0 ]
 
 	for container in mounttest-container mounttest-container-2; do
 		pod_logs_file="${pod_logs_dir}/${container}"
