@@ -56,52 +56,13 @@ func (dv *directVolume) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 		utils.DirectVolumeName: req.GetName(),
 	}
 
-	// kind selects the capacity pool that this volume is accounted
-	// against. It must be propagated so that the same pool is used by
-	// CreateVolume capacity accounting, the persisted volume state,
-	// GetCapacity and later NodeStage/NodePublish calls (#14151, gap 3).
-	kind := ""
-
-	for key, value := range req.GetParameters() {
-		switch strings.ToLower(key) {
-		case utils.KataContainersDirectVolumeType:
-			if value == utils.DirectVolumeTypeName || value == utils.SpdkVolumeTypeName {
-				volumeCtx[utils.IsDirectVolume] = "True"
-				volumeCtx[utils.KataContainersDirectVolumeType] = value
-			}
-		case utils.KataContainersDirectFsType:
-			volumeCtx[utils.KataContainersDirectFsType] = value
-		case utils.StorageKind:
-			kind = value
-			volumeCtx[utils.StorageKind] = value
-		default:
-			continue
-		}
-	}
-	if volumeCtx[utils.IsDirectVolume] != "True" {
-		return nil, status.Errorf(codes.InvalidArgument, "parameter %s must be %q or %q",
-			utils.KataContainersDirectVolumeType, utils.DirectVolumeTypeName, utils.SpdkVolumeTypeName)
+	kind, err := parseCreateVolumeParameters(req.GetParameters(), volumeCtx)
+	if err != nil {
+		return nil, err
 	}
 
-	// When capacity tracking is configured, the pool must be known:
-	// GetCapacity picks the pool from the same parameter, and an
-	// unknown or missing pool has no meaningful capacity. Missing or
-	// unknown kinds are therefore rejected instead of silently picking
-	// an arbitrary pool: Go map iteration order is random, so a
-	// fallback would make pool accounting nondeterministic and
-	// inconsistent with what GetCapacity advertises, causing
-	// mis-scheduling. The validation is symmetric: with tracking
-	// enabled, "kind" is required; with tracking disabled, passing
-	// "kind" is rejected. Deterministic failure beats lucky success.
-	if dv.config.Capacity.Enabled() {
-		if kind == "" {
-			return nil, status.Errorf(codes.InvalidArgument, "capacity tracking is enabled, storage class parameter %q must select a capacity pool", utils.StorageKind)
-		}
-		if _, ok := dv.config.Capacity[kind]; !ok {
-			return nil, status.Errorf(codes.InvalidArgument, "unknown capacity pool %q, configured pools: %v", kind, dv.config.Capacity.Kinds())
-		}
-	} else if kind != "" {
-		return nil, status.Errorf(codes.InvalidArgument, "capacity tracking is disabled, specifying %q parameter is invalid", utils.StorageKind)
+	if err := dv.validateCapacityPool(kind); err != nil {
+		return nil, err
 	}
 
 	contentSrc := req.GetVolumeContentSource()
@@ -152,7 +113,6 @@ func (dv *directVolume) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	volumeID := uuid.NewUUID().String()
 
 	var vol *state.Volume
-	var err error
 	if volumeCtx[utils.KataContainersDirectVolumeType] == utils.SpdkVolumeTypeName {
 		vol, err = dv.createSPDKVolume(volumeID, req.GetName(), capacity, kind)
 		if err != nil {
@@ -213,6 +173,78 @@ func (dv *directVolume) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 			AccessibleTopology: topologies,
 		},
 	}, nil
+}
+
+// validateCapacityPool checks the pool selected by the "kind" parameter
+// against the capacity tracking configuration. It must be called with
+// dv.mutex held.
+//
+// With tracking enabled, the pool must be present and known: GetCapacity
+// picks the pool from the same parameter, and an unknown or missing pool
+// has no meaningful capacity. There is deliberately no fallback to
+// picking "some pool with room": Go map iteration order is random, so a
+// fallback would make pool accounting nondeterministic and inconsistent
+// with what GetCapacity advertises, causing mis-scheduling. The
+// validation is symmetric: with tracking enabled, "kind" is required;
+// with tracking disabled, passing "kind" is rejected.
+//
+// Error codes: a request that is malformed independent of the node (kind
+// missing where one is required, tracking disabled but a kind given) is
+// InvalidArgument — retrying on another node cannot help. A kind that is
+// well-formed but not configured *on this node* is ResourceExhausted:
+// with per-node pools that is a normal outcome of the scheduler placing
+// the claim on a node without that pool, and the deployed
+// external-provisioner v3.6.0 only retries placement (ProvisioningReschedule
+// in checkError, pkg/controller/controller.go) for ResourceExhausted —
+// anything else finishes the claim on the node it was placed on.
+func (dv *directVolume) validateCapacityPool(kind string) error {
+	if !dv.config.Capacity.Enabled() {
+		if kind != "" {
+			return status.Errorf(codes.InvalidArgument, "capacity tracking is disabled, specifying %q parameter is invalid", utils.StorageKind)
+		}
+		return nil
+	}
+
+	if kind == "" {
+		return status.Errorf(codes.InvalidArgument, "capacity tracking is enabled, storage class parameter %q must select a capacity pool", utils.StorageKind)
+	}
+	if _, ok := dv.config.Capacity[kind]; !ok {
+		return status.Errorf(codes.ResourceExhausted,
+			"capacity pool %q is not configured on node %q, configured pools: %v",
+			kind, dv.config.NodeID, dv.config.Capacity.Kinds())
+	}
+	return nil
+}
+
+// parseCreateVolumeParameters copies the volume-context-relevant entries
+// of the CreateVolume parameters into volumeCtx and returns the capacity
+// pool selected via the "kind" parameter ("" when absent). Only the three
+// known keys are honored; unknown keys are ignored so that the storage
+// class can carry parameters consumed by other components.
+func parseCreateVolumeParameters(params map[string]string, volumeCtx map[string]string) (kind string, err error) {
+	for key, value := range params {
+		switch strings.ToLower(key) {
+		case utils.KataContainersDirectVolumeType:
+			if value == utils.DirectVolumeTypeName || value == utils.SpdkVolumeTypeName {
+				volumeCtx[utils.IsDirectVolume] = "True"
+				volumeCtx[utils.KataContainersDirectVolumeType] = value
+			}
+		case utils.KataContainersDirectFsType:
+			volumeCtx[utils.KataContainersDirectFsType] = value
+		case utils.StorageKind:
+			kind = value
+			volumeCtx[utils.StorageKind] = value
+		default:
+			continue
+		}
+	}
+
+	if volumeCtx[utils.IsDirectVolume] != "True" {
+		return "", status.Errorf(codes.InvalidArgument, "parameter %s must be %q or %q",
+			utils.KataContainersDirectVolumeType, utils.DirectVolumeTypeName, utils.SpdkVolumeTypeName)
+	}
+
+	return kind, nil
 }
 
 func (dv *directVolume) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {

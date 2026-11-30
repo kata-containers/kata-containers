@@ -186,10 +186,16 @@ func TestCreateVolumeKindParameterRequiredWithCapacity(t *testing.T) {
 	_, err := dv.CreateVolume(context.TODO(), createVolumeReq("no-kind", 1*giB, directvolParams("")))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "capacity pool")
+	// A malformed request that no retry can fix stays InvalidArgument.
+	require.Equal(t, "Code:InvalidArgument", status.Convert(err).Code().String())
 
+	// A well-formed kind that is simply not configured on this node is
+	// ResourceExhausted: external-provisioner v3.6.0 only retries claim
+	// placement for that code (checkError, ProvisioningReschedule).
 	_, err = dv.CreateVolume(context.TODO(), createVolumeReq("bad-kind", 1*giB, directvolParams("unknown")))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "unknown capacity pool")
+	require.Contains(t, err.Error(), "is not configured on node")
+	require.Equal(t, "Code:ResourceExhausted", status.Convert(err).Code().String())
 
 	// A valid kind is accepted, propagated and persisted.
 	resp, err := dv.CreateVolume(context.TODO(), createVolumeReq("good-kind", 1*giB, directvolParams("fast")))
