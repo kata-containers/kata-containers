@@ -20,9 +20,9 @@ import (
 
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
-	deviceManager "github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
+	deviceManager "github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
 	exp "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/experimental"
 	persistapi "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/api"
@@ -779,7 +779,8 @@ func TestCalculateSandboxMem(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sandbox.config.Containers = tt.containers
-			mem, needSwap, swap := sandbox.calculateSandboxMemory()
+			mem, needSwap, swap, err := sandbox.calculateSandboxMemory(false)
+			assert.NoError(t, err)
 			assert.Equal(t, mem, tt.want)
 			assert.Equal(t, needSwap, false)
 			assert.Equal(t, swap, int64(0))
@@ -854,7 +855,8 @@ func TestCalculateSandboxMemHandlesNegativeLimits(t *testing.T) {
 	container.Resources.Memory = &specs.LinuxMemory{Limit: &limit}
 
 	sandbox.config.Containers = []ContainerConfig{container}
-	mem, needSwap, swap := sandbox.calculateSandboxMemory()
+	mem, needSwap, swap, err := sandbox.calculateSandboxMemory(false)
+	assert.NoError(t, err)
 	assert.Equal(t, mem, uint64(0))
 	assert.Equal(t, needSwap, false)
 	assert.Equal(t, swap, int64(0))

@@ -13,8 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +90,7 @@ const (
 
 // Specify the minimum version of firecracker supported
 var fcMinSupportedVersion = semver.MustParse("0.21.1")
+var fcMinMemoryHotplugVersion = semver.MustParse("1.17.0")
 
 var fcKernelParams = []Param{
 	// The boot source is the first partition of the first block device added
@@ -161,9 +160,10 @@ type firecracker struct {
 	gid              string
 	fcConfigPath     string
 
-	info   FirecrackerInfo
-	config HypervisorConfig
-	state  firecrackerState
+	info          FirecrackerInfo
+	config        HypervisorConfig
+	state         firecrackerState
+	memoryHotplug fcMemoryHotplug
 
 	jailed bool //Set to true if jailer is enabled
 
@@ -266,21 +266,10 @@ func (fc *firecracker) newFireClient(ctx context.Context) *client.FirecrackerAPI
 	defer span.End()
 	httpClient := client.NewHTTPClient(strfmt.NewFormats())
 
-	socketTransport := &http.Transport{
-		DialContext: func(ctx context.Context, network, path string) (net.Conn, error) {
-			addr, err := net.ResolveUnixAddr("unix", fc.socketPath)
-			if err != nil {
-				return nil, err
-			}
-
-			return net.DialUnix("unix", nil, addr)
-		},
-	}
-
 	transport := httptransport.New(client.DefaultHost, client.DefaultBasePath, client.DefaultSchemes)
 	transport.SetLogger(fc.Logger())
 	transport.SetDebug(fc.Logger().Logger.Level == logrus.DebugLevel)
-	transport.Transport = socketTransport
+	transport.Transport = fc.socketTransport()
 	httpClient.SetTransport(transport)
 
 	return httpClient
@@ -332,6 +321,9 @@ func (fc *firecracker) checkVersion(version string) error {
 		return fmt.Errorf("Malformed firecracker version: %v", err)
 	}
 
+	if fc.config.VirtioMem && v.LT(fcMinMemoryHotplugVersion) {
+		return fmt.Errorf("Firecracker sandbox %q memory-hotplug version check: have %s, require %s or later", fc.id, v, fcMinMemoryHotplugVersion)
+	}
 	if v.LT(fcMinSupportedVersion) {
 		return fmt.Errorf("version %v is not supported. Minimum supported version of firecracker is %v", v.String(), fcMinSupportedVersion.String())
 	}
@@ -469,6 +461,9 @@ func (fc *firecracker) updateJailedFirecrackerPID() error {
 // and leaves it ready for RestoreVM. It must not reuse StartVM: that method
 // starts Firecracker with --config-file, which boots the guest.
 func (fc *firecracker) StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) (err error) {
+	if fc.config.VirtioMem {
+		return fc.memoryHotplugSnapshotError()
+	}
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "StartVMForRestore", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -910,6 +905,16 @@ func (fc *firecracker) fcSetVMBaseConfig(ctx context.Context, mem int64, vcpus i
 		cfg.CPUTemplate = &template
 	}
 
+	if fc.config.VirtioMem {
+		if mem <= 0 || uint64(mem) > uint64(^uint32(0)) {
+			return fmt.Errorf("Firecracker sandbox %q memory-hotplug configuration: invalid boot memory %d MiB", fc.id, mem)
+		}
+		region, err := fc.memoryHotplugRegion(uint32(mem))
+		if err != nil {
+			return err
+		}
+		fc.fcConfig.MemoryHotplug = &models.MemoryHotplugConfig{TotalSizeMiB: region}
+	}
 	fc.fcConfig.MachineConfig = cfg
 	return nil
 }
@@ -1001,10 +1006,15 @@ func (fc *firecracker) fcListenToFifo(fifoName string, consumer fifoConsumer) (s
 	return jailedFifoPath, nil
 }
 
-func (fc *firecracker) fcInitConfiguration(ctx context.Context) error {
+func (fc *firecracker) fcInitConfiguration(ctx context.Context) (err error) {
+	if err := fc.fcSetVMBaseConfig(ctx, int64(fc.config.MemorySize),
+		int64(fc.config.NumVCPUs()), false, fc.config.CPUTemplate); err != nil {
+		return err
+	}
+
 	// Firecracker API socket(firecracker.socket) is automatically created
 	// under /run dir.
-	err := os.MkdirAll(filepath.Join(fc.jailerRoot, "run"), DirMode)
+	err = os.MkdirAll(filepath.Join(fc.jailerRoot, "run"), DirMode)
 	if err != nil {
 		return err
 	}
@@ -1021,11 +1031,6 @@ func (fc *firecracker) fcInitConfiguration(ctx context.Context) error {
 		if err := fc.fcRemountJailerRootWithExec(); err != nil {
 			return err
 		}
-	}
-
-	if err := fc.fcSetVMBaseConfig(ctx, int64(fc.config.MemorySize),
-		int64(fc.config.NumVCPUs()), false, fc.config.CPUTemplate); err != nil {
-		return err
 	}
 
 	kernelPath, err := fc.config.KernelAssetPath()
@@ -1098,6 +1103,9 @@ func (fc *firecracker) fcInitConfiguration(ctx context.Context) error {
 // In the context of firecracker, this will start the hypervisor,
 // for configuration, but not yet start the actual virtual machine
 func (fc *firecracker) StartVM(ctx context.Context, timeout int) error {
+	if fc.config.VirtioMem && (fc.config.BootFromTemplate || fc.config.BootToBeTemplate) {
+		return fc.memoryHotplugSnapshotError()
+	}
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "StartVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -1135,7 +1143,16 @@ func (fc *firecracker) StartVM(ctx context.Context, timeout int) error {
 
 	err = fc.fcInit(ctx, fcTimeout)
 	if err != nil {
+		if fc.config.VirtioMem {
+			return fmt.Errorf("Firecracker sandbox %q (version %q) startup for memory-hotplug: %w", fc.id, fc.info.Version, err)
+		}
 		return err
+	}
+	if fc.config.VirtioMem {
+		err = fc.checkMemoryHotplug(ctx)
+		if err != nil {
+			return fmt.Errorf("Firecracker sandbox %q (version %s) startup memory-hotplug capability check: require Firecracker %s or later with usable /hotplug/memory: %w", fc.id, fc.info.Version, fcMinMemoryHotplugVersion, err)
+		}
 	}
 
 	// make sure 'others' don't have access to this socket
@@ -1326,6 +1343,9 @@ func (fc *firecracker) fcPrepareSnapshotFile(hostPath string, sizeBytes int64) e
 // (PauseVM) when this is called, as Firecracker refuses to snapshot a running
 // microVM.
 func (fc *firecracker) SaveVM() error {
+	if fc.config.VirtioMem {
+		return fc.memoryHotplugSnapshotError()
+	}
 	span, _ := katatrace.Trace(context.Background(), fc.Logger(), "SaveVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -1434,6 +1454,9 @@ func closeRestoreNetworkFds(fds []*os.File) error {
 // normal guest boot. Paths are resolved with the same jailed-path mapping as
 // SaveVM, so snapshot files staged into a target jail are visible to the API.
 func (fc *firecracker) RestoreVM(ctx context.Context, resume bool) error {
+	if fc.config.VirtioMem {
+		return fc.memoryHotplugSnapshotError()
+	}
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "RestoreVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -1774,14 +1797,6 @@ func (fc *firecracker) HypervisorConfig() HypervisorConfig {
 	return fc.config
 }
 
-func (fc *firecracker) GetTotalMemoryMB(ctx context.Context) uint32 {
-	return fc.config.MemorySize
-}
-
-func (fc *firecracker) ResizeMemory(ctx context.Context, reqMemMB uint32, memoryBlockSizeMB uint32, probe bool) (uint32, MemoryDevice, error) {
-	return 0, MemoryDevice{}, nil
-}
-
 func (fc *firecracker) ResizeVCPUs(ctx context.Context, reqVCPUs uint32) (currentVCPUs uint32, newVCPUs uint32, err error) {
 	return 0, 0, nil
 }
@@ -1857,6 +1872,8 @@ func (fc *firecracker) Save() (s hv.HypervisorState) {
 
 func (fc *firecracker) Load(s hv.HypervisorState) {
 	fc.info.PID = s.Pid
+	fc.memoryHotplug.plugged.Store(0)
+	fc.memoryHotplug.reload.Store(s.Pid != 0)
 }
 
 func (fc *firecracker) Check() error {

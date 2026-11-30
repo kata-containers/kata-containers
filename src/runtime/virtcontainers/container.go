@@ -1650,6 +1650,12 @@ func (c *Container) start(ctx context.Context) error {
 		return err
 	}
 
+	if c.sandbox.firecrackerMemoryHotplugEnabled() {
+		if err := c.sandbox.updateResourcesIncluding(ctx, c, nil); err != nil {
+			return err
+		}
+	}
+
 	if err := c.sandbox.agent.startContainer(ctx, c.sandbox, c); err != nil {
 		c.Logger().WithError(err).Error("Failed to start container")
 
@@ -1885,16 +1891,32 @@ func (c *Container) update(ctx context.Context, resources specs.LinuxResources) 
 		}
 	}
 
-	if c.config.Resources.Memory == nil {
-		c.config.Resources.Memory = &specs.LinuxMemory{}
-	}
-
-	if mem := resources.Memory; mem != nil && mem.Limit != nil {
-		c.config.Resources.Memory.Limit = mem.Limit
-	}
-
-	if err := c.sandbox.updateResources(ctx); err != nil {
-		return err
+	mem := resources.Memory
+	var configured *ContainerConfig
+	if c.sandbox.firecrackerMemoryHotplugEnabled() && mem != nil && mem.Limit != nil {
+		// c.config can point into an older backing array after another Create.
+		for i := range c.sandbox.config.Containers {
+			if cfg := &c.sandbox.config.Containers[i]; cfg.ID == c.id {
+				configured = cfg
+				break
+			}
+		}
+		if configured == nil {
+			return fmt.Errorf("missing resource configuration for container %q", c.id)
+		}
+		if err := c.sandbox.updateResourcesIncluding(ctx, c, mem.Limit); err != nil {
+			return err
+		}
+	} else {
+		if c.config.Resources.Memory == nil {
+			c.config.Resources.Memory = &specs.LinuxMemory{}
+		}
+		if mem != nil && mem.Limit != nil {
+			c.config.Resources.Memory.Limit = mem.Limit
+		}
+		if err := c.sandbox.updateResources(ctx); err != nil {
+			return err
+		}
 	}
 
 	// Cpus/Mems in cgroup cpuset are host-relative; clear Cpus since vCPU
@@ -1910,7 +1932,25 @@ func (c *Container) update(ctx context.Context, resources specs.LinuxResources) 
 		}
 	}
 
-	return c.sandbox.agent.updateContainer(ctx, c.sandbox, *c, resources)
+	if err := c.sandbox.agent.updateContainer(ctx, c.sandbox, *c, resources); err != nil {
+		return err
+	}
+	if configured != nil {
+		// Only publish an accepted limit. Memory already plugged into the VM
+		// stays available even when the guest rejects a limit change.
+		c.sandbox.persistLock.Lock()
+		var memory specs.LinuxMemory
+		if configured.Resources.Memory != nil {
+			memory = *configured.Resources.Memory
+		}
+		memory.Limit = mem.Limit
+		configured.Resources.Memory = &memory
+		if c.config.ID == c.id {
+			c.config.Resources.Memory = &memory
+		}
+		c.sandbox.persistLock.Unlock()
+	}
+	return nil
 }
 
 func (c *Container) pause(ctx context.Context) error {

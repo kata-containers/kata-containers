@@ -747,7 +747,7 @@ func TestValidateBlockDeviceSectorSizes(t *testing.T) {
 func TestFirecrackerConfigurationTemplate(t *testing.T) {
 	const kernelParams = "console=ttyS0 agent.log_vport=1025"
 
-	templatePath := filepath.Join("..", "..", "..", "config", "configuration-fc.toml.in")
+	templatePath := filepath.Join("..", "..", "config", "configuration-fc.toml.in")
 	templateData, err := os.ReadFile(templatePath)
 	if err != nil {
 		t.Fatal(err)
@@ -889,8 +889,9 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !config.VirtioMem || config.DefaultMaxMemorySize != 16384 {
-			t.Fatalf("expected virtio-mem enabled with max 16384 MiB, got enabled=%t, max=%d", config.VirtioMem, config.DefaultMaxMemorySize)
+		wantMax := min(hypervisor.DefaultMaxMemorySize, memory.TotalMemory()>>20)
+		if !config.VirtioMem || config.DefaultMaxMemorySize != wantMax {
+			t.Fatalf("expected virtio-mem enabled with max %d MiB, got enabled=%t, max=%d", wantMax, config.VirtioMem, config.DefaultMaxMemorySize)
 		}
 	})
 }

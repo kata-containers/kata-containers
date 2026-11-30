@@ -58,6 +58,15 @@ func createSandboxFromConfig(ctx context.Context, sandboxConfig SandboxConfig, f
 	span, ctx := katatrace.Trace(ctx, virtLog, "createSandboxFromConfig", apiTracingTags)
 	defer span.End()
 
+	if sandboxConfig.HypervisorType == FirecrackerHypervisor && sandboxConfig.HypervisorConfig.VirtioMem {
+		if sandboxConfig.RestoreConfig != nil {
+			return nil, fmt.Errorf("Firecracker sandbox %q: snapshot is not supported with virtio-mem enabled", sandboxConfig.ID)
+		}
+		if sandboxConfig.StaticResourceMgmt {
+			return nil, fmt.Errorf("Firecracker sandbox %q: virtio-mem requires static_sandbox_resource_mgmt = false", sandboxConfig.ID)
+		}
+	}
+
 	// Create the sandbox.
 	s, err := createSandbox(ctx, sandboxConfig, factory)
 	if err != nil {

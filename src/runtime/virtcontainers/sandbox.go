@@ -2366,10 +2366,12 @@ func (s *Sandbox) StartContainer(ctx context.Context, containerID string) (VCCon
 
 	s.Logger().WithField("container", containerID).Info("Container is started")
 
-	// Update sandbox resources in case a stopped container
-	// is started
-	if err = s.updateResources(ctx); err != nil {
-		return nil, err
+	// Firecracker virtio-mem sizes the sandbox before starting the guest process.
+	// Other backends retain the post-start update for restarted containers.
+	if !s.firecrackerMemoryHotplugEnabled() {
+		if err = s.updateResources(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	if err = s.checkVCPUsPinning(ctx); err != nil {
@@ -3146,13 +3148,19 @@ func (s *Sandbox) hotplugVfioNetworkDevice(ctx context.Context, ep *VfioEndpoint
 	return nil
 }
 
-// updateResources will:
-// - calculate the resources required for the virtual machine, and adjust the virtual machine
-// sizing accordingly. For a given sandbox, it will calculate the number of vCPUs required based
-// on the sum of container requests, plus default CPUs for the VM. Similar is done for memory.
-// If changes in memory or CPU are made, the VM will be updated and the agent will online the
-// applicable CPU and memory.
+func (s *Sandbox) firecrackerMemoryHotplugEnabled() bool {
+	return s.config != nil && s.config.HypervisorType == FirecrackerHypervisor && s.hypervisor != nil && s.hypervisor.HypervisorConfig().VirtioMem
+}
+
+// updateResources resizes the VM for its configured containers and asks the
+// guest agent to online any added CPU and memory.
 func (s *Sandbox) updateResources(ctx context.Context) error {
+	return s.updateResourcesIncluding(ctx, nil, nil)
+}
+
+// Include a stopped container before starting it, or size against a proposed
+// limit without publishing it before the guest accepts the update.
+func (s *Sandbox) updateResourcesIncluding(ctx context.Context, target *Container, limit *int64) error {
 	if s == nil {
 		return errors.New("sandbox is nil")
 	}
@@ -3166,19 +3174,32 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 		return nil
 	}
 
-	sandboxVCPUs, err := s.calculateSandboxCPUs()
+	sandboxVCPUs, err := s.calculateSandboxCPUsIncluding(target)
 	if err != nil {
 		return err
 	}
 	// Add default vcpus for sandbox
 	sandboxVCPUs += s.hypervisor.HypervisorConfig().NumVCPUsF
 
-	sandboxMemoryByte, sandboxneedPodSwap, sandboxSwapByte := s.calculateSandboxMemory()
+	hconfig := s.hypervisor.HypervisorConfig()
+	fcMemoryHotplug := s.config.HypervisorType == FirecrackerHypervisor && hconfig.VirtioMem
+	sandboxMemoryByte, sandboxneedPodSwap, sandboxSwapByte, err := s.calculateSandboxMemoryIncluding(fcMemoryHotplug, target, limit)
+	if err != nil {
+		return err
+	}
 
 	// Add default / rsvd memory for sandbox.
-	hypervisorMemoryByteI64 := int64(s.hypervisor.HypervisorConfig().MemorySize) << utils.MibToBytesShift
+	hypervisorMemoryByteI64 := int64(hconfig.MemorySize) << utils.MibToBytesShift
 	hypervisorMemoryByte := uint64(hypervisorMemoryByteI64)
+	const bytesPerMiB = uint64(1) << utils.MibToBytesShift
+	if fcMemoryHotplug && sandboxMemoryByte > uint64(math.MaxUint32)*bytesPerMiB-hypervisorMemoryByte {
+		return fmt.Errorf("sandbox %q Firecracker memory target exceeds the range of MiB sizes", s.id)
+	}
 	sandboxMemoryByte += hypervisorMemoryByte
+	finalMemoryMB := uint32(sandboxMemoryByte >> utils.MibToBytesShift)
+	if fcMemoryHotplug && sandboxMemoryByte%bytesPerMiB != 0 {
+		finalMemoryMB++
+	}
 	if sandboxneedPodSwap {
 		sandboxSwapByte += hypervisorMemoryByteI64
 	}
@@ -3209,6 +3230,34 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 	}
 	s.Logger().Debugf("Sandbox CPUs: %d", newCPUs)
 
+	if fcMemoryHotplug {
+		// Firecracker validates the final target against its device region. Do
+		// not clamp it through the generic loop: at the cap it cannot progress.
+		if err := s.updateMemory(ctx, finalMemoryMB); err != nil {
+			return err
+		}
+	} else if err := s.updateMemoryInBatches(ctx, finalMemoryMB); err != nil {
+		return err
+	}
+
+	tmpfsMounts, err := s.prepareEphemeralMounts(finalMemoryMB)
+	if err != nil {
+		return err
+	}
+	if err := s.agent.updateEphemeralMounts(ctx, tmpfsMounts); err != nil {
+		// upgrade path: if runtime is newer version, but agent is old
+		// then ignore errUnimplemented
+		if grpcStatus.Convert(err).Code() == codes.Unimplemented {
+			s.Logger().Warnf("agent does not support updateMounts")
+			return nil
+		}
+		return err
+	}
+
+	return nil
+}
+
+func (s *Sandbox) updateMemoryInBatches(ctx context.Context, finalMemoryMB uint32) error {
 	// Update Memory --
 	// If we're using ACPI hotplug for memory, there's a limitation on the amount of memory which can be hotplugged at a single time.
 	// We must have enough free memory in the guest kernel to cover 64bytes per (4KiB) page of memory added for mem_map.
@@ -3219,9 +3268,7 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 	//
 	// If virtio-mem is being used, there isn't such a limitation - we can hotplug the maximum allowed memory at a single time.
 	//
-	newMemoryMB := uint32(sandboxMemoryByte >> utils.MibToBytesShift)
-	finalMemoryMB := newMemoryMB
-
+	var newMemoryMB uint32
 	hconfig := s.hypervisor.HypervisorConfig()
 
 	for {
@@ -3251,25 +3298,9 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 		}
 
 		if newMemoryMB == finalMemoryMB {
-			break
-		}
-	}
-
-	tmpfsMounts, err := s.prepareEphemeralMounts(finalMemoryMB)
-	if err != nil {
-		return err
-	}
-	if err := s.agent.updateEphemeralMounts(ctx, tmpfsMounts); err != nil {
-		// upgrade path: if runtime is newer version, but agent is old
-		// then ignore errUnimplemented
-		if grpcStatus.Convert(err).Code() == codes.Unimplemented {
-			s.Logger().Warnf("agent does not support updateMounts")
 			return nil
 		}
-		return err
 	}
-
-	return nil
 }
 
 func (s *Sandbox) prepareEphemeralMounts(memoryMB uint32) ([]*grpc.Storage, error) {
@@ -3343,29 +3374,38 @@ func (s *Sandbox) updateMemory(ctx context.Context, newMemoryMB uint32) error {
 	return nil
 }
 
-func (s *Sandbox) calculateSandboxMemory() (uint64, bool, int64) {
+func (s *Sandbox) calculateSandboxMemory(checkOverflow bool) (uint64, bool, int64, error) {
+	return s.calculateSandboxMemoryIncluding(checkOverflow, nil, nil)
+}
+
+func (s *Sandbox) calculateSandboxMemoryIncluding(checkOverflow bool, target *Container, limit *int64) (uint64, bool, int64, error) {
 	memorySandbox := uint64(0)
 	needPodSwap := false
 	swapSandbox := int64(0)
 	for _, c := range s.config.Containers {
 		// Do not hot add again non-running containers resources
-		if cont, ok := s.containers[c.ID]; ok && cont.state.State == types.StateStopped {
+		if cont := s.containers[c.ID]; cont != nil && cont != target && cont.state.State == types.StateStopped {
 			s.Logger().WithField("container", c.ID).Debug("Do not taking into account memory resources of not running containers")
 			continue
 		}
 
+		if target != nil && c.ID == target.id && limit != nil {
+			var memory specs.LinuxMemory
+			if c.Resources.Memory != nil {
+				memory = *c.Resources.Memory
+			}
+			memory.Limit = limit
+			c.Resources.Memory = &memory
+		}
 		if m := c.Resources.Memory; m != nil {
 			currentLimit := int64(0)
 			if m.Limit != nil && *m.Limit > 0 {
 				currentLimit = *m.Limit
+				if checkOverflow && uint64(currentLimit) > math.MaxUint64-memorySandbox {
+					return 0, false, 0, fmt.Errorf("sandbox %q Firecracker memory target overflows when adding container %q memory limit", s.id, c.ID)
+				}
 				memorySandbox += uint64(currentLimit)
 				s.Logger().WithField("memory limit", memorySandbox).Info("Memory Sandbox + Memory Limit ")
-			}
-
-			// Add hugepages memory
-			// HugepageLimit is uint64 - https://github.com/opencontainers/runtime-spec/blob/master/specs-go/config.go#L242
-			for _, l := range c.Resources.HugepageLimits {
-				memorySandbox += l.Limit
 			}
 
 			// Add swap
@@ -3385,18 +3425,32 @@ func (s *Sandbox) calculateSandboxMemory() (uint64, bool, int64) {
 				}
 			}
 		}
+		// OCI permits a hugepage limit without a Memory object. Keep the old
+		// behavior for backends not using Firecracker's checked sizing path.
+		if checkOverflow || c.Resources.Memory != nil {
+			for _, l := range c.Resources.HugepageLimits {
+				if checkOverflow && l.Limit > math.MaxUint64-memorySandbox {
+					return 0, false, 0, fmt.Errorf("sandbox %q Firecracker memory target overflows when adding container %q hugepage limit", s.id, c.ID)
+				}
+				memorySandbox += l.Limit
+			}
+		}
 	}
 
-	return memorySandbox, needPodSwap, swapSandbox
+	return memorySandbox, needPodSwap, swapSandbox, nil
 }
 
 func (s *Sandbox) calculateSandboxCPUs() (float32, error) {
+	return s.calculateSandboxCPUsIncluding(nil)
+}
+
+func (s *Sandbox) calculateSandboxCPUsIncluding(starting *Container) (float32, error) {
 	floatCPU := float32(0)
 	cpusetCount := int(0)
 
 	for _, c := range s.config.Containers {
 		// Do not hot add again non-running containers resources
-		if cont, ok := s.containers[c.ID]; ok && cont.state.State == types.StateStopped {
+		if cont := s.containers[c.ID]; cont != nil && cont != starting && cont.state.State == types.StateStopped {
 			s.Logger().WithField("container", c.ID).Debug("Do not taking into account CPU resources of not running containers")
 			continue
 		}

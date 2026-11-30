@@ -1434,20 +1434,22 @@ type checkpointPaths struct {
 	WorkPath  string
 }
 
-func (s *service) checkpointHypervisorType() vc.HypervisorType {
-	if s != nil && s.config != nil && s.config.HypervisorType != "" {
-		return s.config.HypervisorType
-	}
-	if s != nil && s.sandbox != nil {
-		return s.sandbox.Status().Hypervisor
-	}
-	return ""
-}
-
 func (s *service) ensureCheckpointBackendSupported() error {
-	hypervisorType := s.checkpointHypervisorType()
+	var hypervisorType vc.HypervisorType
+	var virtioMem bool
+	if s != nil && s.sandbox != nil {
+		status := s.sandbox.Status()
+		hypervisorType, virtioMem = status.Hypervisor, status.HypervisorConfig.VirtioMem
+	}
+	// An absent status does not describe the sandbox's effective settings.
+	if hypervisorType == "" && s != nil && s.config != nil {
+		hypervisorType, virtioMem = s.config.HypervisorType, s.config.HypervisorConfig.VirtioMem
+	}
 	if hypervisorType != vc.FirecrackerHypervisor {
 		return fmt.Errorf("checkpoint is not supported for hypervisor %q", hypervisorType)
+	}
+	if virtioMem {
+		return fmt.Errorf("Firecracker checkpoint is not supported with virtio-mem enabled")
 	}
 	return nil
 }

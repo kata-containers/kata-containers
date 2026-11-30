@@ -304,6 +304,42 @@ func TestCheckpointRejectsUnsupportedHypervisorBeforeSnapshot(t *testing.T) {
 	assert.Empty(t, calls)
 }
 
+func TestCheckpointRejectsFirecrackerVirtioMemBeforePause(t *testing.T) {
+	paused := false
+	s, err := checkpointService(t, &vcmock.Sandbox{
+		MockID: testSandboxID,
+		StatusFunc: func() vc.SandboxStatus {
+			return vc.SandboxStatus{Hypervisor: vc.FirecrackerHypervisor, HypervisorConfig: vc.HypervisorConfig{VirtioMem: true}}
+		},
+		PauseFunc: func() error {
+			paused = true
+			return errors.New("unexpected pause")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Checkpoint(context.Background(), checkpointRequest(t, t.TempDir(), t.TempDir()))
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "virtio-mem")
+	}
+	assert.False(t, paused)
+}
+
+func TestCheckpointAllowsFirecrackerVirtioMemDisabledBySandbox(t *testing.T) {
+	s, err := checkpointService(t, &vcmock.Sandbox{
+		MockID: testSandboxID,
+		StatusFunc: func() vc.SandboxStatus {
+			return vc.SandboxStatus{Hypervisor: vc.FirecrackerHypervisor}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.config.HypervisorConfig.VirtioMem = true
+	assert.NoError(t, s.ensureCheckpointBackendSupported())
+}
+
 func TestCheckpointRejectsWritableRootfsBeforeSnapshot(t *testing.T) {
 	var calls []string
 	sandbox := &vcmock.Sandbox{
