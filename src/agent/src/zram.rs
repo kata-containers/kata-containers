@@ -46,6 +46,30 @@ impl Default for ZramConfig {
     }
 }
 
+impl ZramConfig {
+    pub fn is_valid_size_percent(size_percent: u64) -> bool {
+        size_percent > 0
+    }
+
+    pub fn is_valid_swappiness(swappiness: u8) -> bool {
+        swappiness <= MAX_ZRAM_SWAPPINESS
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            Self::is_valid_size_percent(self.size_percent),
+            "invalid zram_size_percent {}: must be > 0",
+            self.size_percent
+        );
+        ensure!(
+            Self::is_valid_swappiness(self.swappiness),
+            "invalid zram_swappiness {}: must be <= {MAX_ZRAM_SWAPPINESS}",
+            self.swappiness
+        );
+        Ok(())
+    }
+}
+
 pub fn parse_memtotal_bytes(meminfo: &str) -> Result<u64> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -69,7 +93,10 @@ pub fn calculate_disksize_bytes(
     size_percent: u64,
     page_size: usize,
 ) -> Result<u64> {
-    ensure!(size_percent > 0, "zram size_percent must be > 0");
+    ensure!(
+        ZramConfig::is_valid_size_percent(size_percent),
+        "zram size_percent must be > 0"
+    );
     ensure!(
         page_size >= 4096 && page_size.is_power_of_two(),
         "invalid system page_size: {page_size}"
@@ -132,6 +159,50 @@ pub fn write_swap_header(dev_path: &Path, disksize_bytes: u64, page_size: usize)
     Ok(())
 }
 
+fn reset_zram_device(logger: &Logger, sysfs_dir: &Path) {
+    let reset_path = sysfs_dir.join("reset");
+    if let Err(e) = fs::write(&reset_path, "1") {
+        warn!(
+            logger,
+            "failed to reset zram device via {}: {}",
+            reset_path.display(),
+            e
+        );
+    }
+}
+
+fn swapon_device(dev_path: &Path) -> Result<()> {
+    let dev_str = dev_path
+        .to_str()
+        .ok_or_else(|| anyhow!("invalid zram device path: {}", dev_path.display()))?;
+    let c_dev_path = CString::new(dev_str).context("invalid zram device path")?;
+    let ret = unsafe { libc::swapon(c_dev_path.as_ptr(), 0) };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("swapon({dev_str}) failed: {err}");
+    }
+    Ok(())
+}
+
+fn format_and_activate_swap<F>(
+    logger: &Logger,
+    sysfs_dir: &Path,
+    dev_path: &Path,
+    disksize_bytes: u64,
+    page_size: usize,
+    swapon_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    let result =
+        write_swap_header(dev_path, disksize_bytes, page_size).and_then(|()| swapon_fn(dev_path));
+    if result.is_err() {
+        reset_zram_device(logger, sysfs_dir);
+    }
+    result
+}
+
 pub fn setup_zram(logger: &Logger, config: &ZramConfig) -> Result<()> {
     let logger = logger.new(o!("subsystem" => "zram"));
 
@@ -181,14 +252,14 @@ pub fn setup_zram(logger: &Logger, config: &ZramConfig) -> Result<()> {
     })?;
 
     let dev_path = Path::new(ZRAM_DEV_PATH);
-    write_swap_header(dev_path, disksize_bytes, page_size)?;
-
-    let c_dev_path = CString::new(ZRAM_DEV_PATH).context("invalid zram device path")?;
-    let ret = unsafe { libc::swapon(c_dev_path.as_ptr(), 0) };
-    if ret != 0 {
-        let err = std::io::Error::last_os_error();
-        bail!("swapon({ZRAM_DEV_PATH}) failed: {err}");
-    }
+    format_and_activate_swap(
+        &logger,
+        sysfs_dir,
+        dev_path,
+        disksize_bytes,
+        page_size,
+        swapon_device,
+    )?;
 
     if let Err(e) = fs::write(VM_SWAPPINESS_PATH, config.swappiness.to_string()) {
         warn!(logger, "failed to set {}: {}", VM_SWAPPINESS_PATH, e);
@@ -268,5 +339,58 @@ mod tests {
         assert_eq!(version, 1);
         assert_eq!(last_page, 63);
         assert_eq!(nr_badpages, 0);
+    }
+
+    #[test]
+    fn test_format_and_activate_swap_resets_on_failure() {
+        let logger = Logger::root(slog::Discard, o!());
+        let page_size = 4096usize;
+        let disksize = (64 * page_size) as u64;
+
+        // Resets device when write_swap_header fails.
+        let sysfs_dir = tempfile::tempdir().unwrap();
+        let reset_path = sysfs_dir.path().join("reset");
+        fs::write(&reset_path, "0").unwrap();
+        let missing_dev = sysfs_dir.path().join("missing_zram0");
+        let err = format_and_activate_swap(
+            &logger,
+            sysfs_dir.path(),
+            &missing_dev,
+            disksize,
+            page_size,
+            |_| unreachable!("swapon must not be called when header write fails"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("failed to open"));
+        assert_eq!(fs::read_to_string(&reset_path).unwrap(), "1");
+
+        // Resets device when swapon fails and preserves the original error.
+        fs::write(&reset_path, "0").unwrap();
+        let dev = NamedTempFile::new().unwrap();
+        dev.as_file().set_len(disksize).unwrap();
+        let err = format_and_activate_swap(
+            &logger,
+            sysfs_dir.path(),
+            dev.path(),
+            disksize,
+            page_size,
+            |_| bail!("simulated swapon failure"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated swapon failure"));
+        assert_eq!(fs::read_to_string(&reset_path).unwrap(), "1");
+
+        // Does not reset device when swapon succeeds.
+        fs::write(&reset_path, "0").unwrap();
+        format_and_activate_swap(
+            &logger,
+            sysfs_dir.path(),
+            dev.path(),
+            disksize,
+            page_size,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&reset_path).unwrap(), "0");
     }
 }

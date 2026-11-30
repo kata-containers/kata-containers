@@ -15,7 +15,7 @@ use url::Url;
 
 use kata_types::config::default::DEFAULT_AGENT_VSOCK_PORT;
 
-use crate::zram::{ZramConfig, MAX_ZRAM_SWAPPINESS};
+use crate::zram::ZramConfig;
 
 const DEBUG_CONSOLE_FLAG: &str = "agent.debug_console";
 const TRACE_MODE_OPTION: &str = "agent.trace";
@@ -410,6 +410,7 @@ impl FromStr for AgentConfig {
             mem_agent_config_override!(agent_config_builder.zram_size_percent, zc.size_percent);
             mem_agent_config_override!(agent_config_builder.zram_comp_algorithm, zc.comp_algorithm);
             mem_agent_config_override!(agent_config_builder.zram_swappiness, zc.swappiness);
+            zc.validate()?;
             agent_config.zram = Some(zc);
         }
 
@@ -687,7 +688,7 @@ impl AgentConfig {
                 ZRAM_SIZE_PERCENT,
                 zc.size_percent,
                 get_number_value,
-                |v: &u64| *v > 0
+                |v: &u64| ZramConfig::is_valid_size_percent(*v)
             );
             parse_cmdline_param!(
                 param,
@@ -700,7 +701,7 @@ impl AgentConfig {
                 ZRAM_SWAPPINESS,
                 zc.swappiness,
                 get_number_value,
-                |v: &u8| *v <= MAX_ZRAM_SWAPPINESS
+                |v: &u8| ZramConfig::is_valid_swappiness(*v)
             );
         }
 
@@ -1799,5 +1800,59 @@ Caused by:
                 ..Default::default()
             }),
         );
+    }
+
+    #[test]
+    fn test_config_builder_zram_validation() {
+        let err = AgentConfig::from_str(
+            r#"
+               zram_enable = true
+               zram_size_percent = 0
+              "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("zram_size_percent"), "{}", err);
+
+        let err = AgentConfig::from_str(
+            r#"
+               zram_enable = true
+               zram_swappiness = 201
+              "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("zram_swappiness"), "{}", err);
+
+        // Boundary valid overrides succeed and preserve defaults for omitted fields.
+        let config = AgentConfig::from_str(
+            r#"
+               zram_enable = true
+               zram_size_percent = 1
+               zram_swappiness = 200
+              "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.zram,
+            Some(ZramConfig {
+                size_percent: 1,
+                swappiness: 200,
+                ..Default::default()
+            }),
+        );
+
+        // Defaults work when only zram_enable is set.
+        let config = AgentConfig::from_str("zram_enable = true").unwrap();
+        assert_eq!(config.zram, Some(ZramConfig::default()));
+
+        // Out-of-range values are ignored when zram is disabled.
+        let config = AgentConfig::from_str(
+            r#"
+               zram_enable = false
+               zram_size_percent = 0
+               zram_swappiness = 255
+              "#,
+        )
+        .unwrap();
+        assert_eq!(config.zram, None);
     }
 }
