@@ -447,7 +447,7 @@ async fn start_sandbox(
 
     if let Some(zram_config) = &config.zram {
         if let Err(e) = zram::setup_zram(logger, zram_config) {
-            warn!(logger, "failed to setup zram swap: {}", e);
+            warn!(logger, "failed to setup zram swap: {:#}", e);
         }
     }
 
