@@ -184,6 +184,9 @@ pub const SYSFS_BUS_PCI_PATH: &str = "/sys/bus/pci";
 // Relative to SYSFS_DIR, like the path from create_pci_root_bus_path()
 #[cfg(target_arch = "aarch64")]
 pub const PCI_BUS_RESCAN_PATH: &str = "/bus/pci/rescan";
+// The PCI devices of each bus, relative to SYSFS_DIR
+#[cfg(target_arch = "aarch64")]
+pub const PCI_BUS_DEVICES_PATH: &str = "/bus/pci/devices";
 
 pub const SYSFS_CGROUPPATH: &str = "/sys/fs/cgroup";
 pub const SYSFS_ONLINE_FILE: &str = "online";

@@ -10,7 +10,8 @@ use self::scsi_device_handler::ScsiDeviceHandler;
 use self::vfio_device_handler::{VfioApDeviceHandler, VfioPciDeviceHandler};
 #[cfg(target_arch = "aarch64")]
 use crate::linux_abi::{
-    create_pci_root_bus_path, is_device_tree_pci_root_bus, PCI_BUS_RESCAN_PATH, SYSFS_DIR,
+    create_pci_root_bus_path, is_device_tree_pci_root_bus, PCI_BUS_DEVICES_PATH,
+    PCI_BUS_RESCAN_PATH, SYSFS_DIR,
 };
 use crate::pci;
 use crate::sandbox::PciHostGuestMapping;
@@ -955,7 +956,7 @@ pub fn pcipath_to_sysfs(root_bus_sysfs: &str, pcipath: &pci::Path) -> Result<Str
 // Rescans the PCI bus for a hot plugged device on the root bus of a guest
 // that booted with a device tree. Such a guest runs with ACPI off and gets no
 // hotplug event for the device (Cloud Hypervisor on aarch64). Does nothing
-// for a device behind a bridge, where a rescan can race with the hotplug
+// in a guest with a PCI bridge, where a rescan can race with the hotplug
 // driver, and for a device that the kernel knows already. A rescan that
 // fails is logged and is no error.
 #[cfg(target_arch = "aarch64")]
@@ -972,6 +973,27 @@ pub fn rescan_pci_bus_for_device(root_complex: &str, pcipath: &pci::Path) {
             "error" => format!("{e:#}"),
         );
     }
+}
+
+// The start of the class of a PCI to PCI bridge in sysfs. A PCIe port has
+// this class too.
+#[cfg(target_arch = "aarch64")]
+const PCI_BRIDGE_CLASS_PREFIX: &str = "0x0604";
+
+// Tells whether a PCI device of the guest is a PCI to PCI bridge, from the
+// sysfs tree at `sysfs_root`.
+#[cfg(target_arch = "aarch64")]
+fn has_pci_bridge(sysfs_root: &str) -> bool {
+    let entries = match fs::read_dir(format!("{sysfs_root}{PCI_BUS_DEVICES_PATH}")) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("class"))
+            .map(|class| class.starts_with(PCI_BRIDGE_CLASS_PREFIX))
+            .unwrap_or(false)
+    })
 }
 
 // Does the work of rescan_pci_bus_for_device() in the sysfs tree at
@@ -993,6 +1015,17 @@ fn rescan_pci_bus_for_device_in(
         pcipath_to_sysfs(&root_bus_sysfs, pcipath)?
     );
     if fs::metadata(&devpath).is_ok() {
+        return Ok(false);
+    }
+
+    // A rescan covers each PCI bus of the guest, also the buses behind a bridge
+    if has_pci_bridge(sysfs_root) {
+        info!(
+            slog_scope::logger(),
+            "no rescan of the PCI bus in a guest with a PCI bridge";
+            "pci-path" => pcipath.to_string(),
+            "root-bus" => root_bus,
+        );
         return Ok(false);
     }
 
@@ -2126,6 +2159,39 @@ mod tests {
         if expect_rescan {
             assert_eq!(fs::read_to_string(&rescan_file).unwrap(), "1");
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[rstest]
+    // A PCI to PCI bridge in the guest stops the rescan
+    #[case::host_bridge_only(&["0x060000"], true)]
+    #[case::host_bridge_and_disk(&["0x060000", "0x010000"], true)]
+    #[case::pci_bridge(&["0x060000", "0x060400"], false)]
+    #[case::pci_bridge_subtractive_decode(&["0x010000", "0x060401"], false)]
+    fn test_rescan_pci_bus_for_device_in_with_bridge(
+        #[case] classes: &[&str],
+        #[case] expect_rescan: bool,
+    ) {
+        let testdir = tempdir().expect("failed to create tmpdir");
+        let sysfs = testdir.path().to_str().unwrap(); // mock /sys
+        let rescan_file = testdir.path().join("bus/pci/rescan");
+        let pcipath = pci::Path::from_str("07").unwrap();
+
+        fs::create_dir_all(rescan_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(format!("{sysfs}{DEVICE_TREE_ROOT_BUS}")).unwrap();
+        for (slot, class) in classes.iter().enumerate() {
+            let device = testdir
+                .path()
+                .join(format!("bus/pci/devices/0000:00:{slot:02x}.0"));
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("class"), format!("{class}\n")).unwrap();
+        }
+
+        let rescanned =
+            rescan_pci_bus_for_device_in(sysfs, DEVICE_TREE_ROOT_BUS, &pcipath).unwrap();
+
+        assert_eq!(rescanned, expect_rescan);
+        assert_eq!(rescan_file.exists(), expect_rescan);
     }
 
     #[cfg(target_arch = "aarch64")]
