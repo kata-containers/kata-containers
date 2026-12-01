@@ -134,8 +134,11 @@ impl CloudHypervisorInner {
 
         // Now add some additional options required for CH
         let extra_options = [
-            "no_timer_check",             // Do not Check broken timer IRQ resources
-            "noreplace-smp",              // Do not replace SMP instructions
+            // Other kernels pass these unrecognized x86 arguments to the agent as PID 1.
+            #[cfg(target_arch = "x86_64")]
+            "no_timer_check",
+            #[cfg(target_arch = "x86_64")]
+            "noreplace-smp",
             "systemd.log_target=console", // Send logging output to the console
         ];
 
@@ -1555,6 +1558,14 @@ mod tests {
                 }
 
                 let result = result.unwrap();
+
+                for option in ["no_timer_check", "noreplace-smp"] {
+                    assert_eq!(
+                        result.split_whitespace().any(|arg| arg == option),
+                        cfg!(target_arch = "x86_64"),
+                        "{option}: {msg}"
+                    );
+                }
 
                 for token in d.contains.clone() {
                     assert!(result.contains(token), "{}", msg);
