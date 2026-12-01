@@ -125,7 +125,7 @@ pub async fn get_virtio_blk_pci_device_name(
     let matcher = VirtioBlkPciMatcher::new(&sysfs_rel_path, root_complex);
 
     #[cfg(target_arch = "aarch64")]
-    rescan_pci_bus_for_device(root_complex, pcipath)?;
+    rescan_pci_bus_for_device(root_complex, pcipath);
 
     let uev = wait_for_uevent(sandbox, matcher).await?;
     Ok(format!("{}/{}", SYSTEM_DEV_PATH, uev.devname))

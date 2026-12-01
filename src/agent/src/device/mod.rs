@@ -956,13 +956,22 @@ pub fn pcipath_to_sysfs(root_bus_sysfs: &str, pcipath: &pci::Path) -> Result<Str
 // that booted with a device tree. Such a guest runs with ACPI off and gets no
 // hotplug event for the device (Cloud Hypervisor on aarch64). Does nothing
 // for a device behind a bridge, where a rescan can race with the hotplug
-// driver, and for a device that the kernel knows already.
+// driver, and for a device that the kernel knows already. A rescan that
+// fails is logged and is no error.
 #[cfg(target_arch = "aarch64")]
 #[instrument]
-pub fn rescan_pci_bus_for_device(root_complex: &str, pcipath: &pci::Path) -> Result<()> {
+pub fn rescan_pci_bus_for_device(root_complex: &str, pcipath: &pci::Path) {
     let root_bus = create_pci_root_bus_path(root_complex);
 
-    rescan_pci_bus_for_device_in(SYSFS_DIR, &root_bus, pcipath).map(|_| ())
+    if let Err(e) = rescan_pci_bus_for_device_in(SYSFS_DIR, &root_bus, pcipath) {
+        warn!(
+            slog_scope::logger(),
+            "failed to rescan the PCI bus, waiting for the device with no rescan";
+            "pci-path" => pcipath.to_string(),
+            "root-bus" => root_bus,
+            "error" => format!("{e:#}"),
+        );
+    }
 }
 
 // Does the work of rescan_pci_bus_for_device() in the sysfs tree at
