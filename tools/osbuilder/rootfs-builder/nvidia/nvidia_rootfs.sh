@@ -659,15 +659,12 @@ coco_guest_components() {
 	info "nvidia: installing the confidential containers guest components tarball"
 
 	local -r coco_bin_dir="usr/local/bin"
-	local -r etc_dir="etc"
 	local -r pause_dir="pause_bundle"
 
 	mkdir -p "${coco_bin_dir}"
 	cp -a "${stage_one}/${coco_bin_dir}"/attestation-agent-nv  "${coco_bin_dir}/attestation-agent"
 	cp -a "${stage_one}/${coco_bin_dir}"/api-server-rest       "${coco_bin_dir}/."
 	cp -a "${stage_one}/${coco_bin_dir}"/confidential-data-hub "${coco_bin_dir}/."
-
-	cp -a "${stage_one}/${etc_dir}"/ocicrypt_config.json "${etc_dir}/."
 
 	mkdir -p "${pause_dir}/rootfs"
 	cp -a "${stage_one}/${pause_dir}"/config.json  "${pause_dir}/."
@@ -727,6 +724,13 @@ assemble_nvidia_gpu_extension() {
 	extension="$(mktemp -d "${BUILD_DIR}/.nvidia-gpu-extension.XXXX")"
 	mkdir -p "${extension}/bin" "${extension}/sbin" "${extension}/${extlib}" \
 		 "${extension}/usr/share/nvidia" "${extension}/lib/firmware" "${extension}/lib/modules"
+	# nvidia-ctk adds the nvidia-persistenced socket to the CDI spec only when
+	# it exists below <driver-root>/run or <driver-root>/var/run. The daemon's
+	# /var/run/nvidia-persistenced is compiled in and the extension is
+	# read-only, so NVRC binds that directory onto this empty mount point
+	# before it generates the spec. NVRC releases with that bind power off
+	# the VM when this directory is missing.
+	mkdir -p "${extension}/run/nvidia-persistenced"
 
 	if nvidia_stack_has compute; then
 		local lib
