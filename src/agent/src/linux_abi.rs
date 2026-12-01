@@ -15,6 +15,7 @@ use std::fs;
 pub const SYSFS_DIR: &str = "/sys";
 // The platform devices, relative to SYSFS_DIR. The PCI host bridge of a device
 // tree is one of them.
+#[cfg(target_arch = "aarch64")]
 const PLATFORM_DEVICES_PATH: &str = "/devices/platform/";
 #[cfg(any(
     all(target_arch = "powerpc64", target_endian = "little"),
@@ -145,11 +146,10 @@ fn create_pci_root_bus_path_in(sysfs_root: &str, root_complex: &str) -> String {
     ret
 }
 
-// Tells whether a root bus path from create_pci_root_bus_path() is the root
-// bus of a host bridge that the kernel found in a device tree. Such a host
-// bridge is a platform device, a host bridge from ACPI is not. The kernel
-// uses either the device tree or ACPI, so the guest of such a root bus runs
-// with ACPI turned off.
+// Tells whether a root bus path from create_pci_root_bus_path() is below a
+// host bridge from a device tree. The guest of such a root bus runs with ACPI
+// off.
+#[cfg(target_arch = "aarch64")]
 pub fn is_device_tree_pci_root_bus(root_bus_path: &str) -> bool {
     root_bus_path.starts_with(PLATFORM_DEVICES_PATH)
 }
@@ -182,6 +182,7 @@ pub const SYSFS_NET_PATH: &str = "/sys/class/net";
 
 pub const SYSFS_BUS_PCI_PATH: &str = "/sys/bus/pci";
 // Relative to SYSFS_DIR, like the path from create_pci_root_bus_path()
+#[cfg(target_arch = "aarch64")]
 pub const PCI_BUS_RESCAN_PATH: &str = "/bus/pci/rescan";
 
 pub const SYSFS_CGROUPPATH: &str = "/sys/fs/cgroup";
@@ -234,6 +235,7 @@ mod tests {
         assert_eq!(path[1].slot(), 0x02);
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn test_is_device_tree_pci_root_bus() {
         // Root bus of a host bridge from ACPI
