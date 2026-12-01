@@ -95,7 +95,7 @@ Commands:
 Options:
 
 	-a <arch>   	: Arch target to build the kernel, such as aarch64/ppc64le/riscv64/s390x/x86_64.
-	-b <type>    	: Enable optional config type.
+	-b <type>    	: Enable optional config type, such as pvm-experimental (x86_64 only).
 	-c <path>   	: Path to config file to build the kernel.
 	-d          	: Enable bash debug.
 	-e          	: Enable experimental kernel.
@@ -710,6 +710,10 @@ main() {
 
 	[[ -z "${subcmd}" ]] && usage 1
 
+	if [[ ${build_type} == "pvm-experimental" ]] && [[ ${arch_target:-$(uname -m)} != "x86_64" ]]; then
+		die "PVM guest kernels are only supported on x86_64"
+	fi
+
 	if [[ ${build_type} == "experimental" ]] && [[ ${hypervisor_target} == "dragonball" ]]; then
 		build_type="dragonball-experimental"
 		if [[ -n "${kernel_version}" ]];  then
@@ -726,6 +730,8 @@ main() {
 			kernel_version=$(get_from_kata_deps ".assets.kernel-experimental.tag")
 		elif [[ ${build_type} == "dragonball-experimental" ]]; then
 			kernel_version=$(get_from_kata_deps ".assets.kernel-dragonball-experimental.version")
+		elif [[ ${build_type} == "pvm-experimental" ]]; then
+			kernel_version=$(get_from_kata_deps ".assets.kernel-pvm-experimental.version")
 		elif [[ "${conf_guest}" != "" ]]; then
 			#If specifying a tag for kernel_version, must be formatted version-like to avoid unintended parsing issues
 			kernel_version=$(get_from_kata_deps ".assets.kernel.${conf_guest}.version" 2>/dev/null || true)

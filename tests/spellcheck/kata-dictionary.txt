@@ -9,6 +9,7 @@ kata
 katacontainers
 libcontainer
 osbuilder
+PVM
 rootfs
 shimv2
 SPDK

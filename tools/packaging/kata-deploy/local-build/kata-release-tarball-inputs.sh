@@ -32,6 +32,7 @@ kata-static-cloud-hypervisor.tar.zst
 kata-static-kernel-debug.tar.zst
 kata-static-kernel-dragonball-experimental.tar.zst
 kata-static-kernel-nvidia-gpu.tar.zst
+kata-static-kernel-pvm-experimental.tar.zst
 kata-static-kernel.tar.zst
 kata-static-nydus.tar.zst
 kata-static-openvmm.tar.zst

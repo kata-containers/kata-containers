@@ -143,6 +143,7 @@ options:
 	kernel-debug
 	kernel-dragonball-experimental
 	kernel-experimental
+	kernel-pvm-experimental
 	kernel-nvidia-gpu
 	nydus
 	pause-image
@@ -1423,6 +1424,13 @@ install_kernel_dragonball_experimental() {
 		"-e -t dragonball"
 }
 
+install_kernel_pvm_experimental() {
+	install_kernel_helper \
+		"assets.kernel-pvm-experimental" \
+		"kernel-pvm-experimental" \
+		"-b pvm-experimental"
+}
+
 install_kernel_nvidia_gpu_dragonball_experimental() {
 	install_kernel_helper \
 		"assets.kernel-dragonball-experimental" \
@@ -2125,6 +2133,8 @@ handle_build() {
 	kernel) install_kernel ;;
 
 	kernel-debug) install_kernel_debug ;;
+
+	kernel-pvm-experimental) install_kernel_pvm_experimental ;;
 
 	kernel-dragonball-experimental) install_kernel_dragonball_experimental ;;
 
