@@ -2,16 +2,21 @@ package virtcontainers
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
+	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -43,6 +48,163 @@ func w7RestoreServer(t *testing.T, fc *firecracker, handler http.HandlerFunc) {
 	go server.Serve(l)
 	t.Cleanup(func() { server.Close() })
 }
+func w7RestoreVeth(id, tap string, fds ...*os.File) *VethEndpoint {
+	return &VethEndpoint{
+		EndpointType: VethEndpointType,
+		NetPair: NetworkInterfacePair{
+			NetInterworkingModel: NetXConnectTCFilterModel,
+			VirtIface:            NetworkInterface{Name: id},
+			TapInterface: TapInterface{
+				TAPIface: NetworkInterface{Name: tap},
+				VMFds:    fds,
+			},
+		},
+	}
+}
+
+func w7RestoreTestFD(t *testing.T) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "tap-fd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func w7QueueRestoreDevices(t *testing.T, fc *firecracker, devices ...firecrackerDevice) {
+	t.Helper()
+	fc.state.set(notReady)
+	for _, d := range devices {
+		if err := fc.AddDevice(context.Background(), d.dev, d.devType); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fc.state.set(cfReady)
+}
+
+func TestRestoreVMLoadUsesTargetNetworkOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		multiple bool
+		want     []map[string]string
+	}{
+		{"one", false, []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0_target123"}}},
+		{"multiple", true, []map[string]string{
+			{"iface_id": "eth0", "host_dev_name": "tap0_target123"},
+			{"iface_id": "net1", "host_dev_name": "tap1_target123"},
+		}},
+		{"no network", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := w7RestoreFC(t)
+			devices := []firecrackerDevice{
+				{dev: config.BlockDrive{}, devType: BlockDev},
+				{dev: types.HybridVSock{}, devType: HybridVirtioVsockDev},
+			}
+			var fds []*os.File
+			if tc.want != nil {
+				fds = append(fds, w7RestoreTestFD(t))
+				devices = append(devices, firecrackerDevice{dev: w7RestoreVeth("eth0", "tap0_target123", fds[0]), devType: NetDev})
+			}
+			if tc.multiple {
+				fds = append(fds, w7RestoreTestFD(t))
+				devices = append(devices, firecrackerDevice{dev: w7RestoreVeth("net1", "tap1_target123", fds[1]), devType: NetDev})
+			}
+			w7QueueRestoreDevices(t, fc, devices...)
+			type observation struct {
+				body        map[string]json.RawMessage
+				decodeErr   error
+				fdNotClosed int
+			}
+			loads := make(chan observation, 1)
+			w7RestoreServer(t, fc, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut || r.URL.Path != "/snapshot/load" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				obs := observation{fdNotClosed: -1}
+				obs.decodeErr = json.NewDecoder(r.Body).Decode(&obs.body)
+				for i, f := range fds {
+					if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+						obs.fdNotClosed = i
+						break
+					}
+				}
+				loads <- obs
+				w.WriteHeader(http.StatusNoContent)
+			})
+
+			if err := fc.RestoreVM(context.Background(), true); err != nil {
+				t.Fatalf("restore VM: %v", err)
+			}
+			obs := <-loads
+			if obs.decodeErr != nil {
+				t.Fatal(obs.decodeErr)
+			}
+			raw, present := obs.body["network_overrides"]
+			var got []map[string]string
+			if present {
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if present != (tc.want != nil) || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("network_overrides = %s (present=%t), want %#v", raw, present, tc.want)
+			}
+			if obs.fdNotClosed >= 0 {
+				t.Errorf("target TAP FD %d is still open when load arrives", obs.fdNotClosed)
+			}
+		})
+	}
+}
+
+func TestRestoreVMLoadRejectsInvalidNetworkOverridesBeforeSending(t *testing.T) {
+	macvtap := w7RestoreVeth("net1", "tap1_target123")
+	macvtap.NetPair.NetInterworkingModel = NetXConnectMacVtapModel
+	for _, tc := range []struct {
+		name string
+		dev  any
+	}{
+		{"non-endpoint", config.BlockDrive{}},
+		{"nil endpoint", (*VethEndpoint)(nil)},
+		{"no network pair", &MacvtapEndpoint{}},
+		{"macvtap-backed veth", macvtap},
+		{"empty iface ID", w7RestoreVeth("", "tap1_target123")},
+		{"empty TAP name", w7RestoreVeth("net1", "")},
+		{"invalid TAP name", w7RestoreVeth("net1", "bad/tap")},
+		{"overlong TAP name", w7RestoreVeth("net1", "0123456789abcdef")},
+		{"duplicate iface ID", w7RestoreVeth("eth0", "tap1_target123")},
+		{"duplicate TAP name", w7RestoreVeth("net1", "tap0_target123")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := w7RestoreFC(t)
+			fd := w7RestoreTestFD(t)
+			w7QueueRestoreDevices(t, fc,
+				firecrackerDevice{dev: w7RestoreVeth("eth0", "tap0_target123", fd), devType: NetDev},
+				firecrackerDevice{dev: tc.dev, devType: NetDev},
+			)
+			var calls atomic.Int32
+			w7RestoreServer(t, fc, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			})
+
+			err := fc.RestoreVM(context.Background(), false)
+			var phaseErr *SnapshotPhaseError
+			if !errors.As(err, &phaseErr) || phaseErr.Phase != "load" || phaseErr.Outcome != SnapshotLocalValidation {
+				t.Errorf("restore error = %v, want load LOCAL_VALIDATION", err)
+			}
+			if got := calls.Load(); got != 0 {
+				t.Errorf("invalid mapping produced %d API requests, want none", got)
+			}
+			if _, err := fd.Stat(); err != nil {
+				t.Errorf("validation closed a target TAP FD: %v", err)
+			}
+		})
+	}
+}
+
 func TestW7SnapshotSourcePhaseLogs(t *testing.T) {
 	fc := w7RestoreFC(t)
 	old := virtLog

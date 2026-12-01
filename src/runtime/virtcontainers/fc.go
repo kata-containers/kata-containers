@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1375,6 +1376,56 @@ func (fc *firecracker) ResumeVM(ctx context.Context) error {
 	return fc.fcPatchVMState(ctx, models.VMStateResumed)
 }
 
+func (fc *firecracker) restoreNetworkOverrides() ([]*models.NetworkOverride, []*os.File, error) {
+	var overrides []*models.NetworkOverride
+	var fds []*os.File
+	for _, device := range fc.pendingDevices {
+		if device.devType != NetDev {
+			continue
+		}
+		endpoint, ok := device.dev.(Endpoint)
+		if !ok || endpoint == nil {
+			return nil, nil, fmt.Errorf("invalid network device %T", device.dev)
+		}
+		value := reflect.ValueOf(endpoint)
+		if value.Kind() == reflect.Ptr && value.IsNil() {
+			return nil, nil, fmt.Errorf("nil network endpoint %T", device.dev)
+		}
+		pair := endpoint.NetworkPair()
+		if pair == nil {
+			return nil, nil, fmt.Errorf("endpoint %s has no network pair", endpoint.Type())
+		}
+		// Firecracker reopens the interface via /dev/net/tun, not /dev/tapN.
+		if pair.NetInterworkingModel == NetXConnectMacVtapModel {
+			return nil, nil, fmt.Errorf("endpoint %q: Firecracker snapshot restore does not support macvtap", endpoint.Name())
+		}
+		ifaceID := endpoint.Name()
+		tapName := pair.TAPIface.Name
+		overrides = append(overrides, &models.NetworkOverride{
+			IfaceID:     &ifaceID,
+			HostDevName: &tapName,
+		})
+		fds = append(fds, pair.VMFds...)
+	}
+	if err := models.ValidateNetworkOverrides(overrides, strfmt.Default); err != nil {
+		return nil, nil, err
+	}
+	return overrides, fds, nil
+}
+
+func closeRestoreNetworkFds(fds []*os.File) error {
+	var firstErr error
+	for _, fd := range fds {
+		if fd == nil {
+			continue
+		}
+		if err := fd.Close(); err != nil && !errors.Is(err, os.ErrClosed) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // RestoreVM loads a microVM snapshot (memory + device state previously written
 // by SaveVM) into a fresh, API-ready Firecracker process. Snapshot loading
 // replaces the complete machine state, so it must never be attempted after a
@@ -1409,17 +1460,28 @@ func (fc *firecracker) RestoreVM(ctx context.Context, resume bool) error {
 		}
 	}
 
+	overrides, fds, err := fc.restoreNetworkOverrides()
+	if err != nil {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotLocalValidation, cause: err}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(fcTimeout)*time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotNotSent, cause: err}
 	}
+	// Firecracker opens the persistent TAPs by name. Release Kata's
+	// creation FDs after validation so their single queues are available.
+	if err := closeRestoreNetworkFds(fds); err != nil {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotLocalValidation, cause: fmt.Errorf("release target TAP FD: %w", err)}
+	}
 	loadClient := fc.snapshotLoadHTTPClient()
 	defer loadClient.CloseIdleConnections()
 	params := ops.NewLoadSnapshotParamsWithContext(ctx).WithHTTPClient(loadClient).WithBody(&models.SnapshotLoadParams{
-		MemFilePath:  memJailed,
-		SnapshotPath: &stateJailed,
-		ResumeVM:     resume,
+		MemFilePath:      memJailed,
+		SnapshotPath:     &stateJailed,
+		ResumeVM:         resume,
+		NetworkOverrides: overrides,
 	})
 
 	fc.Logger().WithField("phase", "load").Info("Snapshot operation started")
