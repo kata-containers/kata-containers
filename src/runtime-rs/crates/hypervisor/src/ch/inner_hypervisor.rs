@@ -134,11 +134,12 @@ impl CloudHypervisorInner {
 
         // Now add some additional options required for CH
         let extra_options = [
-            // Other kernels pass these unrecognized x86 arguments to the agent as PID 1.
             #[cfg(target_arch = "x86_64")]
             "no_timer_check",
+            // Linux 7.3 removed noreplace-smp. Older kernels accept =1, which
+            // keeps the option out of init's argv on kernels without the handler.
             #[cfg(target_arch = "x86_64")]
-            "noreplace-smp",
+            "noreplace-smp=1",
             "systemd.log_target=console", // Send logging output to the console
         ];
 
@@ -1559,10 +1560,15 @@ mod tests {
 
                 let result = result.unwrap();
 
-                for option in ["no_timer_check", "noreplace-smp"] {
+                let x86_64 = cfg!(target_arch = "x86_64");
+                for (option, expected) in [
+                    ("no_timer_check", x86_64),
+                    ("noreplace-smp=1", x86_64),
+                    ("noreplace-smp", false),
+                ] {
                     assert_eq!(
                         result.split_whitespace().any(|arg| arg == option),
-                        cfg!(target_arch = "x86_64"),
+                        expected,
                         "{option}: {msg}"
                     );
                 }

@@ -14,8 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -554,10 +552,7 @@ func TestClhCreateVM(t *testing.T) {
 
 		assert.Equal(d.wantNested, clh.vmconfig.Cpus.GetNested(), msg)
 
-		params := strings.Fields(clh.vmconfig.Payload.GetCmdline())
-		for _, option := range []string{"no_timer_check", "noreplace-smp"} {
-			assert.Equalf(runtime.GOARCH == "amd64", slices.Contains(params, option), "%s: %s", msg, option)
-		}
+		assertX86KernelParams(t, clh.vmconfig.Payload.GetCmdline(), msg)
 
 		if d.configMatch {
 			assert.Exactly(d.config, clh.config, msg)

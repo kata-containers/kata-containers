@@ -310,11 +310,6 @@ var clhKernelParams = []Param{
 	{"panic", "1"}, // upon kernel panic wait 1 second before reboot
 }
 
-var clhX86KernelParams = []Param{
-	{"no_timer_check", ""}, // do not check broken timer IRQ resources
-	{"noreplace-smp", ""},  // do not replace SMP instructions
-}
-
 var clhDebugKernelParams = []Param{
 	{"console", "ttyS0,115200n8"}, // enable serial console
 }
@@ -489,7 +484,7 @@ func getNonUserDefinedKernelParams(rootfstype string, disableNvdimm bool, dax bo
 	}
 	params = append(params, clhKernelParams...)
 	if runtime.GOARCH == "amd64" {
-		params = append(params, clhX86KernelParams...)
+		params = append(params, x86NoTimerCheck, x86NoReplaceSMP)
 	}
 
 	if iommu {
