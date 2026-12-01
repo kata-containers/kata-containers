@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::fs;
 use std::net::Ipv4Addr;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use tokio::process::Command;
 
 const IPV4_LOOPBACK: &str = "127.0.0.1/32";
@@ -30,6 +31,7 @@ pub(crate) async fn configure_port_forwarding(
 }
 
 async fn configure_ipv4(tap_name: &str, pod_ip: Ipv4Addr, tap_ip: Ipv4Addr) -> Result<()> {
+    enable_route_localnet(tap_name)?;
     let iptables = detect_iptables_binary().await?;
     let pod_cidr = format!("{pod_ip}/32");
     let tap_ip = tap_ip.to_string();
@@ -106,6 +108,17 @@ async fn configure_ipv4(tap_name: &str, pod_ip: Ipv4Addr, tap_ip: Ipv4Addr) -> R
     .await
 }
 
+// The DNAT below sends connections from 127.0.0.1 out of the tap, and their replies
+// come back on the tap addressed to 127.0.0.1. The kernel drops both as martians
+// unless route_localnet is enabled for the tap, or for all interfaces.
+fn enable_route_localnet(tap_name: &str) -> Result<()> {
+    fs::write(
+        format!("/proc/sys/net/ipv4/conf/{tap_name}/route_localnet"),
+        "1",
+    )
+    .with_context(|| format!("enable route_localnet on {tap_name}"))
+}
+
 async fn run_iptables(binary: &str, args: &[&str]) -> Result<()> {
     // Note that "-w" is a no-op for iptables-nft.
     let output = Command::new(binary)
@@ -172,5 +185,35 @@ async fn probe_binary(binary: &'static str) -> Option<String> {
             Some(String::from_utf8_lossy(&output.stdout).into_owned())
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{panic, thread};
+
+    use nix::sched::{unshare, CloneFlags};
+    use test_utils::skip_if_not_root;
+
+    use super::*;
+    use crate::network::utils::link::{create_link, LinkType};
+
+    #[test]
+    fn route_localnet_is_enabled_on_the_tap() {
+        skip_if_not_root!();
+        // In a disposable network namespace, which takes the tap with it when the
+        // thread exits, even if an assertion fails.
+        let value = thread::spawn(|| {
+            unshare(CloneFlags::CLONE_NEWNET).unwrap();
+            let name = "___test_rtlocal";
+            create_link(name, LinkType::Tap, 1).unwrap();
+            let path = format!("/proc/sys/net/ipv4/conf/{name}/route_localnet");
+            fs::write(&path, "0").unwrap();
+            enable_route_localnet(name).unwrap();
+            fs::read_to_string(&path).unwrap()
+        })
+        .join()
+        .unwrap_or_else(|err| panic::resume_unwind(err));
+        assert_eq!(value.trim(), "1");
     }
 }
