@@ -13,6 +13,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -942,6 +943,151 @@ func TestHotplugRemoveBlockDeviceBoundsQMPSetup(t *testing.T) {
 	assert.Error(err)
 	assert.Less(time.Since(start), time.Second)
 	assert.Nil(q.qmpMonitorCh.qmp)
+}
+
+// startRecordingQMPServer is startTestQMPServer that also reports the name of
+// every command the client sends, in order.
+func startRecordingQMPServer(t *testing.T, serverConn net.Conn, responses []string) <-chan string {
+	t.Helper()
+	commands := make(chan string, 16)
+	go func() {
+		defer serverConn.Close()
+		defer close(commands)
+		hello := `{"QMP":{"version":{"qemu":{"micro":0,"minor":0,"major":5},"package":""},"capabilities":[]}}` + "\n"
+		if _, err := serverConn.Write([]byte(hello)); err != nil {
+			return
+		}
+		scanner := bufio.NewScanner(serverConn)
+		for i := 0; scanner.Scan(); i++ {
+			var cmd struct {
+				Execute string `json:"execute"`
+			}
+			if err := json.Unmarshal(scanner.Bytes(), &cmd); err == nil {
+				commands <- cmd.Execute
+			}
+			if i < len(responses) {
+				if _, err := serverConn.Write([]byte(responses[i] + "\n")); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return commands
+}
+
+func TestHotplugRemoveBlockDeviceBridgeSlot(t *testing.T) {
+	const (
+		driveID = "drive-test"
+		devID   = "virtio-" + driveID
+		slot    = uint32(1)
+	)
+
+	deviceDeleted := `{"return":{}}` + "\n" +
+		`{"event":"DEVICE_DELETED","data":{"device":"` + devID + `"},"timestamp":{"seconds":0,"microseconds":0}}`
+	deviceNotFound := `{"error":{"class":"DeviceNotFound","desc":"Device '` + devID + `' not found"}}`
+	// QEMU accepts device_del, but the guest never completes the unplug.
+	unplugPending := `{"return":{}}`
+	blockdevDeleted := `{"return":{}}`
+
+	for _, tc := range []struct {
+		name             string
+		onBridge         bool
+		responses        []string
+		expectErr        bool
+		expectOnBridge   bool
+		expectedCommands []string
+	}{
+		{
+			name:             "unplug succeeds",
+			onBridge:         true,
+			responses:        []string{deviceDeleted, blockdevDeleted},
+			expectOnBridge:   false,
+			expectedCommands: []string{"device_del", "blockdev-del"},
+		},
+		{
+			name:             "unplug times out",
+			onBridge:         true,
+			responses:        []string{unplugPending},
+			expectErr:        true,
+			expectOnBridge:   true,
+			expectedCommands: []string{"device_del"},
+		},
+		{
+			name:             "guest finished an earlier unplug",
+			onBridge:         true,
+			responses:        []string{deviceNotFound, blockdevDeleted},
+			expectOnBridge:   false,
+			expectedCommands: []string{"device_del", "blockdev-del"},
+		},
+		{
+			name:             "earlier attempt released the slot",
+			onBridge:         false,
+			responses:        []string{deviceNotFound, blockdevDeleted},
+			expectOnBridge:   false,
+			expectedCommands: []string{"device_del", "blockdev-del"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+
+			serverConn, clientConn := net.Pipe()
+			commands := startRecordingQMPServer(t, serverConn, tc.responses)
+
+			qmpCtx, cancelQMP := context.WithCancel(context.Background())
+			defer cancelQMP()
+
+			disconnectedCh := make(chan struct{})
+			cfg := govmmQemu.QMPConfig{Logger: newQMPLogger()}
+			qmp, _, err := govmmQemu.QMPStartWithConn(qmpCtx, clientConn, cfg, disconnectedCh)
+			assert.NoError(err)
+
+			bridge := types.NewBridge(types.PCI, "pci-bridge-0", make(map[uint32]string), 0)
+			if tc.onBridge {
+				bridge.Devices[slot] = driveID
+			}
+
+			q := &qemu{
+				config: HypervisorConfig{
+					BlockDeviceDriver: config.VirtioBlock,
+				},
+				arch: &qemuArchBase{
+					Bridges: []types.Bridge{bridge},
+				},
+				qmpMonitorCh: qmpChannel{
+					qmp: qmp,
+					ctx: qmpCtx,
+				},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+
+			err = q.hotplugBlockDevice(ctx, &config.BlockDrive{
+				ID:   driveID,
+				File: "/dev/dm-9",
+			}, RemoveDevice)
+
+			if tc.expectErr {
+				assert.ErrorIs(err, context.DeadlineExceeded)
+			} else {
+				assert.NoError(err)
+			}
+
+			_, onBridge := bridge.Devices[slot]
+			assert.Equal(tc.expectOnBridge, onBridge)
+
+			qmp.Shutdown()
+			<-disconnectedCh
+
+			var sent []string
+			for cmd := range commands {
+				if cmd != "qmp_capabilities" {
+					sent = append(sent, cmd)
+				}
+			}
+			assert.Equal(tc.expectedCommands, sent)
+		})
+	}
 }
 
 func TestHotplugRemoveDeviceSkipsQMPAfterStopVM(t *testing.T) {

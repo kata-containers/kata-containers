@@ -2443,17 +2443,46 @@ func (q *qemu) hotplugBlockDevice(ctx context.Context, drive *config.BlockDrive,
 		return err
 	}
 
-	if !drive.Swap && q.config.BlockDeviceDriver == config.VirtioBlock {
-		if err := q.arch.removeDeviceFromBridge(drive.ID); err != nil {
-			return err
-		}
-	}
-
-	if err := q.qmpMonitorCh.qmp.ExecuteDeviceDel(deleteCtx, devID); err != nil {
+	if err := q.qmpDeviceDel(deleteCtx, devID); err != nil {
 		return err
 	}
 
+	if !drive.Swap && q.config.BlockDeviceDriver == config.VirtioBlock {
+		q.releaseBridgeSlot(drive.ID)
+	}
+
 	return q.qmpMonitorCh.qmp.ExecuteBlockdevDel(deleteCtx, drive.ID)
+}
+
+// qmpDeviceDel removes a device from QEMU and waits for DEVICE_DELETED.
+//
+// A device QEMU no longer knows about counts as removed. That happens on a
+// retry when an earlier device_del timed out and the guest finished the unplug
+// afterwards, and the retry still has the bridge slot and backend to release.
+func (q *qemu) qmpDeviceDel(ctx context.Context, devID string) error {
+	err := q.qmpMonitorCh.qmp.ExecuteDeviceDel(ctx, devID)
+	if govmmQemu.IsDeviceNotFound(err) {
+		q.Logger().WithField("dev-id", devID).Info("Device already removed from QEMU")
+		return nil
+	}
+
+	return err
+}
+
+// releaseBridgeSlot frees the bridge slot of a device that QEMU has removed.
+//
+// Call it only after device_del succeeds: while the guest still holds the
+// device, a freed slot could be handed to the next hotplugged device.
+//
+// removeDeviceFromBridge only searches the host-side bridge maps, so its sole
+// error is that no bridge holds the device. There is then no slot left to
+// free, which is the case on a retry after the slot was freed but removing the
+// backend failed. Log it rather than return it: returning it would keep that
+// retry from ever reaching the backend removal.
+func (q *qemu) releaseBridgeSlot(devID string) {
+	if err := q.arch.removeDeviceFromBridge(devID); err != nil {
+		q.Logger().WithError(err).WithField("dev-id", devID).Warn("No bridge slot to release")
+	}
 }
 
 func (q *qemu) hotplugVhostUserDevice(ctx context.Context, vAttr *config.VhostUserDeviceAttrs, op Operation) error {
@@ -2477,16 +2506,14 @@ func (q *qemu) hotplugVhostUserDevice(ctx context.Context, vAttr *config.VhostUs
 			return err
 		}
 
+		if err := q.qmpDeviceDel(deleteCtx, devID); err != nil {
+			return err
+		}
+
 		machineType := q.HypervisorConfig().HypervisorMachineType
 
 		if machineType != QemuVirt {
-			if err := q.arch.removeDeviceFromBridge(vAttr.DevID); err != nil {
-				return err
-			}
-		}
-
-		if err := q.qmpMonitorCh.qmp.ExecuteDeviceDel(deleteCtx, devID); err != nil {
-			return err
+			q.releaseBridgeSlot(vAttr.DevID)
 		}
 
 		return q.qmpMonitorCh.qmp.ExecuteChardevDel(deleteCtx, vAttr.DevID)
@@ -2594,13 +2621,15 @@ func (q *qemu) hotplugVFIODevice(ctx context.Context, device *config.VFIODev, op
 			return err
 		}
 
-		if q.state.HotPlugVFIO == config.BridgePort {
-			if err := q.arch.removeDeviceFromBridge(device.ID); err != nil {
-				return err
-			}
+		if err = q.qmpDeviceDel(deleteCtx, device.ID); err != nil {
+			return err
 		}
 
-		return q.qmpMonitorCh.qmp.ExecuteDeviceDel(deleteCtx, device.ID)
+		if q.state.HotPlugVFIO == config.BridgePort {
+			q.releaseBridgeSlot(device.ID)
+		}
+
+		return nil
 	}
 }
 
@@ -2699,12 +2728,13 @@ func (q *qemu) hotplugNetDevice(ctx context.Context, endpoint Endpoint, op Opera
 		return err
 	}
 
-	if err := q.arch.removeDeviceFromBridge(tap.ID); err != nil {
+	if err := q.qmpDeviceDel(deleteCtx, devID); err != nil {
 		return err
 	}
 
-	if err := q.qmpMonitorCh.qmp.ExecuteDeviceDel(deleteCtx, devID); err != nil {
-		return err
+	// QemuVirt hotplugs network devices on a root port, not a bridge.
+	if machineType != QemuVirt {
+		q.releaseBridgeSlot(tap.ID)
 	}
 
 	return q.qmpMonitorCh.qmp.ExecuteNetdevDel(deleteCtx, tap.Name)
@@ -2879,7 +2909,7 @@ func (q *qemu) hotplugRemoveCPUs(ctx context.Context, amount uint32) (uint32, er
 		// get the last vCPUs and try to remove it
 		cpu := q.state.HotpluggedVCPUs[len(q.state.HotpluggedVCPUs)-1]
 		deleteCtx, cancel := context.WithTimeout(ctx, qmpDeviceDeleteTimeout)
-		err := q.qmpMonitorCh.qmp.ExecuteDeviceDel(deleteCtx, cpu.ID)
+		err := q.qmpDeviceDel(deleteCtx, cpu.ID)
 		cancel()
 		if err != nil {
 			return i, fmt.Errorf("failed to hotunplug CPUs, only %d CPUs were hotunplugged: %v", i, err)
