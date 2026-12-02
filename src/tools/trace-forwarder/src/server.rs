@@ -23,6 +23,8 @@ use crate::tracer;
 pub const NON_PRIV_USER: &str = "nobody";
 
 const ROOT_DIR: &str = "/";
+// Allow a full default batch export (30 seconds) plus time for worker cleanup.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VsockType {
@@ -124,10 +126,12 @@ async fn finish_processing(
     result: Result<()>,
 ) -> Result<()> {
     let shutdown = match processor {
-        Some(processor) => tokio::task::spawn_blocking(move || processor.shutdown())
-            .await
-            .context("trace shutdown worker failed")
-            .and_then(|result| result.context("failed to shut down trace exporter")),
+        Some(processor) => tokio::task::spawn_blocking(move || {
+            processor.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
+        })
+        .await
+        .context("trace shutdown worker failed")
+        .and_then(|result| result.context("failed to shut down trace exporter")),
         None => Ok(()),
     };
     match (result, shutdown) {
