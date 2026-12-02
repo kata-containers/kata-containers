@@ -6,7 +6,8 @@
 
 """
 Gets changes of the current git to env variable TARGET_BRANCH
-and reports feature skips in form of "skip_$feature=yes|no"
+and reports feature skips in form of "skip_$feature=yes|no" together with
+the runtimes to test as "runtimes=go|rust|both",
 or list of required tests (based on argv[1])
 """
 import os
@@ -30,13 +31,14 @@ class Checks:
         :param: tests: report required tests+regexps (bool)
         :param: target_branch: branch/commit to compare to
         """
-        enabled_features = self.get_features(target_branch)
+        enabled_features, runtimes = self.get_selection(target_branch)
         if not tests:
             for feature in sorted(self.all_set_of_tests):
                 # Print all features status in "$key=$value" format to allow
                 # usage with $GITHUB_OUTPUT
                 print(f"skip_{feature}=" +
                       ('no' if feature in enabled_features else 'yes'))
+            print(f"runtimes={selection.runtimes_label(runtimes)}")
             return 0
         required_tests = set(self.required_tests)
         required_regexps = set(self.required_regexps)
@@ -50,17 +52,17 @@ class Checks:
         print(';'.join(sorted(required_regexps)))
         return 0
 
-    def get_features(self, target_branch):
+    def get_selection(self, target_branch):
         """
         Get changed file to `target_branch` and map them to the
-        to-be-tested set-of-tests
+        to-be-tested set-of-tests and runtimes
 
         :param target_branch: branch/commit to compare to
-        :returns: List of set-of-tests
+        :returns: The `selection.Selection` of set-of-tests and runtimes
         """
         changed = selection.changed_files(target_branch)
         print('\n'.join(changed), file=sys.stderr)
-        return selection.get_features(changed, self.config)
+        return selection.get_selection(changed, self.config)
 
 
 if __name__ == "__main__":
