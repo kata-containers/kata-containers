@@ -61,7 +61,9 @@ without generating new trace or span IDs. Parent IDs, timestamps, attributes,
 events, links, status and dropped item counts are retained. Pending spans are
 flushed when the agent closes its connection. Invalid records and export
 failures are reported as errors, and the listener continues serving subsequent
-connections. OpenTelemetry background export errors also go to standard error.
+connections. OpenTelemetry export errors and warnings about dropped spans go
+to standard error. On shutdown the forwarder waits up to 35 seconds for the
+batch processor to finish.
 
 In forwarding mode, `SIGINT` and `SIGTERM` stop the listeners and interrupt
 incomplete records before shutting down the batch processor. Completed spans
