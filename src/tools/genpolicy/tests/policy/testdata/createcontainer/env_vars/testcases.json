@@ -276,7 +276,14 @@
             "Env": [
               "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
               "HOSTNAME=gid-experiment",
-              "TEST_VAR1=test-value1"
+              "TEST_VAR1=test-value1",
+              "TEST_VAR2=2",
+              "TEST_VAR3=1",
+              "TEST_VAR4=override",
+              "ENVFROMMAP1=1",
+              "ENVFROMMAP2=2",
+              "ENVFROMSEC1=1",
+              "ENVFROMSEC2=override"
             ],
             "NoNewPrivileges": false,
             "OOMScoreAdj": 994,
@@ -339,6 +346,74 @@
           "op": "replace",
           "path": "/OCI/Process/Env/2",
           "value": "TEST_VAR1=test-value12"
+        }
+      ]
+    },
+    {
+      "description": "Environment variable valueFrom+ConfigMap, unexpected value",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "test",
+          "path": "/OCI/Process/Env/3",
+          "value": "TEST_VAR2=2"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Process/Env/3",
+          "value": "TEST_VAR2=bad"
+        }
+      ]
+    },
+    {
+      "description": "Environment variable valueFrom+Secret, unexpected value",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "test",
+          "path": "/OCI/Process/Env/4",
+          "value": "TEST_VAR3=1"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Process/Env/4",
+          "value": "TEST_VAR3=bad"
+        }
+      ]
+    },
+    {
+      "description": "Environment variables envFrom+ConfigMap, unexpected value",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "test",
+          "path": "/OCI/Process/Env/6",
+          "value": "ENVFROMMAP1=1"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Process/Env/6",
+          "value": "ENVFROMMAP1=bad"
+        }
+      ]
+    },
+    {
+      "description": "Environment variables envFrom+Secret, unexpected value",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "test",
+          "path": "/OCI/Process/Env/8",
+          "value": "ENVFROMSEC1=1"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Process/Env/8",
+          "value": "ENVFROMSEC1=bad"
         }
       ]
     }
