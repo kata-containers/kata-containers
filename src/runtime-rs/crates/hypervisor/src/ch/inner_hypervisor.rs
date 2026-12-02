@@ -134,8 +134,12 @@ impl CloudHypervisorInner {
 
         // Now add some additional options required for CH
         let extra_options = [
-            "no_timer_check",             // Do not Check broken timer IRQ resources
-            "noreplace-smp",              // Do not replace SMP instructions
+            #[cfg(target_arch = "x86_64")]
+            "no_timer_check",
+            // Linux 7.3 removed noreplace-smp. Older kernels accept =1, which
+            // keeps the option out of init's argv on kernels without the handler.
+            #[cfg(target_arch = "x86_64")]
+            "noreplace-smp=1",
             "systemd.log_target=console", // Send logging output to the console
         ];
 
@@ -1555,6 +1559,19 @@ mod tests {
                 }
 
                 let result = result.unwrap();
+
+                let x86_64 = cfg!(target_arch = "x86_64");
+                for (option, expected) in [
+                    ("no_timer_check", x86_64),
+                    ("noreplace-smp=1", x86_64),
+                    ("noreplace-smp", false),
+                ] {
+                    assert_eq!(
+                        result.split_whitespace().any(|arg| arg == option),
+                        expected,
+                        "{option}: {msg}"
+                    );
+                }
 
                 for token in d.contains.clone() {
                     assert!(result.contains(token), "{}", msg);

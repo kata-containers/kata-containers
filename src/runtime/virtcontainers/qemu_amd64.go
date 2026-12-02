@@ -63,13 +63,13 @@ const (
 
 var kernelParams = []Param{
 	{"tsc", "reliable"},
-	{"no_timer_check", ""},
+	x86NoTimerCheck,
 	{"rcupdate.rcu_expedited", "1"},
 	{"i8042.direct", "1"},
 	{"i8042.dumbkbd", "1"},
 	{"i8042.nopnp", "1"},
 	{"i8042.noaux", "1"},
-	{"noreplace-smp", ""},
+	x86NoReplaceSMP,
 	{"reboot", "k"},
 	{"cryptomgr.notests", ""},
 	{"net.ifnames", "0"},

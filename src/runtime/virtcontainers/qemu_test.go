@@ -207,6 +207,7 @@ func TestQemuCreateVM(t *testing.T) {
 		}
 
 		assert.NoError(err, msg)
+		assertX86KernelParams(t, q.qemuConfig.Kernel.Params, msg)
 
 		if d.configMatch {
 			assert.Exactly(d.config, q.config, msg)

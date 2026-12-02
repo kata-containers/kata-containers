@@ -468,6 +468,13 @@ type Param struct {
 	Value string
 }
 
+var (
+	x86NoTimerCheck = Param{"no_timer_check", ""}
+	// Linux 7.3 removed noreplace-smp. Older kernels accept =1, which
+	// keeps the option out of init's argv on kernels without the handler.
+	x86NoReplaceSMP = Param{"noreplace-smp", "1"}
+)
+
 // GuestExtensionImage represents an additional block device image to attach to the VM
 // (e.g. CoCo extension, GPU extension).
 type GuestExtensionImage struct {
