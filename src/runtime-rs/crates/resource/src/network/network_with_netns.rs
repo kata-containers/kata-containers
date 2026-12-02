@@ -6,6 +6,7 @@
 
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -54,6 +55,16 @@ impl NetworkWithNetnsInner {
         let (entity_list, construction_error) = if config.netns_path.is_empty() {
             warn!(sl!(), "Skip to scan network for empty netns");
             (vec![], None)
+        } else if netns::is_host_netns(Path::new(&config.netns_path)).with_context(|| {
+            format!(
+                "check whether netns {} is the host netns",
+                config.netns_path
+            )
+        })? {
+            return Err(anyhow!(
+                "Host networking requested ({}), not supported by runtime",
+                config.netns_path
+            ));
         } else if config.network_model.as_str() == "none" {
             warn!(
                 sl!(),
@@ -749,5 +760,69 @@ mod cleanup_tests {
         // A retry does not undo the construction twice.
         network.remove(&Qemu::new()).await.unwrap();
         assert_eq!(unattempted.undone.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn host_netns_is_rejected() {
+        let dm = Arc::new(RwLock::new(
+            DeviceManager::new(Arc::new(Qemu::new()), None)
+                .await
+                .unwrap(),
+        ));
+        for model in ["tcfilter", "none"] {
+            let cfg = NetworkWithNetNsConfig {
+                network_model: model.to_string(),
+                netns_path: "/proc/self/ns/net".to_string(),
+                queues: 1,
+                network_created: false,
+            };
+            let err = match NetworkWithNetns::new(&cfg, dm.clone()).await {
+                Ok(_) => panic!("expected host netns to be rejected for model {}", model),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("Host networking requested"),
+                "unexpected error for model {}: {:#}",
+                model,
+                err
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_netns_is_skipped_for_none_model() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (path_tx, path_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let path = format!(
+                "/proc/{}/task/{}/ns/net",
+                nix::unistd::getpid(),
+                nix::unistd::gettid()
+            );
+            path_tx.send(path).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let netns_path = path_rx.recv().unwrap();
+        let dm = Arc::new(RwLock::new(
+            DeviceManager::new(Arc::new(Qemu::new()), None)
+                .await
+                .unwrap(),
+        ));
+        let cfg = NetworkWithNetNsConfig {
+            network_model: "none".to_string(),
+            netns_path,
+            queues: 1,
+            network_created: false,
+        };
+        let network = NetworkWithNetns::new(&cfg, dm).await.unwrap();
+        assert!(network.interfaces().await.unwrap().is_empty());
+
+        drop(done_tx);
+        handle.join().unwrap();
     }
 }

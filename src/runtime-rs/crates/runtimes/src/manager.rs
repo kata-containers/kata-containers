@@ -23,7 +23,10 @@ use hypervisor::utils::{
     VMM_USER_UID_UNKNOWN,
 };
 use kata_sys_util::{
-    mount::get_mount_path, netns::remove_netns, spec::load_oci_spec, validate::verify_id,
+    mount::get_mount_path,
+    netns::{is_host_netns, remove_netns},
+    spec::load_oci_spec,
+    validate::verify_id,
 };
 use kata_types::{
     config::{
@@ -172,6 +175,9 @@ impl RuntimeHandlerManagerInner {
             load_config_with_path(&sandbox_config.annotations, options).context("load config")?;
         sandbox_config.config_path = Some(config_path);
 
+        let dan_path = dan_config_path(&config, &self.id);
+        reject_explicit_host_netns(&sandbox_config.network_env, &config, dan_path.exists())?;
+
         // Computed before the hypervisor config is borrowed: it only reads
         // the runtime section and the OCI spec.
         #[cfg(feature = "virt")]
@@ -293,7 +299,6 @@ impl RuntimeHandlerManagerInner {
             }
         }
 
-        let dan_path = dan_config_path(&config, &self.id);
         // set netns to None if we want no network for the VM
         if config.runtime.disable_new_netns || dan_path.exists() {
             discard_created_netns(&mut sandbox_config.network_env)?;
@@ -1053,6 +1058,33 @@ fn discard_created_netns(network_env: &mut SandboxNetworkEnv) -> Result<()> {
     Ok(())
 }
 
+/// Reject an explicitly supplied host network namespace before bootstrap state
+/// is written or a VM is prepared, matching Go runtime's
+/// `SetupNetworkNamespace()` / `hostNetworkingRequested()`. Allowed only when
+/// `disable_new_netns` is set or DAN is active (the cases where `try_init()`
+/// clears `network_env.netns` to `None` so the host netns is never pinned or
+/// swept).
+fn reject_explicit_host_netns(
+    network_env: &SandboxNetworkEnv,
+    config: &TomlConfig,
+    dan_exists: bool,
+) -> Result<()> {
+    if network_env.network_created || config.runtime.disable_new_netns || dan_exists {
+        return Ok(());
+    }
+    let Some(netns_path) = network_env.netns.as_deref().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    if is_host_netns(Path::new(netns_path))
+        .with_context(|| format!("check whether netns {netns_path} is the host netns"))?
+    {
+        return Err(anyhow!(
+            "Host networking requested ({netns_path}), not supported by runtime"
+        ));
+    }
+    Ok(())
+}
+
 /// Setup failures occur before a sandbox can take ownership of namespace cleanup.
 struct CreatedNetnsGuard(Option<String>);
 
@@ -1646,6 +1678,56 @@ mod tests {
         discard_created_netns(&mut network_env).unwrap();
         assert_eq!(network_env.netns, Some(path));
         assert!(dir.path().exists());
+    }
+
+    #[test]
+    fn test_reject_explicit_host_netns() {
+        let host_env = SandboxNetworkEnv {
+            netns: Some("/proc/self/ns/net".to_string()),
+            network_created: false,
+        };
+
+        let mut cfg = TomlConfig::default();
+        cfg.runtime.internetworking_model = "tcfilter".to_string();
+        let err = reject_explicit_host_netns(&host_env, &cfg, false).unwrap_err();
+        assert!(
+            err.to_string().contains("Host networking requested"),
+            "unexpected error: {:#}",
+            err
+        );
+
+        // Allowed when disable_new_netns is enabled.
+        cfg.runtime.disable_new_netns = true;
+        reject_explicit_host_netns(&host_env, &cfg, false).unwrap();
+        cfg.runtime.disable_new_netns = false;
+
+        // Allowed when DAN config is present.
+        reject_explicit_host_netns(&host_env, &cfg, true).unwrap();
+
+        // Still rejected when internetworking_model is none unless
+        // disable_new_netns is set, otherwise the host netns would be pinned
+        // and swept during teardown.
+        cfg.runtime.internetworking_model = "none".to_string();
+        let err = reject_explicit_host_netns(&host_env, &cfg, false).unwrap_err();
+        assert!(
+            err.to_string().contains("Host networking requested"),
+            "unexpected error: {:#}",
+            err
+        );
+        cfg.runtime.disable_new_netns = true;
+        reject_explicit_host_netns(&host_env, &cfg, false).unwrap();
+        cfg.runtime.disable_new_netns = false;
+
+        // Missing or empty netns (e.g. --net-host / CRI hostNetwork) is allowed
+        // through here and skipped later during network rescan.
+        cfg.runtime.internetworking_model = "tcfilter".to_string();
+        for netns in [None, Some(String::new())] {
+            let env = SandboxNetworkEnv {
+                netns,
+                network_created: false,
+            };
+            reject_explicit_host_netns(&env, &cfg, false).unwrap();
+        }
     }
 
     // A ShutdownContainer RPC that arrives before any runtime instance was

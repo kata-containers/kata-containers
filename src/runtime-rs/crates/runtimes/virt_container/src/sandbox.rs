@@ -62,7 +62,9 @@ use hypervisor::{
 use hypervisor::{BlockDeviceAio, PortDeviceConfig};
 use hypervisor::{ProtectionDeviceConfig, SevSnpConfig, TdxConfig};
 use kata_sys_util::hooks::HookStates;
-use kata_sys_util::netns::{is_pinned_netns, is_proc_pid_netns, pin_netns, remove_netns};
+use kata_sys_util::netns::{
+    is_host_netns, is_pinned_netns, is_proc_pid_netns, pin_netns, remove_netns,
+};
 use kata_sys_util::protection::{available_guest_protection, GuestProtection};
 use kata_sys_util::spec::load_oci_spec;
 use kata_types::capabilities::CapabilityBits;
@@ -1462,6 +1464,9 @@ impl VirtSandbox {
         // namespace before it creates a network from this config, so the
         // recorded path outlives the VMM.
         let netns_path = format!("/proc/{}/ns/net", vmm_pid);
+        if !should_rescan_netns(&netns_path) {
+            return None;
+        }
 
         let queues = self
             .hypervisor
@@ -1475,6 +1480,32 @@ impl VirtSandbox {
             queues,
             network_created: false,
         })
+    }
+}
+
+/// Returns `true` only when `netns_path` is verified to be distinct from the
+/// host (shim) network namespace. Fails closed when the VMM shares the host
+/// network namespace (e.g. `--net-host` / `hostNetwork`) or when the namespace
+/// cannot be inspected, so `rescan_network()` never scans or reconfigures host
+/// network interfaces.
+fn should_rescan_netns(netns_path: &str) -> bool {
+    match is_host_netns(Path::new(netns_path)) {
+        Ok(true) => {
+            warn!(
+                sl!(),
+                "netns_rescan_config: skipping rescan because {} is the host network namespace",
+                netns_path
+            );
+            false
+        }
+        Ok(false) => true,
+        Err(e) => {
+            warn!(
+                sl!(),
+                "netns_rescan_config: cannot verify netns {}: {:?}; skipping rescan", netns_path, e
+            );
+            false
+        }
     }
 }
 
@@ -2579,6 +2610,35 @@ mod netns_pin_tests {
 
         remove_netns(&pin).unwrap();
         std::fs::remove_dir(pin.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn should_rescan_netns_rejects_host_and_missing_paths() {
+        assert!(!should_rescan_netns("/proc/self/ns/net"));
+        assert!(!should_rescan_netns(&format!(
+            "/proc/{}/ns/net",
+            std::process::id()
+        )));
+        assert!(!should_rescan_netns("/proc/0/ns/net"));
+    }
+
+    #[test]
+    fn should_rescan_netns_allows_isolated_namespace() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let allowed = std::thread::spawn(|| {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let thread_netns = format!(
+                "/proc/{}/task/{}/ns/net",
+                nix::unistd::getpid(),
+                nix::unistd::gettid()
+            );
+            should_rescan_netns(&thread_netns)
+        })
+        .join()
+        .unwrap();
+        assert!(allowed);
     }
 }
 
