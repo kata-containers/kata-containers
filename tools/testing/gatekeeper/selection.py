@@ -11,6 +11,9 @@ Maps the files changed by a branch to the set-of-tests (features) to run
 The path rules live in required-tests.yaml. A path that matches no rule selects
 every feature, so narrowing the selection is always opt-in.
 
+A rule can also name the runtimes whose tests its paths affect. A rule that
+does not is assumed to affect both of them, so narrowing is opt-in here too.
+
 Nothing in here catches errors. A malformed configuration or a failing git
 command must surface as a failure, rather than as a quietly smaller selection.
 """
@@ -18,16 +21,25 @@ command must surface as a failure, rather than as a quietly smaller selection.
 from fnmatch import fnmatchcase
 import os
 import subprocess
+from typing import NamedTuple
 
 import yaml
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "required-tests.yaml")
 RULE_KEYS = {"paths", "features"}
+OPTIONAL_RULE_KEYS = {"runtimes"}
 MAPPING_KEYS = {"names", "regexps"}
+RUNTIMES = ("go", "rust")
 # skips.py prints the test names and the regexps ';'-separated, and the
 # gatekeeper splits them back on ';', so an entry containing it would
 # silently become two different entries
 SEPARATOR = ";"
+
+
+class Selection(NamedTuple):
+    """What a set of changed files selects: the set-of-tests and the runtimes"""
+    features: set
+    runtimes: set
 
 
 def _check_string(entry, description):
@@ -73,6 +85,57 @@ def load_config(path=CONFIG_PATH):
     return config
 
 
+def _validate_mapping(mapping):
+    """
+    Check the set-of-tests mapping
+
+    :param mapping: the "mapping" section of the configuration
+    :raises ValueError: if the mapping is malformed
+    """
+    for feature, values in mapping.items():
+        if not isinstance(values, dict) or set(values) - MAPPING_KEYS:
+            raise ValueError(f"mapping '{feature}' must be a mapping with at "
+                             f"most the keys {sorted(MAPPING_KEYS)}: {values}")
+        if "names" in values:
+            _check_entries(values["names"], f"mapping '{feature}': 'names'")
+        if "regexps" in values:
+            _check_string(values["regexps"],
+                          f"mapping '{feature}': 'regexps'")
+
+
+def _validate_rule(number, rule, known_features):
+    """
+    Check a path rule
+
+    :param number: position of the rule, for the error message
+    :param rule: the rule to check
+    :param known_features: the set-of-tests a rule may select
+    :raises ValueError: if the rule is malformed
+    """
+    if (not isinstance(rule, dict) or not RULE_KEYS <= set(rule)
+            or set(rule) - RULE_KEYS - OPTIONAL_RULE_KEYS):
+        raise ValueError(f"paths rule {number} must have the keys "
+                         f"{sorted(RULE_KEYS)} and may only add "
+                         f"{sorted(OPTIONAL_RULE_KEYS)}: {rule}")
+    for key in sorted(set(rule)):
+        if not isinstance(rule[key], list) or not all(
+                isinstance(_, str) for _ in rule[key]):
+            raise ValueError(f"paths rule {number}: '{key}' must be a "
+                             f"list of strings: {rule}")
+    if not rule["paths"]:
+        raise ValueError(f"paths rule {number} has no patterns: {rule}")
+    unknown_features = set(rule["features"]) - known_features
+    if unknown_features:
+        raise ValueError(f"paths rule {number} uses unknown features "
+                         f"{sorted(unknown_features)}, "
+                         f"known: {sorted(known_features)}")
+    unknown_runtimes = set(rule.get("runtimes", ())) - set(RUNTIMES)
+    if unknown_runtimes:
+        raise ValueError(f"paths rule {number} uses unknown runtimes "
+                         f"{sorted(unknown_runtimes)}, "
+                         f"known: {list(RUNTIMES)}")
+
+
 def validate_config(config):
     """
     Reject a configuration that would silently select the wrong tests
@@ -94,31 +157,10 @@ def validate_config(config):
         # An empty YAML value parses as None, meaning no entries
         if config.get(key) is not None:
             _check_entries(config[key], f"'{key}'")
-    known = set(config["mapping"])
-    for feature, values in config["mapping"].items():
-        if not isinstance(values, dict) or set(values) - MAPPING_KEYS:
-            raise ValueError(f"mapping '{feature}' must be a mapping with at "
-                             f"most the keys {sorted(MAPPING_KEYS)}: {values}")
-        if "names" in values:
-            _check_entries(values["names"], f"mapping '{feature}': 'names'")
-        if "regexps" in values:
-            _check_string(values["regexps"],
-                          f"mapping '{feature}': 'regexps'")
+    _validate_mapping(config["mapping"])
+    known_features = set(config["mapping"])
     for number, rule in enumerate(config["paths"], 1):
-        if not isinstance(rule, dict) or set(rule) != RULE_KEYS:
-            raise ValueError(f"paths rule {number} must have exactly the keys "
-                             f"{sorted(RULE_KEYS)}: {rule}")
-        for key in sorted(RULE_KEYS):
-            if not isinstance(rule[key], list) or not all(
-                    isinstance(_, str) for _ in rule[key]):
-                raise ValueError(f"paths rule {number}: '{key}' must be a "
-                                 f"list of strings: {rule}")
-        if not rule["paths"]:
-            raise ValueError(f"paths rule {number} has no patterns: {rule}")
-        unknown = set(rule["features"]) - known
-        if unknown:
-            raise ValueError(f"paths rule {number} uses unknown features "
-                             f"{sorted(unknown)}, known: {sorted(known)}")
+        _validate_rule(number, rule, known_features)
 
 
 def changed_files(target_branch):
@@ -140,27 +182,62 @@ def changed_files(target_branch):
             if _]
 
 
-def get_features(changed, config):
+def matching_rule(changed_file, config):
     """
-    Map changed files to the to-be-tested set-of-tests
+    Find the rule that decides what a changed file selects
+
+    The first rule with a pattern matching the file decides, so rules are
+    sorted by order of importance.
+
+    :param changed_file: changed file path
+    :param config: the validated configuration
+    :returns: The rule, or None when the file is not mapped
+    """
+    for rule in config["paths"]:
+        if any(fnmatchcase(changed_file, pattern)
+               for pattern in rule["paths"]):
+            return rule
+    return None
+
+
+def get_selection(changed, config):
+    """
+    Map changed files to the to-be-tested set-of-tests and runtimes
 
     The first rule with a pattern matching a file decides that file's
-    features, so rules are sorted by order of importance. A file matching no
-    rule selects every feature.
+    contribution, so rules are sorted by order of importance. A file matching
+    no rule selects every feature and affects every runtime, and so does a
+    file matching a rule that does not name any runtime, so narrowing is
+    opt-in.
 
     :param changed: List of changed file paths
     :param config: the validated configuration
-    :returns: Set of set-of-tests
+    :returns: The Selection of set-of-tests and runtimes
     """
     enabled_features = set()
+    runtimes = set()
     for changed_file in changed:
-        for rule in config["paths"]:
-            if any(fnmatchcase(changed_file, pattern)
-                   for pattern in rule["paths"]):
-                enabled_features.update(rule["features"])
-                # this changed_file was treated, ignore other rules
-                break
-        else:
+        rule = matching_rule(changed_file, config)
+        if rule is None:
             # Untreated changed_file, run all tests
-            return set(config["mapping"])
-    return enabled_features
+            return Selection(set(config["mapping"]), set(RUNTIMES))
+        enabled_features.update(rule["features"])
+        runtimes.update(rule.get("runtimes", RUNTIMES))
+    return Selection(enabled_features, runtimes)
+
+
+def runtimes_label(runtimes):
+    """
+    Name the runtimes to test, as the workflows expect to receive them
+
+    Nothing to narrow down to (no changes, or only changes that affect no
+    runtime) is reported as "both", the safe value.
+
+    :param runtimes: Set of runtimes, as returned by `get_selection`
+    :returns: "go", "rust" or "both"
+    """
+    if runtimes == {"go"}:
+        return "go"
+    if runtimes == {"rust"}:
+        return "rust"
+    return "both"

@@ -21,14 +21,21 @@ paths:
   # Format is:
   # - paths: ["{fnmatch-pattern}", "{another-fnmatch-pattern}"]
   #   features: ["{set-of-tests-label}", "{another-set-of-tests-label}"]
+  #   runtimes: ["{runtime}"] # optional
   #
   # Patterns are matched against the whole repository relative path, and "*"
   # also matches "/". Every feature must be a key of "mapping".
+  #
+  # "runtimes" lists the runtimes ("go", "rust") whose tests the paths affect.
+  # A rule without it affects both, and an empty list affects neither. The
+  # runtimes to test are the union over all the changed paths.
   # CI
   - paths: ["ci/openshift-ci/*"]
     features: []
+    runtimes: []
   - paths: [".github/workflows/static-checks*"]
     features: ["static"]
+    runtimes: []
   - paths: [".github/workflows/*"]
     features: ["build"]
   # Docs: only prose counts, so docs-only changes skip the static matrix.
@@ -45,10 +52,13 @@ paths:
       - "mkdocs.yaml"
       - "tests/spellcheck/kata-dictionary.txt"
     features: ["docs"]
+    runtimes: []
   - paths: ["docs/*"]
     features: ["static"]
+    runtimes: []
   - paths: [".claude/*"]
     features: []
+    runtimes: []
   # TODO: Expand filters
   # Sources
   #- paths: ["src/*"]
