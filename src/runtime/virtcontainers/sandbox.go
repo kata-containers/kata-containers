@@ -1983,21 +1983,12 @@ func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.C
 	}
 
 	// Confirm the agent answers before the real RPCs below. RestoreVM resets
-	// every vsock connection that was open at snapshot time, so the first
-	// request after resume can ride a transport the guest will never answer;
-	// it then blocks for the whole RPC timeout and the sandbox create fails.
-	// check() heals exactly this: on DeadlineExceeded it rebuilds the client
-	// and retries once on the fresh connection. Cold boot does the same via
-	// startSandbox; the restore path previously skipped it, which showed up as
-	// intermittent "create container timeout" right after a confirmed VM
-	// snapshot load.
-	//
-	// Use checkFast: the post-restore first RPC is *always* on a reset
-	// transport, so the plain check() would block for the full 30s check
-	// timeout before it reconnects. checkFast probes under a short deadline
-	// first, collapsing that fixed cost to ~1.5s while keeping the same
-	// reconnect-and-retry safety net.
-	if err := s.agent.checkFast(ctx); err != nil {
+	// every vsock connection that was open at snapshot time, so the client
+	// inherited from the source sandbox is always stale: the first request on
+	// it would ride a transport the guest never answers. reconnectFresh rebuilds
+	// the client up front and checks once on the fresh connection, avoiding the
+	// guaranteed-to-fail probe that checkFast spends the probe timeout on.
+	if err := s.agent.reconnectFresh(ctx); err != nil {
 		return fmt.Errorf("restore agent liveness check failed: %w", err)
 	}
 
