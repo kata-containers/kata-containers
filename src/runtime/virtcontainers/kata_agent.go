@@ -944,6 +944,15 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 		}
 	}
 
+	// networkIdentityCommands flushed each link's addresses above, which also
+	// dropped the interface-attached routes from the snapshot (including the
+	// default route via the pod gateway). Re-apply the endpoint routes and ARP
+	// neighbors so the restored guest can answer traffic sourced from outside
+	// the on-link pod subnet, not just peers within it.
+	if err := k.reapplyRestoredRoutes(ctx, sandbox); err != nil {
+		return fmt.Errorf("restored guest route restoration failed: %w", err)
+	}
+
 	k.Logger().WithFields(logrus.Fields{
 		"sandbox":   sandbox.id,
 		"hostname":  hostname,
@@ -1007,6 +1016,31 @@ func networkIdentityCommands(sandbox *Sandbox) []types.Cmd {
 		})
 	}
 	return cmds
+}
+
+// reapplyRestoredRoutes re-installs the endpoint routes and ARP neighbors in a
+// restored guest. networkIdentityCommands flushes each link's addresses, which
+// also drops the interface-scoped routes baked into the snapshot (including the
+// default route via the pod gateway). Without them the restored guest can only
+// reach destinations inside the on-link pod subnet and silently drops replies
+// to any source outside it. Reuse the same structures setupNetworks uses so the
+// restored guest converges to the identity the network plugin assigned.
+func (k *kataAgent) reapplyRestoredRoutes(ctx context.Context, sandbox *Sandbox) error {
+	if sandbox.network == nil {
+		return nil
+	}
+	endpoints := sandbox.network.Endpoints()
+	if len(endpoints) == 0 {
+		return nil
+	}
+	_, routes, neighs, err := generateVCNetworkStructures(ctx, endpoints)
+	if err != nil {
+		return err
+	}
+	if _, err = k.updateRoutes(ctx, routes); err != nil {
+		return err
+	}
+	return k.addARPNeighbors(ctx, neighs)
 }
 
 func (k *kataAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {
