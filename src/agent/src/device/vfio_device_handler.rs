@@ -253,15 +253,19 @@ async fn wait_for_ap_device(sandbox: &Arc<Mutex<Sandbox>>, address: ap::Address)
 #[instrument]
 async fn check_ap_device(address: ap::Address) -> Result<()> {
     let apqn = Apqn::try_from(&address.to_string() as &str)
-        .context("Failed to establish AP at {address}")?;
+        .with_context(|| format!("Failed to establish AP at {address}"))?;
     if apqn.info.is_none() {
         return Err(anyhow!("Failed to read info for AP {address}"));
     }
     if !pv_guest_bit_set() {
         return Ok(());
     }
-    apqn.set_bind_state(BindState::Bound)
-        .context(anyhow!("Failed to bind AP {address}"))?;
+    let state = apqn
+        .bind_state()
+        .with_context(|| format!("Failed to read bind state of AP {address}"))?;
+    ensure_ap_bound(&address, state, || {
+        Ok(apqn.set_bind_state(BindState::Bound)?)
+    })?;
     if let Some(Ep11(ep11_info)) = &apqn.info {
         if ep11_info.mkvp.is_empty() {
             return Err(anyhow!(
@@ -270,9 +274,25 @@ async fn check_ap_device(address: ap::Address) -> Result<()> {
         }
         associate_ap_device(&apqn, &ep11_info.mkvp)
             .await
-            .context(anyhow!("Failed to associate AP {address}"))?;
+            .with_context(|| format!("Failed to associate AP {address}"))?;
     }
     Ok(())
+}
+
+/// Bind an AP queue only when it is unbound. `bind` is called at most once.
+#[cfg(target_arch = "s390x")]
+fn ensure_ap_bound(
+    address: &ap::Address,
+    state: BindState,
+    bind: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match state {
+        BindState::Bound => Ok(()),
+        BindState::Unbound => bind().with_context(|| format!("Failed to bind AP {address}")),
+        BindState::NotSupported => Err(anyhow!(
+            "AP {address} does not support Secure Execution bind"
+        )),
+    }
 }
 
 #[cfg(target_arch = "s390x")]
@@ -283,16 +303,20 @@ async fn associate_ap_device(apqn: &Apqn, mkvp: &str) -> Result<()> {
 
     let uv_secret = get_cdh_resource(&secret_resource_path)
         .await
-        .context(anyhow!(
-            "Failed to read Confidential Data Hub secret {secret_resource_path}. \
-             Provide the desired Ultravisor secret for this MKVP with an appropriate key broker service."
-        ))?;
+        .with_context(|| {
+            format!(
+                "Failed to read Confidential Data Hub secret {secret_resource_path}. \
+                 Provide the desired Ultravisor secret for this MKVP with an appropriate key broker service."
+            )
+        })?;
     let secret_id_bytes = get_cdh_resource(&secret_id_resource_path)
         .await
-        .context(anyhow!(
-            "Failed to read Confidential Data Hub secret {secret_id_resource_path}. \
-             Provide the desired Ultravisor secret ID for this MKVP with an appropriate key broker service."
-        ))?;
+        .with_context(|| {
+            format!(
+                "Failed to read Confidential Data Hub secret {secret_id_resource_path}. \
+                 Provide the desired Ultravisor secret ID for this MKVP with an appropriate key broker service."
+            )
+        })?;
     let secret_id = std::str::from_utf8(&secret_id_bytes)?
         .trim_start_matches("0x")
         .trim_end();
@@ -737,5 +761,36 @@ mod tests {
             !matcher.is_match(&uev),
             "Matcher should reject uevent for different AP device"
         );
+    }
+
+    #[cfg(target_arch = "s390x")]
+    #[rstest]
+    #[case(BindState::Bound, 0, true)]
+    #[case(BindState::Unbound, 1, true)]
+    #[case(BindState::NotSupported, 0, false)]
+    fn test_ensure_ap_bound(
+        #[case] state: BindState,
+        #[case] expected_binds: usize,
+        #[case] expected_ok: bool,
+    ) {
+        let address = ap::Address::from_str("0a.0001").unwrap();
+        let mut binds = 0;
+        let result = ensure_ap_bound(&address, state, || {
+            binds += 1;
+            Ok(())
+        });
+
+        assert_eq!(result.is_ok(), expected_ok);
+        assert_eq!(binds, expected_binds);
+    }
+
+    #[cfg(target_arch = "s390x")]
+    #[test]
+    fn test_ensure_ap_bound_bind_failure() {
+        let address = ap::Address::from_str("0a.0001").unwrap();
+        let err =
+            ensure_ap_bound(&address, BindState::Unbound, || Err(anyhow!("boom"))).unwrap_err();
+
+        assert!(format!("{err:#}").contains("Failed to bind AP"));
     }
 }
