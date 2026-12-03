@@ -125,6 +125,11 @@ cannot be reached within a few seconds. It never replaces the requested
 controller with another one, so the API a handler uses is the one its agent
 policies were generated for.
 
+The NVIDIA CPU and GPU profiles request `shim` for their Rust runtimes, so
+installing them needs containerd 2 or newer with a usable shim sandbox
+controller. Their Go runtimes retain `podsandbox`. Override the profile setting
+with `--set shims.<shim>.containerd.sandboxer=podsandbox`.
+
 Custom runtimes inherit their base shim's setting unless
 `customRuntimes.runtimes.<name>.containerd.sandboxer` is specified. An explicit
 empty custom value selects `podsandbox`. Generated debug and devkit runtimes
