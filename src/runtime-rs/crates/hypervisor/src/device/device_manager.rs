@@ -236,6 +236,30 @@ impl DeviceManager {
         ))
     }
 
+    /// Find a registered VFIO device with the same host BDF as `device`.
+    ///
+    /// A physical PCI device can be addressed through both its legacy IOMMU
+    /// group node and its IOMMUFD cdev; both discover to the same host BDF.
+    async fn find_vfio_device_by_host_bdf(
+        &self,
+        device: &VfioDeviceModernHandle,
+    ) -> Option<String> {
+        let host_bdf = device.with(|d| d.config.host_bdf.clone()).await;
+        if host_bdf.is_empty() {
+            return None;
+        }
+
+        for (device_id, dev) in &self.devices {
+            if let DeviceType::VfioModern(existing) = dev.lock().await.get_device_info().await {
+                if existing.lock().await.config.host_bdf == host_bdf {
+                    return Some(device_id.to_string());
+                }
+            }
+        }
+
+        None
+    }
+
     async fn find_device(&self, host_path: String) -> Option<String> {
         for (device_id, dev) in &self.devices {
             match dev.lock().await.get_device_info().await {
@@ -329,15 +353,39 @@ impl DeviceManager {
                 vfio_base.iommu_group_devnode = PathBuf::from(dev_host_path);
                 vfio_base.virt_path = virt_path;
 
-                match VfioDeviceModernHandle::new(device_id.clone(), &vfio_base) {
-                    Ok(device) => Arc::new(Mutex::new(device)),
+                let vfio_device = match VfioDeviceModernHandle::new(device_id.clone(), &vfio_base) {
+                    Ok(device) => device,
                     Err(err) => {
                         if let Some((index, _)) = vfio_base.virt_path.as_ref() {
                             self.shared_info.release_device_index(*index, false);
                         }
                         return Err(err);
                     }
+                };
+
+                // One physical device can be reached through more than one
+                // node: the legacy IOMMU group (`/dev/vfio/N`) and its
+                // IOMMUFD cdev (`/dev/vfio/devices/vfioX`). Both discover to
+                // the same host BDF, so reuse the device already registered
+                // under either alias. Otherwise the hypervisor is asked to
+                // assign the same host device twice and fails with
+                // `DeviceAlreadyInUse`.
+                if let Some(device_matched_id) =
+                    self.find_vfio_device_by_host_bdf(&vfio_device).await
+                {
+                    if let Some((index, _)) = vfio_base.virt_path.as_ref() {
+                        self.shared_info.release_device_index(*index, false);
+                    }
+                    info!(
+                        sl!(),
+                        "vfio device with host BDF {:?} is already registered as {:?}, reusing it",
+                        vfio_device.with(|d| d.config.host_bdf.clone()).await,
+                        device_matched_id
+                    );
+                    return Ok(device_matched_id);
                 }
+
+                Arc::new(Mutex::new(vfio_device))
             }
             DeviceConfig::VhostUserBlkCfg(config) => {
                 // try to find the device, found and just return id.

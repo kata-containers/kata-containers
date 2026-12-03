@@ -15,7 +15,7 @@ use crate::device::util::{do_decrease_count, do_increase_count};
 use crate::device::{Device, DeviceType, PCIeDevice};
 use crate::vfio_device::core::{
     discover_vfio_ap_device, discover_vfio_device, discover_vfio_group_device, is_vfio_ap_device,
-    VfioDevice, VfioDeviceType,
+    DeviceAddress, VfioDevice, VfioDeviceType,
 };
 use crate::Hypervisor;
 
@@ -139,10 +139,31 @@ impl VfioDeviceModern {
         } else {
             discover_vfio_group_device(group_path)?
         };
+
+        // Record the host BDF(s) so callers can recognise the same physical
+        // device regardless of which node named it (legacy `/dev/vfio/N`
+        // group node or its IOMMUFD cdev).
+        let mut config = base.clone();
+        let pci_bdf = |addr: &DeviceAddress| match addr {
+            DeviceAddress::Pci(bdf) => Some(bdf.to_string()),
+            DeviceAddress::Ccw(_) | DeviceAddress::Mmio(_) | DeviceAddress::MdevUuid(_) => None,
+        };
+        if let Some(host_bdf) = pci_bdf(&device.primary.addr) {
+            config.host_bdfs = device
+                .devices
+                .iter()
+                .filter_map(|dev| pci_bdf(&dev.addr))
+                .collect();
+            if config.host_bdfs.is_empty() {
+                config.host_bdfs.push(host_bdf.clone());
+            }
+            config.host_bdf = host_bdf;
+        }
+
         Ok(Self {
             device_id,
             device,
-            config: base.clone(),
+            config,
             device_options: Vec::new(),
             is_allocated: false,
             attach_count: 0,

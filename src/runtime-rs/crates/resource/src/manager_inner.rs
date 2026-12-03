@@ -679,6 +679,10 @@ impl ResourceManagerInner {
         }
 
         let linux_devices = linux.devices().clone().unwrap_or_default();
+        // A cold-plugged device can appear under several nodes (legacy IOMMU
+        // group and IOMMUFD cdev); the guest only needs one agent entry.
+        let mut seen_cold_plug_bdfs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for d in linux_devices.iter() {
             match d.typ() {
                 LinuxDeviceType::B => {
@@ -776,6 +780,16 @@ impl ResourceManagerInner {
                         .into_iter()
                         .find(|bdf| cold_plug_bdfs.contains_key(bdf));
                     if let Some(host_bdf) = matched_bdf {
+                        if !seen_cold_plug_bdfs.insert(host_bdf.clone()) {
+                            debug!(
+                                sl!(),
+                                "handler_devices: cold-plugged VFIO device already added under \
+                                 another node, skipping duplicate";
+                                "host_bdf" => &host_bdf,
+                                "host_path" => &host_path,
+                            );
+                            continue;
+                        }
                         // unwrap: contains_key above guarantees presence
                         let maybe_guest_path = cold_plug_bdfs.get(&host_bdf).unwrap();
                         if let Some(guest_pci_path) = maybe_guest_path {
