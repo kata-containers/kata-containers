@@ -17,6 +17,26 @@ spec:
         fieldRef:
           apiVersion: v1
           fieldPath: metadata.labels['labels.test.com/test-label1']
+    - name: TEST_VAR2
+      valueFrom:
+        configMapKeyRef:
+          name: envfrom
+          key: ENVFROMMAP2
+    - name: TEST_VAR3
+      valueFrom:
+        secretKeyRef:
+          name: envfrom
+          key: ENVFROMSEC1
+    - name: TEST_VAR4
+      valueFrom:
+        secretKeyRef:
+          name: envfrom
+          key: ENVFROMSEC2
+    envFrom:
+    - configMapRef:
+        name: envfrom
+    - secretRef:
+        name: envfrom
     securityContext:
       runAsUser: 2
       runAsGroup: 1

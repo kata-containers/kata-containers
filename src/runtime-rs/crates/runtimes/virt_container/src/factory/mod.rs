@@ -13,6 +13,7 @@ use kata_sys_util::mount::umount_all;
 use kata_types::config::TomlConfig;
 use resource::cpu_mem::initial_size::InitialSizeManager;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use slog::{error, info, warn};
 
 use crate::factory::{template::Template, vm::VmConfig};
@@ -34,7 +35,7 @@ pub(crate) fn template_device_state_path(hypervisor_name: &str, template_path: &
 pub struct FactoryConfig {
     /// Path to the directory where VM templates are stored.
     #[serde(default)]
-    pub template_path: String,
+    pub template_path: PathBuf,
 
     /// Full configuration of the virtual machine to be used.
     #[serde(default)]
@@ -46,31 +47,60 @@ pub struct FactoryConfig {
 }
 
 impl FactoryConfig {
-    pub fn new(toml_config: &TomlConfig) -> Self {
-        Self {
-            template: toml_config.get_factory().enable_template,
-            template_path: toml_config.get_factory().template_path,
-            vm_config: VmConfig::new(toml_config),
+    fn new(toml_config: &TomlConfig) -> Result<Self> {
+        let vm_config = VmConfig::new(toml_config);
+        let template = vm_config.hypervisor_config.factory.enable_template;
+        Ok(Self {
+            template,
+            template_path: template_path(&vm_config)?,
+            vm_config,
+        })
+    }
+
+    fn matching_path(self) -> Result<PathBuf> {
+        let expected = vm_config_value(&self.vm_config)?;
+        let template = Template::fetch(self.vm_config, self.template_path)?;
+        if Template::load_vm_config(&template.state_path)? != expected {
+            return Err(anyhow!("sandbox VM config does not match the template"));
         }
+        Ok(template.state_path)
     }
 }
 
-/// Returns an error if a sandbox VM with `config` cannot be restored from the template.
-pub(crate) fn check_template_vm_config(config: &TomlConfig) -> Result<()> {
-    let template_path = PathBuf::from(config.get_factory().template_path);
-    let template_config = Template::load_vm_config(&template_path)?;
-
-    if template_config != vm_config_value(&VmConfig::new(config))? {
-        return Err(anyhow!("sandbox VM config does not match the template"));
+fn template_path(config: &VmConfig) -> Result<PathBuf> {
+    let factory = &config.hypervisor_config.factory;
+    let Some(pool) = &factory.template_pool else {
+        return Ok(PathBuf::from(&factory.template_path));
+    };
+    let pool = Path::new(pool);
+    if !pool.is_absolute() {
+        return Err(anyhow!("template_pool must be an absolute directory"));
     }
 
-    Ok(())
+    let mut config = vm_config_value(config)?;
+    config.sort_all_objects();
+    let digest = Sha256::digest(serde_json::to_vec(&config)?);
+    Ok(pool.join(format!("vm-{}", hex::encode(digest))))
+}
+
+/// Use a template only when its snapshot files and saved configuration match.
+pub(crate) fn matching_template_path(config: &TomlConfig) -> Result<PathBuf> {
+    FactoryConfig::new(config)?.matching_path()
 }
 
 /// The config used to match templates, ignoring the template paths and flags.
 pub(crate) fn vm_config_value(config: &VmConfig) -> Result<serde_json::Value> {
     let mut config = config.clone();
     config.hypervisor_config.vm_template = Default::default();
+    if config.hypervisor_config.factory.template_pool.is_some() {
+        // Match boot resources after sizing, regardless of how much came from overhead.
+        let cpu = &mut config.hypervisor_config.cpu_info;
+        cpu.default_vcpus = cpu.default_vcpus.ceil();
+        cpu.overhead_vcpus = 0.0;
+        config.hypervisor_config.memory_info.overhead_memory = 0;
+        // Where snapshots are stored does not affect the guest configuration.
+        config.hypervisor_config.factory = Default::default();
+    }
 
     Ok(serde_json::to_value(config)?)
 }
@@ -81,7 +111,7 @@ fn validate_factory_config(mut toml_config: TomlConfig) -> Result<(TomlConfig, F
         .setup_config(&mut toml_config)
         .context("setup template vm size")?;
 
-    let factory_config = FactoryConfig::new(&toml_config);
+    let factory_config = FactoryConfig::new(&toml_config)?;
 
     if !factory_config.template {
         return Err(anyhow!("vm factory is not enabled"));
@@ -97,7 +127,7 @@ pub async fn init_factory_command(toml_config: TomlConfig) -> Result<()> {
         .await
         .context("new factory")?;
 
-    info!(sl!(), "create vm factory successfully");
+    info!(sl!(), "create vm factory successfully"; "template_path" => ?factory_config.template_path);
 
     Ok(())
 }
@@ -116,15 +146,10 @@ pub async fn destroy_factory_command(toml_config: TomlConfig) -> Result<()> {
 }
 
 pub async fn status_factory_command(toml_config: TomlConfig) -> Result<()> {
-    let (toml_config, mut factory_config) = validate_factory_config(toml_config)?;
-
-    if new_factory(&mut factory_config, toml_config, true)
-        .await
-        .is_ok()
-    {
-        info!(sl!(), "vm factory is on");
-    } else {
-        info!(sl!(), "vm factory is off");
+    let (_, factory_config) = validate_factory_config(toml_config)?;
+    match factory_config.matching_path() {
+        Ok(path) => info!(sl!(), "vm factory is on"; "template_path" => ?path),
+        Err(err) => info!(sl!(), "vm factory is off"; "reason" => %err),
     }
 
     Ok(())
@@ -138,7 +163,7 @@ pub async fn new_factory(
     if !config.template {
         anyhow::bail!("template must be enabled");
     } else {
-        let path: PathBuf = config.template_path.clone().into();
+        let path = config.template_path.clone();
         if fetch_only {
             Template::fetch(config.vm_config.clone(), path).context("fetch VM template")?;
         } else {
@@ -152,7 +177,7 @@ pub async fn new_factory(
 }
 
 pub fn close_factory(config: &mut FactoryConfig) -> Result<()> {
-    let state_path = Path::new(&config.template_path);
+    let state_path = &config.template_path;
 
     // Check if the path exists
     if !state_path.exists() {
@@ -188,7 +213,9 @@ pub fn close_factory(config: &mut FactoryConfig) -> Result<()> {
 mod tests {
     use super::*;
     use common::RuntimeHandler;
-    use kata_types::annotations::cri_containerd::SANDBOX_MEM_KEY;
+    use kata_types::annotations::cri_containerd::{
+        SANDBOX_CPU_PERIOD_KEY, SANDBOX_CPU_QUOTA_KEY, SANDBOX_MEM_KEY,
+    };
 
     fn qemu_static_config(template_path: &Path) -> TomlConfig {
         crate::VirtContainer::init().unwrap();
@@ -222,21 +249,137 @@ static_sandbox_resource_mgmt = true
         config
     }
 
+    fn save_fixture(config: &FactoryConfig) {
+        fs::create_dir_all(&config.template_path).unwrap();
+        fs::write(config.template_path.join("memory"), b"memory").unwrap();
+        fs::write(config.template_path.join("state"), b"state").unwrap();
+        Template::new(config.vm_config.clone(), config.template_path.clone())
+            .save_vm_config()
+            .unwrap();
+    }
+
     #[test]
     fn template_is_used_only_when_its_saved_vm_config_matches() {
         let dir = tempfile::tempdir().unwrap();
         let config = qemu_static_config(dir.path());
         let (_, factory_config) = validate_factory_config(config.clone()).unwrap();
         let unlimited = sandbox_config(&config, HashMap::new());
-        assert!(check_template_vm_config(&unlimited).is_err());
+        assert!(matching_template_path(&unlimited).is_err());
 
-        Template::new(factory_config.vm_config, dir.path().to_path_buf())
-            .save_vm_config()
-            .unwrap();
-        assert!(check_template_vm_config(&unlimited).is_ok());
+        save_fixture(&factory_config);
+        assert_eq!(matching_template_path(&unlimited).unwrap(), dir.path());
 
         let limits = HashMap::from([(SANDBOX_MEM_KEY.to_string(), (512u64 << 20).to_string())]);
         let limited = sandbox_config(&config, limits);
-        assert!(check_template_vm_config(&limited).is_err());
+        assert!(matching_template_path(&limited).is_err());
+
+        fs::remove_file(dir.path().join("vm_config.json")).unwrap();
+        assert!(factory_config.matching_path().is_err());
+    }
+
+    #[test]
+    fn template_pool_matches_boot_vcpus() {
+        for (overhead, effective_vcpus) in [(0.18, 1.18), (0.121, 1.121)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = qemu_static_config(dir.path());
+            let hv = profile.hypervisor.get_mut("qemu").unwrap();
+            hv.factory.template_pool = Some(dir.path().display().to_string());
+            hv.cpu_info.default_vcpus = effective_vcpus;
+            hv.cpu_info.overhead_vcpus = overhead;
+            hv.memory_info.default_memory = 768;
+            hv.memory_info.overhead_memory = 0;
+            let mut sandbox = sandbox_config(
+                &profile,
+                HashMap::from([
+                    (SANDBOX_CPU_PERIOD_KEY.into(), "100000".into()),
+                    (SANDBOX_CPU_QUOTA_KEY.into(), "100000".into()),
+                    (SANDBOX_MEM_KEY.into(), (768_u64 << 20).to_string()),
+                ]),
+            );
+            let (_, template) = validate_factory_config(profile).unwrap();
+            save_fixture(&template);
+            assert_eq!(
+                matching_template_path(&sandbox).unwrap(),
+                template.template_path
+            );
+
+            let cpu = &mut sandbox.hypervisor.get_mut("qemu").unwrap().cpu_info;
+            cpu.default_vcpus = 1.0;
+            assert!(matching_template_path(&sandbox).is_err());
+            let cpu = &mut sandbox.hypervisor.get_mut("qemu").unwrap().cpu_info;
+            cpu.default_vcpus = effective_vcpus;
+            cpu.default_maxvcpus = 4;
+            assert!(matching_template_path(&sandbox).is_err());
+        }
+    }
+
+    #[test]
+    fn template_pool_selects_the_effective_sandbox_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = qemu_static_config(&dir.path().join("legacy"));
+        let hypervisor = config.hypervisor.get_mut("qemu").unwrap();
+        hypervisor.factory.template_pool = Some(dir.path().join("pool").display().to_string());
+        hypervisor.cpu_info.default_vcpus = 1.0;
+        hypervisor.memory_info.default_memory = 768;
+        hypervisor.memory_info.default_maxmemory = 768;
+        hypervisor.memory_info.overhead_memory = 32;
+        let (_, default) = validate_factory_config(config.clone()).unwrap();
+        save_fixture(&default);
+
+        let sandbox = |cpus: u32, mib: u64| {
+            sandbox_config(
+                &config,
+                HashMap::from([
+                    (SANDBOX_MEM_KEY.to_string(), (mib << 20).to_string()),
+                    (SANDBOX_CPU_PERIOD_KEY.to_string(), "100000".to_string()),
+                    (
+                        SANDBOX_CPU_QUOTA_KEY.to_string(),
+                        (cpus * 100000).to_string(),
+                    ),
+                ]),
+            )
+        };
+        let large = sandbox(1, 512);
+        let more_cpus = sandbox(2, 512);
+        let unavailable = sandbox(1, 1024);
+        assert!(matching_template_path(&large).is_err());
+
+        // Factory init for the larger spec uses effective defaults rather than
+        // the annotations that a real sandbox receives from the caller.
+        let mut profile = large.clone();
+        let hv = profile.hypervisor.get_mut("qemu").unwrap();
+        assert_eq!(hv.memory_info.default_memory, 544);
+        hv.memory_info.overhead_memory = 0;
+        hv.factory.template_path = "/unused".into();
+        let (_, large_template) = validate_factory_config(profile).unwrap();
+        save_fixture(&large_template);
+        assert!(matching_template_path(&more_cpus).is_err());
+        let (_, cpu_template) = validate_factory_config(more_cpus.clone()).unwrap();
+        save_fixture(&cpu_template);
+        assert_ne!(cpu_template.template_path, large_template.template_path);
+        assert_eq!(
+            matching_template_path(&more_cpus).unwrap(),
+            cpu_template.template_path
+        );
+
+        let default_vm = sandbox_config(&config, HashMap::new());
+        assert_ne!(default.template_path, large_template.template_path);
+        assert_eq!(
+            matching_template_path(&default_vm).unwrap(),
+            default.template_path
+        );
+        assert_eq!(
+            matching_template_path(&sandbox(1, 768 - 32)).unwrap(),
+            default.template_path
+        );
+        assert_eq!(
+            matching_template_path(&large).unwrap(),
+            large_template.template_path
+        );
+        assert!(matching_template_path(&unavailable).is_err());
+
+        fs::remove_file(large_template.template_path.join("state")).unwrap();
+        assert!(matching_template_path(&large).is_err());
+        assert!(matching_template_path(&default_vm).is_ok());
     }
 }

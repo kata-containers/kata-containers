@@ -29,7 +29,7 @@ use ttrpc::{
     r#async::{Server as TtrpcServer, TtrpcContext},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cgroups::FreezerState;
 use oci::{Hooks, LinuxNamespace, Spec};
 use oci_spec::runtime as oci;
@@ -355,6 +355,9 @@ impl AgentService {
         let mut s = self.sandbox.lock().await;
         s.container_mounts.insert(cid.clone(), m);
 
+        if use_sandbox_pidns {
+            s.ensure_shared_pidns().await?;
+        }
         update_container_namespaces(&s, &mut oci, use_sandbox_pidns)?;
 
         // Append guest hooks
@@ -2666,7 +2669,9 @@ pub(crate) async fn cdh_secure_mount(
     mkfs_opts: &str,
 ) -> Result<()> {
     if !confidential_data_hub::is_cdh_client_initialized() {
-        return Ok(());
+        bail!(
+            "cannot securely mount device {device_id} at {mount_point}: CDH client not initialized"
+        );
     }
 
     let integrity = AGENT_CONFIG.secure_storage_integrity.to_string();

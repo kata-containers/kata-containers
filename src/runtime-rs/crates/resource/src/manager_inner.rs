@@ -101,6 +101,7 @@ impl ResourceManagerInner {
         toml_config: Arc<TomlConfig>,
         init_size_manager: InitialSizeManager,
         attach_runtime: bool,
+        cgroup_parent: Option<&str>,
     ) -> Result<Self> {
         let topo_config = TopologyConfigInfo::new(&toml_config);
         // create device manager
@@ -153,21 +154,22 @@ impl ResourceManagerInner {
         // recorded until the sandbox exists and saves its state, so a failure
         // after either leaves it behind. Create the cgroups last, when nothing
         // else can fail, and remove the swap directory if they fail.
-        let cgroups_resource = match CgroupsResource::new(sid, &toml_config, attach_runtime) {
-            Ok(cgroups_resource) => cgroups_resource,
-            Err(e) => {
-                if let Some(swap) = &swap_resource {
-                    if let Err(clean_err) = swap.clean().await {
-                        warn!(
+        let cgroups_resource =
+            match CgroupsResource::new(sid, &toml_config, attach_runtime, cgroup_parent) {
+                Ok(cgroups_resource) => cgroups_resource,
+                Err(e) => {
+                    if let Some(swap) = &swap_resource {
+                        if let Err(clean_err) = swap.clean().await {
+                            warn!(
                             sl!(),
                             "failed to remove the swap directory after the cgroups failed: {:#}",
                             clean_err
                         );
+                        }
                     }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         Ok(Self {
             sid: sid.to_string(),
             toml_config,
@@ -728,8 +730,10 @@ impl ResourceManagerInner {
                     }
                 }
                 LinuxDeviceType::C => {
-                    let host_path = get_host_path(DEVICE_TYPE_CHAR, d.major(), d.minor())
-                        .context("get host path failed")?;
+                    let host_path =
+                        get_host_path(DEVICE_TYPE_CHAR, d.major(), d.minor(), Some(d.path()))
+                            .context("get host path failed")?;
+
                     // First of all, filter vfio devices.
                     if !host_path.starts_with("/dev/vfio") {
                         continue;
@@ -1592,7 +1596,7 @@ where
 /// reliable source. Any failure is logged and treated as not-read-only so it
 /// can never flip a positive signal back.
 fn block_device_node_is_readonly(major: i64, minor: i64) -> bool {
-    let host_path = match get_host_path(DEVICE_TYPE_BLOCK, major, minor) {
+    let host_path = match get_host_path(DEVICE_TYPE_BLOCK, major, minor, None) {
         Ok(path) if !path.is_empty() => path,
         Ok(_) => return false,
         Err(e) => {

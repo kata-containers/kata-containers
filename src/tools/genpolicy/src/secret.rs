@@ -35,7 +35,9 @@ pub struct Secret {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     r#type: Option<String>,
-    // TODO: additional fields.
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stringData: Option<BTreeMap<String, String>>,
 }
 
 impl Secret {
@@ -44,6 +46,14 @@ impl Secret {
             if let Some(name) = &key_ref.name {
                 if let Some(my_name) = &self.metadata.name {
                     if my_name.eq(name) {
+                        // According to the Kubernetes specs for Secrets, stringData content takes
+                        // precedence over data content.
+                        if let Some(stringData) = &self.stringData {
+                            if let Some(value) = stringData.get(&key_ref.key) {
+                                return Some(value.clone());
+                            }
+                        }
+
                         if let Some(data) = &self.data {
                             if let Some(value) = data.get(&key_ref.key) {
                                 let value_bytes = general_purpose::STANDARD.decode(value).unwrap();
@@ -59,19 +69,28 @@ impl Secret {
         None
     }
 
-    pub fn get_key_value_pairs(&self) -> Option<Vec<String>> {
-        //eg ["key1=secret1", "key2=secret2"]
-        self.data
-            .as_ref()?
-            .keys()
-            .map(|key| {
-                let value = self.data.as_ref().unwrap().get(key).unwrap();
+    fn get_key_value_pairs(&self) -> Vec<String> {
+        let mut merged = BTreeMap::new();
+
+        // According to the Kubernetes specs for Secrets, stringData content takes precedence over
+        // data content.
+        if let Some(stringData) = &self.stringData {
+            merged.extend(stringData.iter().map(|(k, v)| (k.to_owned(), v.to_owned())));
+        }
+
+        if let Some(data) = &self.data {
+            for (key, value) in data {
+                if merged.contains_key(key) {
+                    // Skip decoding values that are overridden anyway and might contain binary data.
+                    continue;
+                }
                 let value_bytes = general_purpose::STANDARD.decode(value).unwrap();
                 let value_string = std::str::from_utf8(&value_bytes).unwrap();
-                format!("{key}={value_string}")
-            })
-            .collect::<Vec<String>>()
-            .into()
+                merged.insert(key.to_owned(), value_string.to_owned());
+            }
+        }
+
+        merged.iter().map(|(k, v)| format!("{k}={v}")).collect()
     }
 }
 
@@ -89,7 +108,7 @@ pub fn get_values(secret_name: &str, secrets: &Vec<Secret>) -> Option<Vec<String
     for secret in secrets {
         if let Some(existing_secret_name) = &secret.metadata.name {
             if existing_secret_name == secret_name {
-                return secret.get_key_value_pairs();
+                return Some(secret.get_key_value_pairs());
             }
         }
     }

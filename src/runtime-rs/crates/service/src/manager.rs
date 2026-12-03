@@ -94,7 +94,7 @@ impl ServiceManager {
                         warn!(sl!(), "failed to acknowledge shutdown: {}", err);
                     }
                     let handler = self.handler.clone();
-                    handler.finish_tracing(self.drain_requests(rx)).await;
+                    handler.finish_shutdown(self.drain_requests(rx)).await;
                     break;
                 }
                 self.handle_message(r, false).await?;

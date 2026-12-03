@@ -34,6 +34,7 @@ use hypervisor::ch::CloudHypervisor;
 use hypervisor::device::topology::PCIePort;
 use hypervisor::device::util::{get_host_path, DEVICE_TYPE_CHAR};
 use hypervisor::remote::Remote;
+use hypervisor::VmmNotSpawned;
 use hypervisor::VsockConfig;
 use hypervisor::HYPERVISOR_REMOTE;
 #[cfg(all(
@@ -205,6 +206,9 @@ pub struct VirtSandbox {
     rescan_lock: Arc<Mutex<()>>,
     cleanup_steps: Arc<Mutex<CleanupSteps>>,
     shutdown_started: Arc<AtomicBool>,
+    // Cancelled when the teardown spawned by shutdown() is done and
+    // Action::Shutdown is queued.
+    shutdown_done: CancellationToken,
     teardown_started: Arc<AtomicBool>,
     // Held until the container exit is on the channel, which shutdown() waits
     // for before it breaks the service loop.
@@ -449,6 +453,7 @@ impl VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_done: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
             exit_pending: Arc::new(watch::channel(false).0),
@@ -866,18 +871,19 @@ impl VirtSandbox {
             if d.typ() != oci::LinuxDeviceType::C {
                 continue;
             }
-            let host_path = match get_host_path(DEVICE_TYPE_CHAR, d.major(), d.minor()) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(
-                        sl!(),
-                        "failed to resolve host path for {:?}: {:?}",
-                        d.path(),
-                        e
-                    );
-                    continue;
-                }
-            };
+            let host_path =
+                match get_host_path(DEVICE_TYPE_CHAR, d.major(), d.minor(), Some(d.path())) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(
+                            sl!(),
+                            "failed to resolve host path for {:?}: {:?}",
+                            d.path(),
+                            e
+                        );
+                        continue;
+                    }
+                };
             // Only process VFIO passthrough devices under /dev/vfio/*.
             // Skip non-VFIO devices and the legacy VFIO control node (/dev/vfio/vfio).
             if !host_path.starts_with("/dev/vfio/") || host_path == "/dev/vfio/vfio" {
@@ -1549,6 +1555,11 @@ impl Sandbox for VirtSandbox {
         // start vm
         inner.vmm_start_attempted = true;
         let started = self.hypervisor.start_vm(10_000).await.context("start vm");
+        // Cleanup waits for a VMM's exit to be confirmed, and one that was
+        // never spawned has none.
+        if started.as_ref().is_err_and(|err| err.is::<VmmNotSpawned>()) {
+            inner.vmm_start_attempted = false;
+        }
         // A start that fails after spawning the VMM gets no exit watcher.
         // stop() then needs the identity to confirm the exit, or cleanup
         // never runs.
@@ -1810,6 +1821,11 @@ impl Sandbox for VirtSandbox {
             .start_vm(10_000)
             .await
             .context("start template vm");
+        // Cleanup waits for a VMM's exit to be confirmed, and one that was
+        // never spawned has none.
+        if started.as_ref().is_err_and(|err| err.is::<VmmNotSpawned>()) {
+            inner.vmm_start_attempted = false;
+        }
         self.remember_vmm_process().await;
         started?;
         info!(sl!(), "vm started from template");
@@ -1953,6 +1969,8 @@ impl Sandbox for VirtSandbox {
         if !self.shutdown_started.swap(true, Ordering::AcqRel) {
             let sandbox = self.clone();
             tokio::spawn(async move {
+                // Release shutdown() waiters however this task ends.
+                let _done = sandbox.shutdown_done.clone().drop_guard();
                 sandbox.monitor.stop().await;
                 sandbox.teardown().await;
                 if let Err(err) = finish_cleanup(
@@ -1983,6 +2001,9 @@ impl Sandbox for VirtSandbox {
                 }
             });
         }
+        // `shim delete` follows the reply and kills what is left in the
+        // sandbox cgroup, this shim included, so reply after the teardown.
+        self.shutdown_done.cancelled().await;
         Ok(())
     }
 
@@ -2516,6 +2537,7 @@ impl Persist for VirtSandbox {
             rescan_lock: Arc::new(Mutex::new(())),
             cleanup_steps: Arc::new(Mutex::new(CleanupSteps::default())),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_done: CancellationToken::new(),
             teardown_started: Arc::new(AtomicBool::new(false)),
             publishing_exit: Arc::new(Mutex::new(())),
             exit_pending: Arc::new(watch::channel(false).0),
@@ -2881,6 +2903,17 @@ mod tests {
     use std::time::Duration;
 
     const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_start_that_spawned_no_vmm_is_told_apart_under_its_context() {
+        let not_spawned = Err::<(), _>(anyhow::Error::new(VmmNotSpawned(anyhow!("held"))))
+            .context("start vm")
+            .unwrap_err();
+        let failed = anyhow!("held").context("start vm");
+
+        assert!(not_spawned.is::<VmmNotSpawned>());
+        assert!(!failed.is::<VmmNotSpawned>());
+    }
 
     #[tokio::test]
     async fn test_sandbox_exit_reaches_a_waiter_that_subscribes_afterwards() {

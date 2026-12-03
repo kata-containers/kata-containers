@@ -146,7 +146,7 @@ kubectl get pod my-pod -o yaml > my-pod.yaml
 $ genpolicy -s -y my-pod.yaml
 ```
 
-# Specify an input `ConfigMap YAML` file
+# Specify an input `ConfigMap` or `Secret` YAML file
 
 `genpolicy` doesn't attach a Policy to [`ConfigMap`](https://kubernetes.io/docs/reference/kubernetes-api/config-and-storage-resources/config-map-v1/) `YAML` files. However, a `ConfigMap` `YAML` file might be required for generating a reasonable Policy for other types of `YAML` files.
 
@@ -173,9 +173,11 @@ spec:
               name: config-map1
 ```
 
-`genpolicy` is not able to generate the Policy data used to verify the expected value of the CONFIG_MAP_VALUE1 environment variable. There are two ways to specify the required `ConfigMap` information:
+`genpolicy` is not able to generate the Policy data used to verify the expected value of the CONFIG_MAP_VALUE1 environment variable.
+The situation is very similar for `Secret` objects.
+There are two ways to specify the required additional resources:
 
-## Specify a `ConfigMap` input `YAML` file in the command line
+## Specify a `ConfigMap` or `Secret` input YAML file on the command line
 
 A user can create for example `test-config.yaml` with the following contents:
 
@@ -191,10 +193,12 @@ data:
 and specify that file in the `genpolicy` command line using the `-c` parameter:
 
 ```bash
-$ genpolicy -c test-config.yaml -y test.yaml
+genpolicy -c test-config.yaml -y test.yaml
 ```
 
-## Add the `ConfigMap` information into the input `YAML` file
+The `-c | --config-file` parameter also accepts `Secret` objects.
+
+## Add the `ConfigMap` or `Secret` information to the input YAML file
 
 The same `ConfigMap` information above can be added to `test.yaml`:
 
@@ -230,5 +234,7 @@ spec:
 and then the `-c` parameter is no longer needed:
 
 ```bash
-$ genpolicy -y test.yaml
+genpolicy -y test.yaml
 ```
+
+For `Secret` objects, the process is exactly the same.

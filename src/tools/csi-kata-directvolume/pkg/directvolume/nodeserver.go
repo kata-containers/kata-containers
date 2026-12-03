@@ -9,10 +9,11 @@ package directvolume
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"kata-containers/csi-kata-directvolume/pkg/spdkrpc"
 	"kata-containers/csi-kata-directvolume/pkg/utils"
@@ -66,24 +67,23 @@ func (dv *directVolume) NodePublishVolume(ctx context.Context, req *csi.NodePubl
 
 	readOnly := req.GetReadonly()
 	volumeID := req.GetVolumeId()
+	volInStat, err := dv.state.GetVolumeByID(volumeID)
+	if err != nil {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found in state: %v", volumeID, err)
+	}
 	attrib := req.GetVolumeContext()
 
 	devicePath := dv.config.VolumeDevices[volumeID]
 
 	if req.VolumeContext[utils.KataContainersDirectVolumeType] == utils.SpdkVolumeTypeName {
 		if devicePath == "" {
-			if vol, err := dv.state.GetVolumeByID(volumeID); err == nil {
-				if dp := vol.Metadata["devicePath"]; dp != "" {
-					devicePath = dp
-					dv.config.VolumeDevices[volumeID] = dp
-					klog.Infof("[SPDK] recovered devicePath from state: %s -> %s", volumeID, dp)
-				} else {
-					return nil, status.Errorf(codes.NotFound,
-						"[SPDK] devicePath not found in state for volume %s", volumeID)
-				}
+			if dp := volInStat.Metadata["devicePath"]; dp != "" {
+				devicePath = dp
+				dv.config.VolumeDevices[volumeID] = dp
+				klog.Infof("[SPDK] recovered devicePath from state: %s -> %s", volumeID, dp)
 			} else {
 				return nil, status.Errorf(codes.NotFound,
-					"[SPDK] volume %s not found in state: %v", volumeID, err)
+					"[SPDK] devicePath not found in state for volume %s", volumeID)
 			}
 		}
 
@@ -98,12 +98,11 @@ func (dv *directVolume) NodePublishVolume(ctx context.Context, req *csi.NodePubl
 	klog.Infof("target %v\nfstype %v\ndevice %v\nreadonly %v\nvolumeID %v\n",
 		targetPath, fsType, devicePath, readOnly, volumeID)
 
-	options := []string{"bind"}
+	accessMode := "rw"
 	if readOnly {
-		options = append(options, "ro")
-	} else {
-		options = append(options, "rw")
+		accessMode = "ro"
 	}
+	options := []string{"bind", accessMode}
 
 	stagingTargetPath := req.GetStagingTargetPath()
 
@@ -120,35 +119,39 @@ func (dv *directVolume) NodePublishVolume(ctx context.Context, req *csi.NodePubl
 		return nil, status.Error(codes.Aborted, errMsg)
 	}
 
-	// kata-containers DirectVolume add
+	// kata-containers DirectVolume add.
+	//
+	// Forward only the access mode. "bind" is for the host-side CSI
+	// bind-mount: kata-agent's parse_mount_options() turns it into
+	// MS_BIND, and mount(2) with MS_BIND on a block device is rejected
+	// by the kernel (see #11296).
+	//
+	// Forward the pod's fsGroup (sent by kubelet because we advertise
+	// VOLUME_MOUNT_GROUP in NodeGetCapabilities) into MountInfo.json
+	// under the "fsGroup" key. kata-runtime parses it and forwards it
+	// to kata-agent as Storage.fs_group, which chowns the filesystem
+	// root after the in-guest mount.
+	kataMetadata := attrib
+	if mv := req.GetVolumeCapability().GetMount(); mv != nil && mv.GetVolumeMountGroup() != "" {
+		kataMetadata = maps.Clone(attrib)
+		if kataMetadata == nil {
+			kataMetadata = make(map[string]string, 1)
+		}
+		kataMetadata["fsGroup"] = mv.GetVolumeMountGroup()
+	}
+
 	mountInfo := utils.MountInfo{
 		VolumeType: volType,
 		Device:     devicePath,
 		FsType:     fsType,
-		Metadata:   attrib,
-		Options:    options,
+		Metadata:   kataMetadata,
+		Options:    []string{accessMode},
 	}
 	if err := utils.AddDirectVolume(targetPath, mountInfo); err != nil {
 		klog.Errorf("add direct volume with source %s and mountInfo %v failed", targetPath, mountInfo)
 		return nil, err
 	}
 	klog.Infof("add direct volume successfully.")
-
-	volInStat, err := dv.state.GetVolumeByID(volumeID)
-	if err != nil {
-		capInt64, _ := strconv.ParseInt(req.VolumeContext[utils.CapabilityInBytes], 10, 64)
-		volName := req.VolumeContext[utils.DirectVolumeName]
-		kind := req.VolumeContext[storageKind]
-		vol, err := dv.createVolume(volumeID, volName, capInt64, kind)
-		if err != nil {
-			return nil, err
-		}
-		vol.NodeID = dv.config.NodeID
-		vol.Published.Add(targetPath)
-		klog.Infof("create volume %v successfully", vol)
-
-		return &csi.NodePublishVolumeResponse{}, nil
-	}
 
 	volInStat.NodeID = dv.config.NodeID
 	volInStat.Published.Add(targetPath)
@@ -181,7 +184,10 @@ func (dv *directVolume) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUn
 
 	// Unmount only if the target path is really a mount point.
 	if isMnt, err := dv.config.safeMounter.IsMountPoint(targetPath); err != nil {
-		return nil, status.Error(codes.Internal, fmt.Sprintf("check target path: %v", err))
+		// An absent target means the volume is already unpublished.
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, status.Error(codes.Internal, fmt.Sprintf("check target path: %v", err))
+		}
 	} else if isMnt {
 		// Unmounting the image or filesystem.
 		err = dv.config.safeMounter.Unmount(targetPath)
@@ -273,7 +279,10 @@ func (dv *directVolume) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnst
 
 	// Unmount only if the target path is really a mount point.
 	if isMnt, err := dv.config.safeMounter.IsMountPoint(stagingTargetPath); err != nil {
-		return nil, status.Error(codes.Internal, fmt.Sprintf("check staging target path: %v", err))
+		// An absent target means the volume is already unstaged.
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, status.Error(codes.Internal, fmt.Sprintf("check staging target path: %v", err))
+		}
 	} else if isMnt {
 		err = dv.config.safeMounter.Unmount(stagingTargetPath)
 		if err != nil {
@@ -281,15 +290,8 @@ func (dv *directVolume) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnst
 		}
 	}
 
-	if deviceUpperPath, err := utils.GetStoragePath(dv.config.StoragePath, volumeID); err != nil {
-		return nil, status.Error(codes.Internal, fmt.Sprintf("get device UpperPath %s failed: %v", deviceUpperPath, err))
-	} else {
-		if err = os.RemoveAll(deviceUpperPath); err != nil {
-			return nil, status.Error(codes.Internal, fmt.Sprintf("remove device upper path: %s failed %v", deviceUpperPath, err.Error()))
-		}
-		klog.Infof("direct volume %s has been removed.", deviceUpperPath)
-	}
-
+	// The raw disk is allocated by CreateVolume and released by
+	// DeleteVolume; unstaging only undoes the node-local staging.
 	if err := os.RemoveAll(stagingTargetPath); err != nil {
 		return nil, status.Error(codes.Internal, fmt.Sprintf("remove staging target path: %v", err))
 	}
@@ -344,6 +346,22 @@ func (dv *directVolume) NodeGetCapabilities(ctx context.Context, req *csi.NodeGe
 			Type: &csi.NodeServiceCapability_Rpc{
 				Rpc: &csi.NodeServiceCapability_RPC{
 					Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+				},
+			},
+		},
+		{
+			// Tells kubelet that NodePublishVolume should be called
+			// with VolumeMountGroup set to the pod's fsGroup. We
+			// write the value into MountInfo.json under the
+			// "fsGroup" key; kata-runtime parses it and forwards
+			// it to kata-agent as Storage.fs_group, so kata-agent
+			// chowns the fresh fs root to that gid after mount
+			// (otherwise the freshly formatted ext4 root is owned
+			// by uid:gid 0:0 and non-root containers fail with
+			// EACCES on first write).
+			Type: &csi.NodeServiceCapability_Rpc{
+				Rpc: &csi.NodeServiceCapability_RPC{
+					Type: csi.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP,
 				},
 			},
 		},
@@ -425,16 +443,24 @@ func (dv *directVolume) stageSPDKVolume(req *csi.NodeStageVolumeRequest, volumeI
 }
 
 func (dv *directVolume) stageDirectVolume(req *csi.NodeStageVolumeRequest, volumeID string) (*csi.NodeStageVolumeResponse, error) {
-	capacityInBytes := req.VolumeContext[utils.CapabilityInBytes]
-	devicePath, err := utils.CreateDirectBlockDevice(volumeID, capacityInBytes, dv.config.StoragePath)
+	volInStat, err := dv.state.GetVolumeByID(volumeID)
 	if err != nil {
-		errMsg := status.Errorf(codes.Internal, "setup storage for volume '%s' failed", volumeID)
-		return &csi.NodeStageVolumeResponse{}, errMsg
+		return nil, status.Errorf(codes.NotFound, "volume %s not found in state: %v", volumeID, err)
+	}
+
+	// The raw disk is allocated by CreateVolume. Never recreate a missing one
+	// here, as that would hand the workload an empty filesystem.
+	devicePath := volInStat.Metadata["backingFile"]
+	if devicePath == "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s has no backing device", volumeID)
+	}
+	if _, err := os.Stat(devicePath); err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "backing device %s of volume %s is not available: %v", devicePath, volumeID, err)
 	}
 
 	// /full_path_on_host/VolumeId/
 	stagingTargetPath := req.GetStagingTargetPath()
-	deviceUpperPath := filepath.Dir(*devicePath)
+	deviceUpperPath := filepath.Dir(devicePath)
 	if canMnt, err := utils.CanDoBindmount(dv.config.safeMounter, stagingTargetPath); err != nil {
 		return nil, err
 	} else if !canMnt {
@@ -454,28 +480,13 @@ func (dv *directVolume) stageDirectVolume(req *csi.NodeStageVolumeRequest, volum
 		fsType = utils.DefaultFsType
 	}
 
-	if err := dv.config.safeMounter.SafeFormatWithFstype(*devicePath, fsType, options); err != nil {
+	if err := dv.config.safeMounter.SafeFormatWithFstype(devicePath, fsType, options); err != nil {
 		return nil, err
 	}
 
-	dv.config.VolumeDevices[volumeID] = *devicePath
+	dv.config.VolumeDevices[volumeID] = devicePath
 
 	klog.Infof("directvolume: volume %s has been staged.", stagingTargetPath)
-
-	volInStat, err := dv.state.GetVolumeByID(req.VolumeId)
-	if err != nil {
-		capInt64, _ := strconv.ParseInt(req.VolumeContext[utils.CapabilityInBytes], 10, 64)
-		volName := req.VolumeContext[utils.DirectVolumeName]
-		kind := req.VolumeContext[storageKind]
-		vol, err := dv.createVolume(volumeID, volName, capInt64, kind)
-		if err != nil {
-			return nil, err
-		}
-		vol.Staged.Add(stagingTargetPath)
-
-		klog.Infof("create volume %v successfully", vol)
-		return &csi.NodeStageVolumeResponse{}, nil
-	}
 
 	if volInStat.Staged.Has(stagingTargetPath) {
 		klog.V(4).Infof("Volume %q is already staged at %q, nothing to do.", req.VolumeId, stagingTargetPath)

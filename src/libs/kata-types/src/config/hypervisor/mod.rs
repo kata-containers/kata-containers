@@ -1103,7 +1103,7 @@ fn default_guest_swap_create_threshold_secs() -> u64 {
 
 /// Get host memory size in MiB.
 /// Retrieves the total physical memory of the host across different platforms.
-fn host_memory_mib() -> io::Result<u64> {
+pub fn host_memory_mib() -> io::Result<u64> {
     // Select a platform-specific implementation via a function pointer.
     let get_memory: fn() -> io::Result<u64> = {
         #[cfg(target_os = "linux")]
@@ -1716,6 +1716,10 @@ pub struct Factory {
     /// Example: "/run/vc/vm/template"
     #[serde(default)]
     pub template_path: String,
+
+    /// Optional absolute directory holding templates keyed by effective VM configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_pool: Option<String>,
 }
 
 /// Common configuration information for hypervisors.

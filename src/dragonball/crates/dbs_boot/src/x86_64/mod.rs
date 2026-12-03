@@ -262,6 +262,10 @@ mod tests {
         let kvm = Kvm::new().unwrap();
         let vm = kvm.create_vm().unwrap();
         let vcpu = vm.create_vcpu(0).unwrap();
+        let cpuid = kvm
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        vcpu.set_cpuid2(&cpuid).unwrap();
         let gm = create_guest_mem();
         let gdt_table: [u64; layout::BOOT_GDT_MAX] = [
             gdt_entry(0, 0, 0),            // NULL
