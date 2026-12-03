@@ -189,6 +189,16 @@ impl Settings {
                 }
             }
         }
+        // Guest-pulled images have no host EROFS layers for the declared root hashes to match.
+        if settings.cluster_config.guest_pull
+            && settings.common.image_layer_verification
+                == policy::ImageLayerVerification::HostErofsDmVerity
+        {
+            panic!(
+                "The settings field <common.image_layer_verification> \"host-erofs-dm-verity\" \
+                requires <cluster_config.guest_pull> to be false."
+            );
+        }
     }
 }
 
@@ -219,6 +229,15 @@ mod tests {
             settings.cluster_config.runtime_api,
             policy::RuntimeApi::Sandbox
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "requires <cluster_config.guest_pull> to be false")]
+    fn host_erofs_dm_verity_rejects_guest_pull() {
+        load_patched(serde_json::json!([
+            {"op": "replace", "path": "/common/image_layer_verification", "value": "host-erofs-dm-verity"},
+            {"op": "replace", "path": "/cluster_config/guest_pull", "value": true}
+        ]));
     }
 
     #[test]
