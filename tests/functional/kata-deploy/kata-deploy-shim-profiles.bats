@@ -152,6 +152,39 @@ EOF
 		"kata-nvidia-cpu-custom:qemu-nvidia-cpu:::amd64,arm64" ]]
 }
 
+@test "Helm template: the built-in PVM class is opt-in and amd64 only" {
+	local profile rendered handler class arch
+	profile="${CHART_PATH}/try-kata-pvm.values.yaml"
+	handler=kata-qemu-pvm-runtime-rs
+	[[ "$(render)" != *"${handler}"* ]]
+	[[ "$(runtime_classes)" == "$(runtime_classes -f "${profile}" | grep -vx "${handler}")" ]]
+	rendered=$(render -f "${profile}")
+	[[ "${rendered}" != *custom-runtimes.list* ]]
+	[[ " $(env_value "${rendered}" SHIMS_X86_64) " == *" qemu-pvm-runtime-rs "* ]]
+	for arch in AARCH64 S390X PPC64LE; do
+		[[ " $(env_value "${rendered}" "SHIMS_${arch}") " != *" qemu-pvm-runtime-rs "* ]]
+	done
+	[[ "$(env_value "${rendered}" DEFAULT_SHIM_X86_64)" == qemu-runtime-rs ]]
+
+	class=$(yq -r 'select(.kind == "RuntimeClass" and .metadata.name == "kata-qemu-pvm-runtime-rs")' <<<"${rendered}")
+	[[ "$(yq -r '.metadata.name' <<<"${class}")" == "${handler}" ]]
+	[[ "$(yq -r '.handler' <<<"${class}")" == "${handler}" ]]
+	[[ "$(yq -r '.scheduling.nodeSelector."kubernetes.io/arch"' <<<"${class}")" == amd64 ]]
+	[[ "$(yq -r '.scheduling.nodeSelector."katacontainers.io/pvm"' <<<"${class}")" == true ]]
+}
+
+@test "PVM installs the Rust shim, standard QEMU and PVM guest component" {
+	local manifest components
+	manifest="${CHART_PATH}/../../shim-components.json"
+	[[ "$(yq -r '.shims."qemu-pvm-runtime-rs" | keys | .[]' "${manifest}")" == x86_64 ]]
+	components=$(yq -r '.shims."qemu-pvm-runtime-rs".x86_64[]' "${manifest}")
+	grep -Fxq shim-v2-rust <<<"${components}"
+	grep -Fxq qemu <<<"${components}"
+	grep -Fxq kernel-pvm-experimental <<<"${components}"
+	! grep -Fxq qemu-no-shared-fs <<<"${components}"
+	! grep -Fxq kernel-pvm-experimental <<<"$(yq -r '.shims."qemu-runtime-rs".x86_64[]' "${manifest}")"
+}
+
 @test "Helm template: a profile sets up every snapshotter its shims are mapped to" {
 	# A shim mapped to a snapshotter that was never set up fails at pod start, and
 	# a profile is the one place that can get this right for the shims it ships.
