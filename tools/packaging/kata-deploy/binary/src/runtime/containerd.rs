@@ -26,7 +26,7 @@ struct ContainerdRuntimeParams {
     container_annotations: String,
     /// Optional snapshotter to configure
     snapshotter: Option<String>,
-    /// Effective SandboxAPI selection for this handler.
+    /// SandboxAPI selection for this handler, confirmed with the daemon.
     sandbox_api: SandboxApiConfig,
 }
 
@@ -75,14 +75,42 @@ pub async fn containerd_sandboxer_check(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn sandboxer_socket_path(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value.strip_prefix("unix://").unwrap_or(value));
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
 async fn effective_sandbox_api(
     config: &Config,
     base: &str,
     custom: Option<&str>,
 ) -> Result<SandboxApiConfig> {
-    Ok(SandboxApiConfig {
-        enabled: sandbox_api_requested(config, base, custom).await?,
-    })
+    if !sandbox_api_requested(config, base, custom).await? {
+        return Ok(SandboxApiConfig::default());
+    }
+    // The version does not tell whether the running daemon has a usable shim
+    // sandbox controller: the plugin can be disabled or fail to initialize.
+    let socket = std::env::var("CONTAINERD_SANDBOXER_SOCKET")
+        .ok()
+        .and_then(|value| sandboxer_socket_path(&value))
+        .with_context(|| {
+            format!(
+                "The shim sandboxer was requested for {base}, but there is no local containerd socket to check it with"
+            )
+        })?;
+    let available = utils::containerd::sandbox_api_available(&socket)
+        .await
+        .with_context(|| {
+            format!(
+                "The shim sandboxer was requested for {base}, but containerd could not be asked for its sandbox controllers"
+            )
+        })?;
+    if !available {
+        anyhow::bail!(
+            "The shim sandboxer was requested for {base}, but containerd's shim sandbox controller is missing, disabled, or failed to initialize"
+        );
+    }
+    Ok(SandboxApiConfig { enabled: true })
 }
 
 fn format_toml_string_array(values: &[String]) -> String {
@@ -1250,6 +1278,61 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Go runtime"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_api_request_fails_without_a_usable_controller() {
+        let base = "qemu-runtime-rs";
+        let mut config = test_config(base, "/opt/kata");
+        config.sandboxer_handler_mapping_for_arch = Some(format!("{base}:shim"));
+        config.container_runtime_version = Some("containerd://2.4.0".into());
+        let original_socket = std::env::var_os("CONTAINERD_SANDBOXER_SOCKET");
+
+        std::env::remove_var("CONTAINERD_SANDBOXER_SOCKET");
+        let error = effective_sandbox_api(&config, base, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("no local containerd socket"));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "CONTAINERD_SANDBOXER_SOCKET",
+            dir.path().join("missing.sock"),
+        );
+        let error = effective_sandbox_api(&config, base, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("could not be asked"));
+        // The daemon is only asked on behalf of a shim request.
+        assert!(
+            !effective_sandbox_api(&config, base, Some("podsandbox"))
+                .await
+                .unwrap()
+                .enabled
+        );
+
+        if let Some(original) = original_socket {
+            std::env::set_var("CONTAINERD_SANDBOXER_SOCKET", original);
+        } else {
+            std::env::remove_var("CONTAINERD_SANDBOXER_SOCKET");
+        }
+    }
+
+    #[test]
+    fn sandboxer_socket_accepts_only_absolute_local_paths() {
+        assert_eq!(
+            sandboxer_socket_path("unix:///custom/run/runtime.sock"),
+            Some(PathBuf::from("/custom/run/runtime.sock"))
+        );
+        assert_eq!(
+            sandboxer_socket_path("/run/containerd/containerd.sock"),
+            Some(PathBuf::from("/run/containerd/containerd.sock"))
+        );
+        assert!(sandboxer_socket_path("tcp://localhost:1234").is_none());
+        assert!(sandboxer_socket_path("").is_none());
     }
 
     #[tokio::test]
