@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: envfrom
+data:
+  ENVFROMMAP1: "1"
+  ENVFROMMAP2: "2"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: envfrom
+data:
+  ENVFROMSEC1: MQ== # 1
+  ENVFROMSEC2: MQ== # 1, but should be overridden by stringData
+stringData:
+  ENVFROMSEC2: override
