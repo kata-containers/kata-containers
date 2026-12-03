@@ -2755,6 +2755,42 @@ func (k *kataAgent) check(ctx context.Context) error {
 	return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
 }
 
+// checkFastVerifiedTimeout bounds the initial probe in checkFast. A restored VM
+// has reset every vsock connection, so the first CheckRequest rides a transport
+// the guest will never answer. A quick timeout fails that probe fast and lets
+// checkFast rebuild the client before the caller's real RPCs, instead of
+// blocking for the full checkRequestTimeout on a dead connection.
+var checkFastProbeTimeout = 1500 * time.Millisecond
+
+// checkFast is a restore-aware liveness probe. It first issues a CheckRequest
+// under a short deadline; if that times out (expected on a stale transport) it
+// reconnects and retries once under the caller's normal timeout. This collapses
+// the post-restore "wait the full check timeout, then reconnect" cost to roughly
+// the probe timeout while keeping the reconnect-and-retry safety net of check.
+func (k *kataAgent) checkFast(ctx context.Context) error {
+	gen := k.clientGen.Load()
+
+	probeCtx, cancel := context.WithTimeout(ctx, checkFastProbeTimeout)
+	_, err := k.sendReq(probeCtx, &grpc.CheckRequest{})
+	cancel()
+	if err == nil {
+		return nil
+	}
+	if err.Error() != context.DeadlineExceeded.Error() && !isConnResetErr(err) {
+		return fmt.Errorf("Failed to Check if grpc server is working: %s", err)
+	}
+
+	k.Logger().WithError(err).Info("agent fast check timed out, reconnecting and retrying once")
+	if reconnErr := k.reconnectAtGen(ctx, gen); reconnErr != nil {
+		k.Logger().WithError(reconnErr).Warn("reconnect after fast check timeout failed")
+		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
+	}
+	if _, retryErr := k.sendReq(ctx, &grpc.CheckRequest{}); retryErr == nil {
+		return nil
+	}
+	return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
+}
+
 // isConnResetErr reports whether err is a connection-level failure that a
 // fresh client can plausibly fix: the transport was closed or reset under us.
 // RPC-level errors (real agent replies, policy denials) are not in this set,

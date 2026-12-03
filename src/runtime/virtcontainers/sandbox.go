@@ -1991,7 +1991,13 @@ func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.C
 	// startSandbox; the restore path previously skipped it, which showed up as
 	// intermittent "create container timeout" right after a confirmed VM
 	// snapshot load.
-	if err := s.agent.check(ctx); err != nil {
+	//
+	// Use checkFast: the post-restore first RPC is *always* on a reset
+	// transport, so the plain check() would block for the full 30s check
+	// timeout before it reconnects. checkFast probes under a short deadline
+	// first, collapsing that fixed cost to ~1.5s while keeping the same
+	// reconnect-and-retry safety net.
+	if err := s.agent.checkFast(ctx); err != nil {
 		return fmt.Errorf("restore agent liveness check failed: %w", err)
 	}
 
