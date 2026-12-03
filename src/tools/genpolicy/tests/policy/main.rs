@@ -473,6 +473,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_image_layer_verification() {
+        // The expected root hashes depend on the erofs-utils version; they match the
+        // 1.8.10 CI installs.
+        if std::process::Command::new("mkfs.erofs")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: mkfs.erofs not found");
+            return;
+        }
+        runtests("createcontainer/image_layer_verification").await;
+    }
+
+    #[tokio::test]
     async fn test_create_container_sysctls() {
         runtests("createcontainer/sysctls").await;
     }
