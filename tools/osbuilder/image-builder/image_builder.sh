@@ -215,7 +215,7 @@ check_rootfs() {
 		"no")
 			# Check if we have alternative init systems installed
 			# For now check if we have NVRC
-			if readlink "${rootfs}/sbin/init" | grep -q "NVRC"; then
+			if grep -q "NVRC" < <(readlink "${rootfs}/sbin/init"); then
 				OK "init is NVRC"
 				return 0
 			fi
@@ -376,7 +376,7 @@ format_loop() {
 			# DAX and reflink cannot be used together!
 			# Explicitly disable reflink, if it fails then reflink
 			# is not supported and '-m reflink=0' is not needed.
-			if mkfs.xfs -m reflink=0 -q -f -b size="${block_size}" "${device}p1" 2>&1 | grep -q "unknown option"; then
+			if grep -q "unknown option" < <(mkfs.xfs -m reflink=0 -q -f -b size="${block_size}" "${device}p1" 2>&1); then
 				mkfs.xfs -q -f -b size="${block_size}" "${device}p1"
 			fi
       return 0

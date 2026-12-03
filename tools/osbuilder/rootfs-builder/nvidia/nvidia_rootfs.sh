@@ -559,7 +559,7 @@ compress_rootfs() {
 	# For some unobvious reason libc has executable bit set
 	# clean this up otherwise the find -executable will not work correctly
 	find . -type f -name "*.so.*" | while IFS= read -r file; do
-		if ! file "${file}" | grep -q ELF; then
+		if ! grep -q ELF < <(file "${file}"); then
 			echo "nvidia: skip stripping file: ${file} ($(file -b "${file}"))"
 			continue
 		fi
@@ -573,7 +573,7 @@ compress_rootfs() {
 			echo "nvidia: skip compressing executable (special permissions): ${file} ($(file -b "${file}"))"
 			continue
 		fi
-		if ! file "${file}" | grep -q ELF; then
+		if ! grep -q ELF < <(file "${file}"); then
 			echo "nvidia: skip compressing executable (not ELF): ${file} ($(file -b "${file}"))"
 			continue
 		fi
@@ -1003,7 +1003,7 @@ setup_nvidia_gpu_rootfs_stage_two() {
 	layout="$(nvidia_image_layout)"
 
 	# If devkit flag is set, skip chisseling, use stage_one
-	if echo "${stack}" | grep -q '\<devkit\>'; then
+	if grep -q '\<devkit\>' <<< "${stack}"; then
 		echo "nvidia: devkit mode enabled - skip chisseling"
 
 		tar -C "${stage_two}" -xf "${stage_one}".tar.zst
