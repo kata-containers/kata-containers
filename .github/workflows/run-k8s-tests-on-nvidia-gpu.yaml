@@ -45,17 +45,20 @@ permissions: {}
 jobs:
   run-nvidia-gpu-tests:
     name: run-${{ matrix.environment.name }}-tests-on-${{ inputs.arch }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        environment: ${{ fromJSON(inputs.arch == 'arm64' && '[
-          {"name":"nvidia-gpu-runtime-rs", "vmm":"qemu-nvidia-gpu-runtime-rs", "runner":"arm64-nvidia-gpu", "coco":false, "snapshotter":"erofs", "skip-multi-gpu-tests":true, "skip-vllm-tests":true}
-          ]' || '[
-          {"name":"nvidia-gpu", "vmm":"qemu-nvidia-gpu", "runner":"amd64-nvidia-a100", "coco":false, "snapshotter":""},
-          {"name":"nvidia-gpu-runtime-rs", "vmm":"qemu-nvidia-gpu-runtime-rs", "runner":"amd64-nvidia-a100", "coco":false, "snapshotter":"erofs"},
-          {"name":"nvidia-gpu-snp", "vmm":"qemu-nvidia-gpu-snp", "runner":"amd64-nvidia-h100-snp", "coco":true, "snapshotter":"nydus"},
-          {"name":"nvidia-gpu-snp-runtime-rs", "vmm":"qemu-nvidia-gpu-snp-runtime-rs", "runner":"amd64-nvidia-h100-snp", "coco":true, "snapshotter":"nydus"}
-          ]') }}
+        environment:
+          - name: nvidia-gpu-runtime-rs
+            vmm: qemu-nvidia-gpu-runtime-rs
+            runner: amd64-nvidia-a100
+            coco: false
+            snapshotter: erofs
+            skip-multi-gpu-tests: false
+            skip-vllm-tests: true
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-${{ toJSON(matrix) }}
       cancel-in-progress: true
@@ -68,6 +71,7 @@ jobs:
       GH_PR_NUMBER: ${{ inputs.pr-number }}
       KATA_HYPERVISOR: ${{ matrix.environment.vmm }}
       KUBERNETES: kubeadm
+      K8S_TEST_NV: k8s-nvidia-nim.bats
       KBS: ${{ matrix.environment.coco && 'true' || 'false' }}
       SKIP_MULTI_GPU_TESTS: ${{ matrix.environment.skip-multi-gpu-tests && 'true' || 'false' }}
       SKIP_VLLM_TESTS: ${{ matrix.environment.skip-vllm-tests && 'true' || 'false' }}
@@ -80,7 +84,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit-hash }}
-          allow-unsafe-pr-checkout: true
           fetch-depth: 0
           persist-credentials: false
 
@@ -95,6 +98,8 @@ jobs:
         with:
           name: kata-tools-static-tarball-${{ inputs.arch }}${{ inputs.tarball-suffix }}
           path: kata-tools-artifacts
+          run-id: 47002182900
+          github-token: ${{ github.token }}
 
       - name: Install kata-tools
         run: bash tests/integration/kubernetes/gha-run.sh install-kata-tools kata-tools-artifacts
@@ -121,6 +126,27 @@ jobs:
       - name: Deploy Kata
         timeout-minutes: 20
         run: bash tests/integration/kubernetes/gha-run.sh deploy-kata
+
+      - name: Download the experimental shim
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: nim-revert-14516-shim
+          path: nim-shim-artifact
+
+      - name: Replace only the deployed Rust shim binary
+        run: |
+          shim_dir="${RUNNER_TEMP}/nim-revert-14516-shim"
+          mkdir -p "${shim_dir}"
+          tar --zstd -xf nim-shim-artifact/kata-static-shim-v2-rust.tar.zst -C "${shim_dir}"
+          source_shim="${shim_dir}/opt/kata/runtime-rs/bin/containerd-shim-kata-v2"
+          target_shim=/opt/kata/runtime-rs/bin/containerd-shim-kata-v2
+          test -x "${source_shim}"
+          # Rename the replacement so an existing process can retain its inode.
+          sudo install -m 0755 "${source_shim}" "${target_shim}.nim-revert-14516"
+          sudo mv -f "${target_shim}.nim-revert-14516" "${target_shim}"
+          cmp "${source_shim}" "${target_shim}"
+          sha256sum "${source_shim}" "${target_shim}"
+          "${target_shim}" --version
 
       - name: Install `bats`
         run: bash tests/integration/kubernetes/gha-run.sh install-bats
@@ -154,7 +180,7 @@ jobs:
         with:
           name: k8s-tests-${{ matrix.environment.vmm }}-${{ inputs.arch }}-kubeadm-${{ inputs.tag }}
           path: /tmp/artifacts
-          retention-days: 1
+          retention-days: 7
 
       - name: Delete kata-deploy
         if: always()
