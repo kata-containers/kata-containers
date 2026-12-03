@@ -360,6 +360,11 @@ externals:
     url: "https://github.com/hadolint/hadolint"
     version: "2.15.1"
 
+  shellcheck:
+    description: "the shell script linter used by shellcheck-required"
+    url: "https://github.com/koalaman/shellcheck"
+    version: "v0.12.0"
+
   libseccomp:
     description: "High level interface to Linux seccomp filter"
     url: "https://github.com/seccomp/libseccomp"
