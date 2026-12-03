@@ -8,6 +8,7 @@ pub mod containerd;
 pub mod cronjob;
 pub mod daemon_set;
 pub mod deployment;
+pub mod erofs;
 pub mod job;
 pub mod layers_cache;
 pub mod list;
