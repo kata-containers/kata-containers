@@ -143,10 +143,6 @@ var (
 	localDirOptions                  = []string{"mode=0777"}
 	maxHostnameLen                   = 64
 	GuestDNSFile                     = "/etc/resolv.conf"
-	// machineIDUnwritableStatus is the exit status the machine-id rewrite
-	// command reports when /etc is not writable (read-only rootfs). The
-	// runtime degrades that case to a warning instead of failing restore.
-	machineIDUnwritableStatus int32 = 42
 )
 
 const (
@@ -882,69 +878,58 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 	// The agent clears inherited environment before resolving exec commands.
 	envs := []types.EnvVar{{Var: "PATH", Value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}}
 
-	commands := []types.Cmd{
-		{
-			// `hostname <name>` calls sethostname(2) for the shared UTS
-			// namespace and updates /etc/hostname when writable.
-			User: "0:0",
-			Args: []string{"hostname", hostname},
-			Envs: envs,
-			// rustjail inherits the container init spec's capabilities when
-			// the exec request carries none; a default CRI workload set has
-			// no CAP_SYS_ADMIN, and sethostname(2) would fail with EPERM
-			// (run-6 rerun evidence). Request it explicitly instead.
-			Capabilities: &specs.LinuxCapabilities{
-				Bounding:    []string{"CAP_SYS_ADMIN"},
-				Effective:   []string{"CAP_SYS_ADMIN"},
-				Permitted:   []string{"CAP_SYS_ADMIN"},
-				Inheritable: []string{},
-				Ambient:     []string{},
-			},
-		},
-		{
-			// /etc/machine-id feeds DHCP client identifiers and systemd
-			// instance seeding; write-then-truncate keeps it a plain file
-			// even if the source snapshot left a symlink. On a read-only
-			// rootfs the write cannot succeed; the command reports exit 42
-			// so restore degrades to a warning instead of failing.
-			User: "0:0",
-			Args: []string{"sh", "-c", fmt.Sprintf("rm -f /etc/machine-id && printf %%s '%s' > /etc/machine-id; [ ! -w /etc ] && [ ! -e /etc/machine-id ] && exit %d || true", machineID, machineIDUnwritableStatus)},
-			Envs: envs,
+	// The identity rewrite is a fixed, sequential set of in-guest operations.
+	// Each exec+waitProcess pair is a full vsock round trip to the restored
+	// guest, and personalize executes on the restore critical path. Run the
+	// whole rewrite as one guest shell script so the cost is one round trip
+	// instead of one per step. Each fragment preserves its original fail/ignore
+	// semantics explicitly (no reliance on `&&`/`||` precedence):
+	//
+	//   - hostname: fatal on failure (sethostname(2) needs CAP_SYS_ADMIN; a
+	//     default CRI workload set has none, so request it explicitly).
+	//   - machine-id: best-effort. On a read-only rootfs the write cannot
+	//     succeed; that step must not fail the restore.
+	//   - network identity: fatal on failure. The snapshot carries the source's
+	//     kernel netdev state (IP/MAC), so every restored instance would
+	//     otherwise announce the source's identity (gate-5 evidence). The flush
+	//     also drops interface routes; reapplyRestoredRoutes restores them.
+	fragments := []string{
+		// Quoted: hostname is caller-influenced; keep it a single argv.
+		fmt.Sprintf("hostname %q || exit %d", hostname, 1),
+		// Self-masking: force success whether or not /etc is writable.
+		fmt.Sprintf("( rm -f /etc/machine-id && printf %%s '%s' > /etc/machine-id ) || true", machineID),
+	}
+	for _, net := range networkIdentityScripts(sandbox) {
+		fragments = append(fragments, fmt.Sprintf("( %s ) || exit %d", net, 1))
+	}
+	script := strings.Join(fragments, "\n")
+	cmd := types.Cmd{
+		User: "0:0",
+		Args: []string{"sh", "-c", script},
+		Envs: envs,
+		// Union of CAP_SYS_ADMIN (hostname) and CAP_NET_ADMIN/CAP_NET_RAW
+		// (ip link/addr changes).
+		Capabilities: &specs.LinuxCapabilities{
+			Bounding:    []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"},
+			Effective:   []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"},
+			Permitted:   []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"},
+			Inheritable: []string{},
+			Ambient:     []string{},
 		},
 	}
-
-	// The snapshot's guest RAM carries the source's kernel netdev state: a
-	// restored eth0 still holds the source's IP/MAC, so every instance
-	// restored from one template announces the source's identity on the
-	// network (gate-5 evidence: two concurrent restores + the source all
-	// announced 10.250.0.5 / fa:b0:00:a6:1e:46). Retarget each in-guest link
-	// to THIS sandbox's endpoint identity — the same source of truth
-	// fcAddNetDevice uses for the host side (HardwareAddr = tap MAC = guest
-	// MAC; Properties().Addrs = the pod's IPs).
-	commands = append(commands, networkIdentityCommands(sandbox)...)
-
-	for i, cmd := range commands {
-		process, err := sandbox.agent.exec(ctx, sandbox, target, cmd)
-		if err != nil {
-			return fmt.Errorf("identity rewrite exec %q failed: %w", cmd.Args[0], err)
-		}
-		status, err := sandbox.agent.waitProcess(ctx, &target, process.Token)
-		if err != nil {
-			return fmt.Errorf("identity rewrite wait %q failed: %w", cmd.Args[0], err)
-		}
-		if status != 0 {
-			if i == 1 && status == machineIDUnwritableStatus {
-				k.Logger().WithFields(logrus.Fields{
-					"sandbox": sandbox.id,
-					"status":  status,
-				}).Warn("machine-id rewrite skipped: /etc not writable in restored guest")
-				continue
-			}
-			return fmt.Errorf("identity rewrite %q exited with status %d", strings.Join(cmd.Args, " "), status)
-		}
+	process, err := sandbox.agent.exec(ctx, sandbox, target, cmd)
+	if err != nil {
+		return fmt.Errorf("identity rewrite exec failed: %w", err)
+	}
+	status, err := sandbox.agent.waitProcess(ctx, &target, process.Token)
+	if err != nil {
+		return fmt.Errorf("identity rewrite wait failed: %w", err)
+	}
+	if status != 0 {
+		return fmt.Errorf("identity rewrite exited with status %d", status)
 	}
 
-	// networkIdentityCommands flushed each link's addresses above, which also
+	// The network identity rewrite flushed each link's addresses above, which also
 	// dropped the interface-attached routes from the snapshot (including the
 	// default route via the pod gateway). Re-apply the endpoint routes and ARP
 	// neighbors so the restored guest can answer traffic sourced from outside
@@ -961,19 +946,21 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 	return nil
 }
 
-// networkIdentityCommands builds one guest-side exec per sandbox endpoint
-// that retargets the restored link to this instance's identity: MAC from the
-// endpoint's HardwareAddr (the tap MAC the hypervisor already configured as
-// the guest MAC), addresses from Properties().Addrs (the pod IPs assigned by
-// the network plugin). Endpoints carrying no usable identity are skipped —
-// rewriting them would only wipe whatever the guest already has.
-func networkIdentityCommands(sandbox *Sandbox) []types.Cmd {
-	envs := []types.EnvVar{{Var: "PATH", Value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}}
-
+// networkIdentityScripts builds one guest-side shell fragment per sandbox
+// endpoint that retargets the restored link to this instance's identity: MAC
+// from the endpoint's HardwareAddr (the tap MAC the hypervisor already
+// configured as the guest MAC), addresses from Properties().Addrs (the pod IPs
+// assigned by the network plugin). Endpoints carrying no usable identity are
+// skipped — rewriting them would only wipe whatever the guest already has.
+//
+// Fragments are returned as plain strings so the caller can join them with the
+// hostname/machine-id steps into a single exec (one vsock round trip) rather
+// than one exec per endpoint.
+func networkIdentityScripts(sandbox *Sandbox) []string {
 	if sandbox.network == nil {
 		return nil
 	}
-	var cmds []types.Cmd
+	var scripts []string
 	for _, endpoint := range sandbox.network.Endpoints() {
 		name := endpoint.Name()
 		mac := strings.ToLower(strings.TrimSpace(endpoint.HardwareAddr()))
@@ -1001,25 +988,13 @@ func networkIdentityCommands(sandbox *Sandbox) []types.Cmd {
 		for _, a := range addrs {
 			script += " && ip addr add " + a + " dev " + name
 		}
-		cmds = append(cmds, types.Cmd{
-			User: "0:0",
-			Args: []string{"sh", "-c", script},
-			Envs: envs,
-			// CAP_NET_ADMIN + CAP_NET_RAW govern link/address changes.
-			Capabilities: &specs.LinuxCapabilities{
-				Bounding:    []string{"CAP_NET_ADMIN", "CAP_NET_RAW"},
-				Effective:   []string{"CAP_NET_ADMIN", "CAP_NET_RAW"},
-				Permitted:   []string{"CAP_NET_ADMIN", "CAP_NET_RAW"},
-				Inheritable: []string{},
-				Ambient:     []string{},
-			},
-		})
+		scripts = append(scripts, script)
 	}
-	return cmds
+	return scripts
 }
 
 // reapplyRestoredRoutes re-installs the endpoint routes and ARP neighbors in a
-// restored guest. networkIdentityCommands flushes each link's addresses, which
+// restored guest. The network identity rewrite flushes each link's addresses, which
 // also drops the interface-scoped routes baked into the snapshot (including the
 // default route via the pod gateway). Without them the restored guest can only
 // reach destinations inside the on-link pod subnet and silently drops replies
