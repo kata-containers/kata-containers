@@ -229,4 +229,25 @@ mod tests {
             default::DEFAULT_TEMPLATE_PATH
         );
     }
+
+    #[test]
+    fn test_adjust_config_caps_vcpus_at_128() {
+        let mut config = TomlConfig::default();
+        config.hypervisor.insert(
+            HYPERVISOR_NAME_DRAGONBALL.to_string(),
+            Hypervisor::default(),
+        );
+        let hypervisor = config
+            .hypervisor
+            .get_mut(HYPERVISOR_NAME_DRAGONBALL)
+            .unwrap();
+        hypervisor.cpu_info.default_vcpus = 256.0;
+        hypervisor.cpu_info.default_maxvcpus = 256;
+
+        DragonballConfig::new().adjust_config(&mut config).unwrap();
+
+        let hypervisor = config.hypervisor.get(HYPERVISOR_NAME_DRAGONBALL).unwrap();
+        assert_eq!(hypervisor.cpu_info.default_vcpus, 128.0);
+        assert_eq!(hypervisor.cpu_info.default_maxvcpus, 128);
+    }
 }
