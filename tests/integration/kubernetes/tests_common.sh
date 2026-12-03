@@ -596,7 +596,7 @@ create_tmp_policy_settings_dir() {
 	cp "${common_settings_dir}/genpolicy-settings.json" "${tmp_settings_dir}"
 	cp "${common_settings_dir}/default-initdata.toml" "${tmp_settings_dir}"
 	if [[ -d "${common_settings_dir}/genpolicy-settings.d" ]]; then
-		cp -r "${common_settings_dir}/genpolicy-settings.d" "${tmp_settings_dir}/"
+		cp -R "${common_settings_dir}/genpolicy-settings.d" "${tmp_settings_dir}/"
 	fi
 
 	echo "${tmp_settings_dir}"

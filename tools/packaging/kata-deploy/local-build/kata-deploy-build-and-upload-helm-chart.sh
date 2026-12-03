@@ -22,7 +22,7 @@ CHART_SRC="$(cd "$(dirname "${0}")/../helm-chart/kata-deploy" && pwd)"
 tmp="$(mktemp -d)"
 trap '[[ -n "${KEEP_TMPDIR}" ]] && echo "kept: ${tmp}" || rm -rf "${tmp}"' EXIT
 
-cp -r "${CHART_SRC}" "${tmp}/"
+cp -R "${CHART_SRC}" "${tmp}/"
 
 yq eval ".version = \"${CHART_VERSION}\" | .appVersion = \"${CHART_VERSION}\"" -i "${tmp}/kata-deploy/Chart.yaml"
 yq eval ".image.reference = \"${REGISTRY}\" | .image.tag = \"${TAG}\"" -i "${tmp}/kata-deploy/values.yaml"
