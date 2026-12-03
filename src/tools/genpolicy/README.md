@@ -53,6 +53,47 @@ You can pass a **directory** to `-j` instead of a single file. In that case `gen
 - **`genpolicy-settings.d/`** — empty by default; add your drop-in JSON Patch files here.
 - **`drop-in-examples/`** — example scenario drop-ins (`10-*.json` platform base, `20-*.json` overlays), each a JSON Patch array. Copy the ones you need into your own `genpolicy-settings.d/`. See the [drop-in examples documentation](drop-in-examples/README.md). These examples are tested in Kata Containers CI.
 
+# Image layer verification
+
+With `common.image_layer_verification` set to `host-erofs-dm-verity`, the
+policy binds each container image layer to the dm-verity root hash of the EROFS
+image that the host's containerd EROFS snapshotter presents for it. `genpolicy`
+rebuilds every layer's EROFS image the way containerd does and computes its root
+hash, so the system running `genpolicy` needs:
+
+- `mkfs.erofs` from `erofs-utils`, in the same version as the nodes. A different
+  version can build a different image for some layers, so the policy denies pods
+  that use them.
+- `veritysetup` from `cryptsetup`.
+
+The nodes' containerd must present image layers the way `genpolicy` models them:
+
+- EROFS differ: `mkfs_options = ["-T0", "--mkfs-time", "--sort=none"]`,
+  `enable_tar_index = false` and `enable_dmverity = true`. `genpolicy` reproduces
+  this exact `mkfs.erofs` command line, so other options produce different root
+  hashes.
+- EROFS snapshotter: `dmverity_mode = "on"`, `default_size = "0"` (no block
+  device for the writable layer), and `max_unmerged_layers` unset, so that each
+  layer is its own EROFS image rather than part of one merged `fsmeta.erofs`.
+
+With kata-deploy, set `snapshotter.erofsMergeMode=unmerged`,
+`snapshotter.erofsSnapshotterMode=memory` and `snapshotter.erofsDmverity=true`.
+Its default merged layout and disk-backed writable layer are not supported by
+this verification mode.
+
+Limitations:
+
+- Only gzip-compressed layers are supported. The policy must declare every layer
+  the host presents, so `genpolicy` fails on images with other layer types
+  (uncompressed or zstd) instead of skipping them.
+- The policy declares the dm-verity salt, hash offset and superblock layout of
+  containerd's default dm-verity format (`DefaultDmverityOptions`). If containerd
+  changes it, pods are denied until `genpolicy` is updated.
+
+When the layers cache is enabled (see [`genpolicy` advanced command line
+parameters](genpolicy-advanced-command-line-parameters.md)), the root hashes are
+cached too. Delete the cache after changing the `erofs-utils` version.
+
 # Policy details
 
 See [auto-generated Policy details](genpolicy-auto-generated-policy-details.md).

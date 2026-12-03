@@ -90,6 +90,19 @@ impl ImageLayersCache {
             .cloned()
     }
 
+    /// A layer whose dm-verity data was derived for this compressed layer digest.
+    pub fn get_verity_layer(&self, diff_id: &str, layer_digest: &str) -> Option<ImageLayer> {
+        let layers = self.inner.lock().unwrap();
+        layers
+            .iter()
+            .find(|layer| {
+                layer.diff_id == diff_id
+                    && layer.verity_layer_digest == layer_digest
+                    && !layer.verity_hash.is_empty()
+            })
+            .cloned()
+    }
+
     pub fn insert_layer(&self, layer: &ImageLayer) {
         let mut layers = self.inner.lock().unwrap();
         layers.push(layer.clone());
@@ -128,6 +141,34 @@ mod tests {
     const DIFF_ID: &str = "sha256:0123456789abcdef";
 
     #[test]
+    fn verity_lookup_requires_the_same_compressed_digest() {
+        let cache = ImageLayersCache::new(&None);
+        for (layer_digest, verity_hash) in [
+            ("sha256:gzip-a", "aa"),
+            ("sha256:gzip-b", "bb"),
+            ("", "cc"), // cached before the compressed digest was recorded
+        ] {
+            cache.insert_layer(&ImageLayer {
+                diff_id: DIFF_ID.to_string(),
+                passwd: String::new(),
+                group: String::new(),
+                verity_hash: verity_hash.to_string(),
+                verity_hash_offset: 4096,
+                verity_layer_digest: layer_digest.to_string(),
+            });
+        }
+
+        let hash = |digest| {
+            cache
+                .get_verity_layer(DIFF_ID, digest)
+                .map(|l| l.verity_hash)
+        };
+        assert_eq!(hash("sha256:gzip-a").as_deref(), Some("aa"));
+        assert_eq!(hash("sha256:gzip-b").as_deref(), Some("bb"));
+        assert_eq!(hash("sha256:gzip-c"), None);
+    }
+
+    #[test]
     fn persists_and_loads_current_schema() {
         let temp_dir = tempdir().unwrap();
         let cache_path = temp_dir.path().join("layers-cache.json");
@@ -137,6 +178,9 @@ mod tests {
             diff_id: DIFF_ID.to_string(),
             passwd: "root:x:0:0:root:/root:/bin/sh".to_string(),
             group: "root:x:0:".to_string(),
+            verity_hash: String::new(),
+            verity_hash_offset: 0,
+            verity_layer_digest: String::new(),
         });
 
         cache.persist();

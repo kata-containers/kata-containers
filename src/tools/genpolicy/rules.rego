@@ -1299,6 +1299,7 @@ allow_storages(p_container, i_storages, bundle_id, sandbox_id) if {
 
     img_pull_count == expected_image_guest_pull_count
     p_count == i_count - img_pull_count
+    erofs_verity_partitions_unique(i_storages)
 
     every i_storage in i_storages {
         allow_storage(p_container, i_storage, bundle_id, sandbox_id)
@@ -1339,6 +1340,43 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
 
     print("allow_storage with image_guest_pull: true")
 }
+# A dm-verity backed EROFS image layer.
+#
+# Each image layer is its own erofs image, presented as one GPT partition of a single
+# block device. The guest device path is not predictable at policy generation time, so
+# the declaration does not name the presented storage's source or "blk" driver and
+# instead carries the marker driver "erofs-verity-layer". This body checks everything
+# that *is* predictable and constrains the shape of the rest.
+#
+# The security-relevant part is the option handling. The presented options must be
+# exactly the declared ones: the partition number and the whole dm-verity table (root
+# hash, hash offset, salt and superblock layout). A host therefore cannot bolt an
+# unrecognised X-kata option (say, one that disables verification, or an overlay-upper
+# marker) onto a layer that the policy believes is a read-only verity-protected lower
+# layer.
+allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
+    print("allow_storage with erofs verity layer: start")
+
+    i_storage.driver == "blk"
+    regex.match("^[0-9a-f]{2}(/[0-9a-f]{2})?$", i_storage.source)
+    i_storage.fstype == "erofs"
+    i_storage.fs_group == null
+    i_storage.shared == false
+    i_storage.mount_point == replace(policy_data.common.root_path, "$(bundle-id)", bundle_id)
+
+    some p_storage in p_container.storages
+    p_storage.driver == "erofs-verity-layer"
+
+    # Every declared option is present, verbatim, and nothing else is.
+    every p_option in p_storage.options {
+        p_option in i_storage.options
+    }
+    every i_option in i_storage.options {
+        i_option in p_storage.options
+    }
+
+    print("allow_storage with erofs verity layer: true")
+}
 allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with scsi: start")
 
@@ -1358,6 +1396,20 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     allow_block_storage(p_container.storages, i_storage, bundle_id, sandbox_id)
 
     print("allow_storage with blk: true")
+}
+
+# No dm-verity layer may repeat another's partition, so one declared layer can't be presented
+# twice. runtime-rs attaches one block device spanning every layer's GPT partition, so all of
+# a container's lower layers present the same driver, guest device path and mount point; only
+# the partition number and the dm-verity options differ.
+erofs_verity_partitions_unique(i_storages) if {
+    partitions := [o |
+        some s in i_storages
+        "X-kata.dmverity-enabled=true" in s.options
+        some o in s.options
+        startswith(o, "X-kata.partition-number=")
+    ]
+    count(partitions) == count({p | some p in partitions})
 }
 
 # Validates all storage fields except driver and source.
