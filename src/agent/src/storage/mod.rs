@@ -418,11 +418,27 @@ pub(crate) fn common_storage_handler(logger: &Logger, storage: &Storage) -> Resu
 fn mount_rollback_guard(
     logger: &Logger,
     path: Option<String>,
+    flags: MsFlags,
 ) -> scopeguard::ScopeGuard<Option<String>, impl FnOnce(Option<String>)> {
     let logger = logger.clone();
     scopeguard::guard(path, move |path| {
         if let Some(path) = path {
-            if let Err(e) = remove_mounts(std::slice::from_ref(&path)) {
+            let result = if flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
+                // Isolate replicated submounts from their source peers before
+                // detaching the whole tree, including busy child mounts.
+                nix::mount::mount(
+                    None::<&str>,
+                    path.as_str(),
+                    None::<&str>,
+                    MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+                    None::<&str>,
+                )
+                .and_then(|_| nix::mount::umount2(path.as_str(), nix::mount::MntFlags::MNT_DETACH))
+                .context("failed to detach recursive bind mount")
+            } else {
+                remove_mounts(std::slice::from_ref(&path))
+            };
+            if let Err(e) = result {
                 error!(logger, "failed to roll back storage mount";
                     "mount-point" => path, "error" => ?e);
             }
@@ -544,7 +560,7 @@ fn mount_storage(
             KATA_SHAREDFS_GUEST_PREMOUNT_TAG,
             &storage.mount_point
         );
-        return Ok(mount_rollback_guard(&logger, None));
+        return Ok(mount_rollback_guard(&logger, None, MsFlags::empty()));
     }
 
     let mount_path = Path::new(&storage.mount_point);
@@ -565,6 +581,7 @@ fn mount_storage(
         return Ok(mount_rollback_guard(
             &logger,
             Some(storage.mount_point.clone()),
+            MsFlags::empty(),
         ));
     }
 
@@ -594,6 +611,7 @@ fn mount_storage(
             && !flags.contains(MsFlags::MS_REMOUNT)
             && !propagation_only)
             .then(|| storage.mount_point.clone()),
+        flags,
     ))
 }
 
@@ -945,6 +963,117 @@ mod tests {
             );
             assert!(!is_mounted(&storage.mount_point).unwrap());
             assert!(is_mounted(source.to_str().unwrap()).unwrap());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::private(false)]
+    #[case::shared(true)]
+    #[tokio::test]
+    async fn test_storage_mount_rollback_recursive_bind_tree(#[case] shared: bool) {
+        skip_if_not_root!();
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        let mount_point = root.path().join("mount");
+        fs::create_dir(&source).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &source,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        scopeguard::defer! {
+            if is_mounted(mount_point.to_str().unwrap()).unwrap() {
+                nix::mount::mount(
+                    None::<&str>,
+                    &mount_point,
+                    None::<&str>,
+                    MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+                    None::<&str>,
+                ).unwrap();
+                nix::mount::umount2(&mount_point, nix::mount::MntFlags::MNT_DETACH).unwrap();
+            }
+            nix::mount::umount2(&source, nix::mount::MntFlags::MNT_DETACH).unwrap();
+        }
+
+        for relative in ["child", "child/grandchild"] {
+            let child = source.join(relative);
+            fs::create_dir(&child).unwrap();
+            nix::mount::mount(
+                Some("tmpfs"),
+                &child,
+                Some("tmpfs"),
+                MsFlags::empty(),
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        for relative in ["child/grandchild", "child", ""] {
+            nix::mount::mount(
+                None::<&str>,
+                &source.join(relative),
+                None::<&str>,
+                MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        let propagation = if shared {
+            MsFlags::MS_SHARED
+        } else {
+            MsFlags::MS_PRIVATE
+        };
+        nix::mount::mount(
+            None::<&str>,
+            &source,
+            None::<&str>,
+            propagation | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .unwrap();
+
+        let storage = Storage {
+            source: source.display().to_string(),
+            fstype: "tmpfs".to_string(),
+            mount_point: mount_point.display().to_string(),
+            options: vec!["rbind".to_string()],
+            fs_group: Some(FSGroup {
+                group_id: 1234,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let error = common_storage_handler(&logger, &storage).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<nix::errno::Errno>(),
+                Some(&nix::errno::Errno::EROFS),
+                "{error:#}"
+            );
+            for relative in ["", "child", "child/grandchild"] {
+                assert!(!is_mounted(mount_point.join(relative).to_str().unwrap()).unwrap());
+                assert!(is_mounted(source.join(relative).to_str().unwrap()).unwrap());
+            }
+        }
+
+        let without_ownership = Storage {
+            fs_group: None.into(),
+            ..storage.clone()
+        };
+        common_storage_handler(&logger, &without_ownership).unwrap();
+        let error = common_storage_handler(&logger, &storage).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<nix::errno::Errno>(),
+            Some(&nix::errno::Errno::EROFS)
+        );
+        for relative in ["", "child", "child/grandchild"] {
+            assert!(is_mounted(mount_point.join(relative).to_str().unwrap()).unwrap());
+            assert!(is_mounted(source.join(relative).to_str().unwrap()).unwrap());
         }
     }
 

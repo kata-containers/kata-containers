@@ -78,7 +78,11 @@ async fn handle_block_storage(
             &mkfs_opts,
         )
         .await?;
-        let mount = mount_rollback_guard(logger, Some(storage.mount_point.clone()));
+        let mount = mount_rollback_guard(
+            logger,
+            Some(storage.mount_point.clone()),
+            nix::mount::MsFlags::empty(),
+        );
         set_ownership(logger, storage)?;
         let device = new_device(storage.mount_point.clone())?;
         scopeguard::ScopeGuard::into_inner(mount);
