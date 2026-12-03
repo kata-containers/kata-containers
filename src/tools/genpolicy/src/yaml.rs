@@ -507,12 +507,236 @@ pub fn get_sysctls(security_context: &Option<pod::PodSecurityContext>) -> Vec<po
 /// 2. If name is unset but generateName is set, return regex that matches generateName and a random suffix.
 /// 3. Otherwise, return None. This object is not considered valid by the k8s API server!
 pub fn name_regex_from_meta(meta: &ObjectMeta) -> Option<String> {
-    meta.name.clone().or_else(|| {
+    meta.name.as_deref().map(regex::escape).or_else(|| {
         meta.generateName
-            .as_ref()
-            .map(|p| format!("{}{}", regex::escape(p), GENERATE_NAME_SUFFIX_REGEX))
+            .as_deref()
+            .map(|prefix| generated_name_regex(&[NamePart::Literal(prefix)]))
     })
 }
 
 // https://github.com/kubernetes/kubernetes/blob/b35c5c0a301d326fdfa353943fca077778544ac6/staging/src/k8s.io/apimachinery/pkg/util/rand/rand.go#L81-L83
+pub const GENERATE_NAME_SUFFIX_CLASS: &str = "[bcdfghjklmnpqrstvwxz2456789]";
 pub const GENERATE_NAME_SUFFIX_REGEX: &str = "[bcdfghjklmnpqrstvwxz2456789]+";
+
+// https://github.com/kubernetes/kubernetes/blob/b35c5c0a301d326fdfa353943fca077778544ac6/staging/src/k8s.io/apiserver/pkg/storage/names/generate.go#L44-L53
+const MAX_GENERATED_NAME_PREFIX_LEN: usize = 58;
+
+/// A part of the prefix that a generated name starts with.
+#[derive(Clone, Copy)]
+pub enum NamePart<'a> {
+    Literal(&'a str),
+    /// One or more characters of `class`, at most `max_len` of them.
+    Variable {
+        class: &'a str,
+        max_len: usize,
+    },
+}
+
+/// The digits a controller puts in a name: a completion index, or the
+/// scheduled time of a CronJob in minutes.
+pub const NAME_NUMBER: NamePart = NamePart::Variable {
+    class: "[0-9]",
+    max_len: 10,
+};
+
+fn untruncated_regex(parts: &[NamePart]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            NamePart::Literal(text) => regex::escape(text),
+            NamePart::Variable { class, .. } => format!("{class}+"),
+        })
+        .collect()
+}
+
+/// Regex of what is left of `parts` once they are cut somewhere between
+/// `keep_min` and `keep_max` characters.
+fn kept_prefix_regex(parts: &[NamePart], keep_min: usize, keep_max: usize) -> String {
+    // Where the next character can be, given the variable parts before it.
+    let (mut earliest, mut latest) = (0, 0);
+    let mut certain = String::new();
+    // Any leading part of these may be what is left.
+    let mut uncertain = Vec::new();
+
+    for part in parts {
+        match part {
+            NamePart::Literal(text) => {
+                for c in text.chars() {
+                    let c = regex::escape(&c.to_string());
+                    if latest < keep_min {
+                        certain.push_str(&c);
+                    } else if earliest < keep_max {
+                        uncertain.push(c);
+                    }
+                    earliest += 1;
+                    latest += 1;
+                }
+            }
+            NamePart::Variable { class, max_len } => {
+                if latest < keep_min {
+                    certain.push_str(&format!("{class}+"));
+                } else if earliest < keep_max {
+                    uncertain.push(format!("{class}*"));
+                }
+                earliest += 1;
+                latest += max_len;
+            }
+        }
+    }
+
+    let uncertain = uncertain
+        .iter()
+        .rev()
+        .fold(String::new(), |rest, c| format!("(?:{c}{rest})?"));
+    format!("{certain}{uncertain}")
+}
+
+/// Regex of the names the API server generates from a prefix. It keeps at
+/// most 58 characters of the prefix before appending the random suffix, so
+/// a long prefix does not survive whole in the names made from it.
+pub fn generated_name_regex(prefix: &[NamePart]) -> String {
+    let max = MAX_GENERATED_NAME_PREFIX_LEN;
+    format!(
+        "{}{GENERATE_NAME_SUFFIX_REGEX}",
+        kept_prefix_regex(prefix, max, max)
+    )
+}
+
+fn owner_name_parts<'a>(name: &'a str, tail: &[NamePart<'a>]) -> Vec<NamePart<'a>> {
+    let mut parts = vec![NamePart::Literal(name)];
+    parts.extend(tail);
+    parts
+}
+
+/// Regex of the names of the pods a controller creates for the resource in
+/// `meta`, as generated from "<resource name>-" followed by `middle`.
+pub fn owned_pod_name_regex(meta: &ObjectMeta, middle: &[NamePart]) -> Option<String> {
+    let mut tail = vec![NamePart::Literal("-")];
+    tail.extend(middle);
+    match &meta.name {
+        Some(name) => Some(generated_name_regex(&owner_name_parts(name, &tail))),
+        // The length of a generated resource name is not known here.
+        None => name_regex_from_meta(meta).map(|name| {
+            format!(
+                "{name}{}{GENERATE_NAME_SUFFIX_REGEX}",
+                untruncated_regex(&tail)
+            )
+        }),
+    }
+}
+
+/// Regex of the names of the pods of an Indexed Job, whose name is the
+/// resource name in `meta` followed by `job_name_tail`. To keep the
+/// completion index whole, the Job controller shortens the job name instead:
+// https://github.com/kubernetes/kubernetes/blob/b35c5c0a301d326fdfa353943fca077778544ac6/pkg/controller/job/indexed_job_utils.go#L501-L508
+pub fn indexed_job_pod_name_regex(meta: &ObjectMeta, job_name_tail: &[NamePart]) -> Option<String> {
+    let NamePart::Variable { max_len, .. } = NAME_NUMBER else {
+        unreachable!()
+    };
+    let index = format!("-{}-", untruncated_regex(&[NAME_NUMBER]));
+    match &meta.name {
+        Some(name) => {
+            let max = MAX_GENERATED_NAME_PREFIX_LEN;
+            // "-<index>-" takes from 3 characters up.
+            let job_name = kept_prefix_regex(
+                &owner_name_parts(name, job_name_tail),
+                max - (max_len + 2),
+                max - 3,
+            );
+            Some(format!("{job_name}{index}{GENERATE_NAME_SUFFIX_REGEX}"))
+        }
+        None => name_regex_from_meta(meta).map(|name| {
+            format!(
+                "{name}{}{index}{GENERATE_NAME_SUFFIX_REGEX}",
+                untruncated_regex(job_name_tail)
+            )
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: &str = GENERATE_NAME_SUFFIX_REGEX;
+
+    fn meta(name: &str) -> ObjectMeta {
+        ObjectMeta {
+            name: Some(name.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn matches(regex: &str, name: &str) -> bool {
+        regex::Regex::new(&format!("^{regex}$"))
+            .unwrap()
+            .is_match(name)
+    }
+
+    #[test]
+    fn short_names_are_kept_whole() {
+        assert_eq!(
+            owned_pod_name_regex(&meta("web"), &[]).unwrap(),
+            format!("web\\-{S}")
+        );
+        let hash = NamePart::Variable {
+            class: GENERATE_NAME_SUFFIX_CLASS,
+            max_len: 10,
+        };
+        assert_eq!(
+            owned_pod_name_regex(&meta("web"), &[hash, NamePart::Literal("-")]).unwrap(),
+            format!("web\\-{GENERATE_NAME_SUFFIX_CLASS}+\\-{S}")
+        );
+    }
+
+    #[test]
+    fn names_are_escaped() {
+        let regex = owned_pod_name_regex(&meta("web.v1"), &[]).unwrap();
+        assert!(matches(&regex, "web.v1-bcdfg"));
+        assert!(!matches(&regex, "webxv1-bcdfg"));
+    }
+
+    #[test]
+    fn long_prefix_is_cut_at_58_characters() {
+        let name = "a".repeat(60);
+        let regex = owned_pod_name_regex(&meta(&name), &[]).unwrap();
+        assert!(matches(&regex, &format!("{}bcdfg", "a".repeat(58))));
+        assert!(!matches(&regex, &format!("{name}-bcdfg")));
+
+        let name = "a".repeat(57);
+        let regex = owned_pod_name_regex(&meta(&name), &[]).unwrap();
+        assert!(matches(&regex, &format!("{name}-bcdfg")));
+    }
+
+    #[test]
+    fn cut_may_fall_inside_a_variable_part() {
+        // "<deployment>-<pod template hash>-", with a 50 character name.
+        let name = "a".repeat(50);
+        let hash = NamePart::Variable {
+            class: GENERATE_NAME_SUFFIX_CLASS,
+            max_len: 10,
+        };
+        let regex = owned_pod_name_regex(&meta(&name), &[hash, NamePart::Literal("-")]).unwrap();
+        // A 6 character hash fits, with its dash.
+        assert!(matches(&regex, &format!("{name}-bcdfgh-jklmn")));
+        // A 10 character hash is cut after 7, and loses the dash.
+        assert!(matches(&regex, &format!("{name}-bcdfghjjklmn")));
+        assert!(!matches(&regex, &format!("{name}bcdfg")));
+        assert!(!matches(&regex, &format!("{name}-bcd.fg-jklmn")));
+    }
+
+    #[test]
+    fn indexed_job_keeps_its_index() {
+        let regex = indexed_job_pod_name_regex(&meta("worker"), &[]).unwrap();
+        assert!(matches(&regex, "worker-0-bcdfg"));
+        assert!(matches(&regex, "worker-12-bcdfg"));
+        assert!(!matches(&regex, "worker-bcdfg"));
+
+        // 58 - len("-12-") characters of the job name are left.
+        let name = "a".repeat(60);
+        let regex = indexed_job_pod_name_regex(&meta(&name), &[]).unwrap();
+        assert!(matches(&regex, &format!("{}-12-bcdfg", "a".repeat(54))));
+        assert!(!matches(&regex, &format!("{}-12-bcdfg", "a".repeat(57))));
+        assert!(!matches(&regex, &format!("{}bcdfg", "a".repeat(58))));
+    }
+}
