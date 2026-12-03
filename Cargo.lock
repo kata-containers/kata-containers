@@ -2424,6 +2424,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_yaml 0.8.26",
+ "sha1",
  "slog",
  "tar",
  "tempfile",
