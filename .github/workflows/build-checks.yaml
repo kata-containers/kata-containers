@@ -81,6 +81,7 @@ jobs:
             needs:
               - rust
               - protobuf-compiler
+              - cryptsetup
         instance:
           - ${{ inputs.instance }}
     concurrency:
@@ -143,6 +144,9 @@ jobs:
       - name: Install clang
         if: contains(matrix.component.needs, 'clang') && matrix.command == 'make check'
         run: sudo apt-get update && sudo apt-get -y install clang
+      - name: Install cryptsetup
+        if: contains(matrix.component.needs, 'cryptsetup') && matrix.command != 'make check'
+        run: sudo apt-get update && sudo apt-get -y install cryptsetup-bin
       - name: Setup XDG_RUNTIME_DIR
         if: contains(matrix.component.needs, 'XDG_RUNTIME_DIR') && matrix.command != 'make check'
         run: |
