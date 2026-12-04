@@ -119,14 +119,14 @@ dragonball = { default-features = false, path = "src/dragonball" }
 agent = { path = "src/runtime-rs/crates/agent" }
 ch-config = { path = "src/runtime-rs/crates/hypervisor/ch-config" }
 common = { path = "src/runtime-rs/crates/runtimes/common" }
-hypervisor = { path = "src/runtime-rs/crates/hypervisor" }
+hypervisor = { default-features = false, path = "src/runtime-rs/crates/hypervisor" }
 linux_container = { path = "src/runtime-rs/crates/runtimes/linux_container" }
 persist = { path = "src/runtime-rs/crates/persist" }
 resource = { path = "src/runtime-rs/crates/resource" }
-runtimes = { path = "src/runtime-rs/crates/runtimes" }
-service = { path = "src/runtime-rs/crates/service" }
+runtimes = { default-features = false, path = "src/runtime-rs/crates/runtimes" }
+service = { default-features = false, path = "src/runtime-rs/crates/service" }
 tests_utils = { path = "src/runtime-rs/tests/utils" }
-virt_container = { path = "src/runtime-rs/crates/runtimes/virt_container" }
+virt_container = { default-features = false, path = "src/runtime-rs/crates/runtimes/virt_container" }
 wasm_container = { path = "src/runtime-rs/crates/runtimes/wasm_container" }
 
 # Local dependencies from `src/lib`

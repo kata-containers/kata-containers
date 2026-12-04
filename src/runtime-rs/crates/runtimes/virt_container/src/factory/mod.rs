@@ -212,13 +212,13 @@ pub fn close_factory(config: &mut FactoryConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::RuntimeHandler;
     use kata_types::annotations::cri_containerd::{
         SANDBOX_CPU_PERIOD_KEY, SANDBOX_CPU_QUOTA_KEY, SANDBOX_MEM_KEY,
     };
 
     fn qemu_static_config(template_path: &Path) -> TomlConfig {
-        crate::VirtContainer::init().unwrap();
+        // These fixtures exercise configuration matching, not the QEMU driver.
+        kata_types::config::QemuConfig::new().register();
         TomlConfig::load(&format!(
             r#"
 [hypervisor.qemu]

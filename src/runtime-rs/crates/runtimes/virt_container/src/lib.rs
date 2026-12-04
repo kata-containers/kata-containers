@@ -393,6 +393,34 @@ agent_name="kata"
         assert!(res.is_ok());
     }
 
+    #[tokio::test]
+    async fn disabled_hypervisors_are_rejected() {
+        let supported_arch = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        let backends = [
+            ("qemu", cfg!(feature = "qemu")),
+            ("remote", cfg!(feature = "remote")),
+            (
+                "firecracker",
+                supported_arch && cfg!(feature = "firecracker"),
+            ),
+            ("clh", supported_arch && cfg!(feature = "cloud-hypervisor")),
+            ("openvmm", supported_arch && cfg!(feature = "openvmm")),
+            ("dragonball", supported_arch && cfg!(feature = "dragonball")),
+        ];
+
+        for (name, enabled) in backends {
+            if enabled {
+                continue;
+            }
+            let mut config = TomlConfig::default();
+            config.runtime.hypervisor_name = name.into();
+            config.hypervisor.insert(name.into(), Default::default());
+
+            let error = new_hypervisor(&config).await.unwrap_err();
+            assert_eq!(error.to_string(), format!("Unsupported hypervisor {name}"));
+        }
+    }
+
     #[cfg(feature = "qemu")]
     #[tokio::test]
     async fn test_new_hypervisor() {

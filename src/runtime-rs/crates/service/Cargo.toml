@@ -28,3 +28,6 @@ runtimes = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["slog-scope"]
+
+[features]
+default = ["runtimes/default"]

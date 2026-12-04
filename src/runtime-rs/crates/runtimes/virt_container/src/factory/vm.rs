@@ -114,13 +114,13 @@ impl TemplateVm {
         config: &VmConfig,
         _toml_config: &TomlConfig,
     ) -> Result<Arc<dyn Hypervisor>> {
-        let hypervisor: Arc<dyn Hypervisor> = match config.hypervisor_name.as_str() {
+        match config.hypervisor_name.as_str() {
             #[cfg(feature = "qemu")]
             HYPERVISOR_QEMU => {
                 let h = Qemu::new();
                 h.set_hypervisor_config(config.hypervisor_config.clone())
                     .await;
-                Arc::new(h)
+                Ok(Arc::new(h) as Arc<dyn Hypervisor>)
             }
             #[cfg(all(
                 feature = "cloud-hypervisor",
@@ -130,7 +130,7 @@ impl TemplateVm {
                 let h = hypervisor::ch::CloudHypervisor::new();
                 h.set_hypervisor_config(config.hypervisor_config.clone())
                     .await;
-                Arc::new(h)
+                Ok(Arc::new(h) as Arc<dyn Hypervisor>)
             }
             #[cfg(all(feature = "dragonball", target_arch = "x86_64"))]
             HYPERVISOR_DRAGONBALL => {
@@ -141,11 +141,10 @@ impl TemplateVm {
                     h.set_passfd_listener_port(_toml_config.runtime.passfd_listener_port)
                         .await;
                 }
-                Arc::new(h)
+                Ok(Arc::new(h) as Arc<dyn Hypervisor>)
             }
-            _ => return Err(anyhow!("Unsupported hypervisor {}", config.hypervisor_name)),
-        };
-        Ok(hypervisor)
+            _ => Err(anyhow!("Unsupported hypervisor {}", config.hypervisor_name)),
+        }
     }
 
     /// Initializes the Kata agent, handling necessary configurations and setup
