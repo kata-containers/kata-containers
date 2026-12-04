@@ -87,7 +87,7 @@ impl StorageHandler for EphemeralHandler {
         }
 
         let device = new_device("".to_string())?;
-        scopeguard::ScopeGuard::into_inner(mount);
+        *ctx.mount = Some(mount);
         Ok(device)
     }
 }

@@ -64,12 +64,14 @@ pub struct StorageContext<'a> {
     is_pod_sandbox: bool,
     logger: &'a Logger,
     sandbox: &'a Arc<Mutex<Sandbox>>,
+    mount: &'a mut Option<MountGuard>,
 }
 
 struct PendingStorage {
     sandbox: Arc<Mutex<Sandbox>>,
     path: String,
     state: StorageState,
+    mount: Option<MountGuard>,
     device: Option<Arc<dyn StorageDevice>>,
     logger: Logger,
     // Keep retries serialized until even deferred rollback has finished.
@@ -89,9 +91,11 @@ impl PendingStorage {
         });
     }
 
-    fn cleanup(self, sandbox: &mut Sandbox) {
+    fn cleanup(mut self, sandbox: &mut Sandbox) {
         sandbox.remove_pending_storage(&self.path, &self.state);
-        if let Some(device) = self.device {
+        if let Some(mount) = self.mount.take() {
+            drop(mount);
+        } else if let Some(device) = self.device {
             if let Err(e) = device.cleanup() {
                 error!(self.logger, "failed to clean state for storage device";
                     "mount-point" => &self.path, "error" => ?e);
@@ -405,6 +409,7 @@ pub async fn add_storages(
                 sandbox: sandbox.clone(),
                 path: path.clone(),
                 state,
+                mount: None,
                 device: None,
                 logger: logger.clone(),
                 _setup_lock: setup_lock,
@@ -422,6 +427,7 @@ pub async fn add_storages(
                 is_pod_sandbox,
                 logger: &logger,
                 sandbox,
+                mount: &mut registration.mount,
             };
             handler.create_device(storage.clone(), &mut ctx).await
         } else {
@@ -437,6 +443,9 @@ pub async fn add_storages(
                 let mut sb = sandbox.lock().await;
                 sb.update_sandbox_storage(&path, device.clone())
                     .map_err(|_| anyhow!("failed to update device for storage: {}", path))?;
+                if let Some(mount) = registration.mount.take() {
+                    scopeguard::ScopeGuard::into_inner(mount);
+                }
                 scopeguard::ScopeGuard::into_inner(registration);
                 drop(sb);
                 if let Some(p) = device.path() {
@@ -461,22 +470,23 @@ pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
 }
 
 #[instrument]
-pub(crate) fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<String> {
+fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGuard> {
     let mount = mount_storage(logger, storage)?;
     set_ownership(logger, storage)?;
-    scopeguard::ScopeGuard::into_inner(mount);
-    Ok(storage.mount_point.clone())
+    Ok(mount)
 }
 
-fn mount_rollback_guard(
-    logger: &Logger,
+#[derive(Debug)]
+struct MountRollback {
+    logger: Logger,
     path: Option<String>,
     flags: MsFlags,
-) -> scopeguard::ScopeGuard<Option<String>, impl FnOnce(Option<String>)> {
-    let logger = logger.clone();
-    scopeguard::guard(path, move |path| {
-        if let Some(path) = path {
-            let result = if flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
+}
+
+impl MountRollback {
+    fn rollback(self) {
+        if let Some(path) = self.path {
+            let result = if self.flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
                 // Isolate replicated submounts from their source peers before
                 // detaching the whole tree, including busy child mounts.
                 nix::mount::mount(
@@ -492,11 +502,24 @@ fn mount_rollback_guard(
                 remove_mounts(std::slice::from_ref(&path))
             };
             if let Err(e) = result {
-                error!(logger, "failed to roll back storage mount";
+                error!(self.logger, "failed to roll back storage mount";
                     "mount-point" => path, "error" => ?e);
             }
         }
-    })
+    }
+}
+
+type MountGuard = scopeguard::ScopeGuard<MountRollback, fn(MountRollback)>;
+
+fn mount_rollback_guard(logger: &Logger, path: Option<String>, flags: MsFlags) -> MountGuard {
+    scopeguard::guard(
+        MountRollback {
+            logger: logger.clone(),
+            path,
+            flags,
+        },
+        MountRollback::rollback,
+    )
 }
 
 fn split_lowerdirs(lowerdirs: &str) -> Vec<String> {
@@ -598,10 +621,7 @@ async fn lock_storage_target(path: &str) -> Result<OwnedMutexGuard<()>> {
 
 // mount_storage performs the mount described by the storage structure.
 #[instrument]
-fn mount_storage(
-    logger: &Logger,
-    storage: &Storage,
-) -> Result<scopeguard::ScopeGuard<Option<String>, impl FnOnce(Option<String>)>> {
+fn mount_storage(logger: &Logger, storage: &Storage) -> Result<MountGuard> {
     let logger = logger.new(o!("subsystem" => "mount"));
 
     // There's a special mechanism to create mountpoint from a `sharedfs` instance before
@@ -909,8 +929,21 @@ mod tests {
         assert_eq!(sb.storages[&path].ref_count().await, 1);
     }
 
+    #[rstest::rstest]
+    #[case::fresh("tmpfs", vec![], false, false)]
+    #[case::adopted("tmpfs", vec![], true, false)]
+    #[case::premount(KATA_SHAREDFS_GUEST_PREMOUNT_TAG, vec![], true, false)]
+    #[case::remount("tmpfs", vec!["remount"], true, false)]
+    #[case::propagation("none", vec!["rprivate"], true, false)]
+    #[case::ephemeral("tmpfs", vec![], false, true)]
+    #[case::recursive_bind("rbind", vec!["rbind"], false, false)]
     #[tokio::test]
-    async fn test_cancelled_storage_cleans_device_before_retry() {
+    async fn test_cancelled_storage_cleans_device_before_retry(
+        #[case] source: &str,
+        #[case] options: Vec<&str>,
+        #[case] existing: bool,
+        #[case] ephemeral: bool,
+    ) {
         skip_if_not_root!();
 
         struct HoldSandbox {
@@ -927,7 +960,7 @@ mod tests {
                 record: &slog::Record,
                 _values: &slog::OwnedKVList,
             ) -> std::result::Result<(), slog::Never> {
-                if record.msg().to_string() == "mounting storage" {
+                if record.msg().to_string() == "performing recursive ownership change" {
                     *self.held.lock().unwrap() = Some(
                         self.sandbox
                             .lock()
@@ -953,18 +986,72 @@ mod tests {
         );
         let root = tempdir().unwrap();
         let path = root.path().join("mount").display().to_string();
-        let storage = Storage {
-            driver: kata_types::device::DRIVER_VIRTIOFS_TYPE.to_string(),
-            source: "tmpfs".to_string(),
-            fstype: "tmpfs".to_string(),
-            mount_point: path.clone(),
-            ..Default::default()
-        };
+        let bind_source = root.path().join("source");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(&bind_source).unwrap();
         scopeguard::defer! {
-            if is_mounted(&path).unwrap() {
-                nix::mount::umount(path.as_str()).unwrap();
+            for mount_point in [Path::new(&path), bind_source.as_path()] {
+                if is_mounted(mount_point.to_str().unwrap()).unwrap() {
+                    nix::mount::mount(
+                        None::<&str>,
+                        mount_point,
+                        None::<&str>,
+                        MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+                        None::<&str>,
+                    ).unwrap();
+                    nix::mount::umount2(mount_point, nix::mount::MntFlags::MNT_DETACH).unwrap();
+                }
             }
         }
+        if existing || source == "rbind" {
+            let mount_point = if existing {
+                Path::new(&path)
+            } else {
+                &bind_source
+            };
+            nix::mount::mount(
+                Some("tmpfs"),
+                mount_point,
+                Some("tmpfs"),
+                MsFlags::empty(),
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        if source == "rbind" {
+            let child = bind_source.join("child");
+            fs::create_dir(&child).unwrap();
+            nix::mount::mount(
+                Some("tmpfs"),
+                &child,
+                Some("tmpfs"),
+                MsFlags::empty(),
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        let storage = Storage {
+            driver: if ephemeral {
+                kata_types::device::DRIVER_EPHEMERAL_TYPE
+            } else {
+                kata_types::device::DRIVER_VIRTIOFS_TYPE
+            }
+            .to_string(),
+            source: if source == "rbind" {
+                bind_source.display().to_string()
+            } else {
+                source.to_string()
+            },
+            fstype: if source == "none" { "none" } else { "tmpfs" }.to_string(),
+            mount_point: path.clone(),
+            options: options.into_iter().map(String::from).collect(),
+            fs_group: Some(FSGroup {
+                group_id: 1234,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
         let mut pending = Box::pin(add_storages(
             blocking_logger,
             vec![storage.clone()],
@@ -984,21 +1071,37 @@ mod tests {
         .await
         .expect("cancelled device cleanup did not finish")
         .unwrap();
-        assert!(!is_mounted(&path).unwrap());
+        assert_eq!(is_mounted(&path).unwrap(), existing);
+        if source == "rbind" {
+            assert!(!is_mounted(Path::new(&path).join("child").to_str().unwrap()).unwrap());
+            assert!(is_mounted(bind_source.join("child").to_str().unwrap()).unwrap());
+        }
         assert!(!sandbox.lock().await.storages.contains_key(&path));
         drop(target_lock);
 
         let mounts = add_storages(logger, vec![storage], &sandbox, None, false)
             .await
             .unwrap();
-        assert_eq!(mounts, vec![path.clone()]);
+        assert_eq!(
+            mounts,
+            if ephemeral {
+                vec![]
+            } else {
+                vec![path.clone()]
+            }
+        );
         assert!(is_mounted(&path).unwrap());
+        if source == "rbind" {
+            assert!(is_mounted(Path::new(&path).join("child").to_str().unwrap()).unwrap());
+            return;
+        }
         assert!(sandbox
             .lock()
             .await
             .remove_sandbox_storage(&path)
             .await
             .unwrap());
+        assert_eq!(is_mounted(&path).unwrap(), ephemeral);
     }
 
     #[tokio::test]
@@ -1339,7 +1442,9 @@ mod tests {
             fs_group: None.into(),
             ..storage.clone()
         };
-        common_storage_handler(&logger, &without_ownership).unwrap();
+        scopeguard::ScopeGuard::into_inner(
+            common_storage_handler(&logger, &without_ownership).unwrap(),
+        );
         let error = common_storage_handler(&logger, &storage).unwrap_err();
         assert_eq!(
             error.downcast_ref::<nix::errno::Errno>(),
