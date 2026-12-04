@@ -33,9 +33,11 @@ use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
 use hypervisor::ch::CloudHypervisor;
 use hypervisor::device::topology::PCIePort;
 use hypervisor::device::util::{get_host_path, DEVICE_TYPE_CHAR};
+#[cfg(feature = "remote")]
 use hypervisor::remote::Remote;
 use hypervisor::VmmNotSpawned;
 use hypervisor::VsockConfig;
+#[cfg(feature = "remote")]
 use hypervisor::HYPERVISOR_REMOTE;
 #[cfg(all(
     feature = "dragonball",
@@ -2443,6 +2445,7 @@ impl Persist for VirtSandbox {
                 HYPERVISOR_FIRECRACKER => Ok(Some(hypervisor_state)),
                 #[cfg(feature = "qemu")]
                 HYPERVISOR_QEMU => Ok(Some(hypervisor_state)),
+                #[cfg(feature = "remote")]
                 HYPERVISOR_REMOTE => Ok(Some(hypervisor_state)),
                 #[cfg(all(
                     feature = "openvmm",
@@ -2499,6 +2502,7 @@ impl Persist for VirtSandbox {
                 let hypervisor = Arc::new(Qemu::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
+            #[cfg(feature = "remote")]
             HYPERVISOR_REMOTE => {
                 let hypervisor = Arc::new(Remote::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)

@@ -36,6 +36,7 @@ mod kernel_param;
 pub mod openvmm;
 #[cfg(feature = "qemu")]
 pub mod qemu;
+#[cfg(feature = "remote")]
 pub mod remote;
 pub mod selinux;
 pub use kernel_param::Param;

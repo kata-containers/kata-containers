@@ -22,6 +22,7 @@ dragonball = ["runtimes/dragonball"]
 firecracker = ["runtimes/firecracker"]
 openvmm = ["runtimes/openvmm"]
 qemu = ["runtimes/qemu"]
+remote = ["runtimes/remote"]
 
 [dependencies]
 anyhow = { workspace = true }

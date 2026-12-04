@@ -92,13 +92,14 @@ dragonball = { features = [
 hyperlocal = { optional = true, workspace = true }
 
 [features]
-default = ["cloud-hypervisor", "firecracker", "qemu"]
+default = ["cloud-hypervisor", "firecracker", "qemu", "remote"]
 
 cloud-hypervisor = ["ch-config"]
 dragonball = ["dep:dbs-utils", "dep:dragonball"]
 firecracker = ["dep:dbs-utils", "dep:hyperlocal"]
 openvmm = ["dep:protobuf"]
 qemu = ["dep:qapi", "dep:qapi-qmp", "dep:qapi-spec"]
+remote = []
 
 [dev-dependencies]
 rstest = { workspace = true }

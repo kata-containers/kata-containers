@@ -43,6 +43,7 @@ use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
 #[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
+#[cfg(feature = "remote")]
 use hypervisor::{remote::Remote, HYPERVISOR_REMOTE};
 #[cfg(all(
     feature = "dragonball",
@@ -56,6 +57,7 @@ use kata_types::config::DragonballConfig;
 use kata_types::config::FirecrackerConfig;
 #[cfg(feature = "qemu")]
 use kata_types::config::QemuConfig;
+#[cfg(feature = "remote")]
 use kata_types::config::RemoteConfig;
 use kata_types::config::{hypervisor::register_hypervisor_plugin, TomlConfig};
 
@@ -134,8 +136,11 @@ impl RuntimeHandler for VirtContainer {
             register_hypervisor_plugin(HYPERVISOR_NAME_CH, ch_config);
         }
 
-        let remote_config = Arc::new(RemoteConfig::new());
-        register_hypervisor_plugin("remote", remote_config);
+        #[cfg(feature = "remote")]
+        {
+            let remote_config = Arc::new(RemoteConfig::new());
+            register_hypervisor_plugin("remote", remote_config);
+        }
 
         #[cfg(all(
             feature = "openvmm",
@@ -325,6 +330,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
+        #[cfg(feature = "remote")]
         HYPERVISOR_REMOTE => {
             let hypervisor = Remote::new();
             hypervisor
