@@ -80,6 +80,9 @@ const (
 	// blockVolumeDiscardOption requests discard support for block volume mounts.
 	blockVolumeDiscardOption = "discard"
 
+	// blockVolumeNoInitItableOption skips background ext4 inode-table zeroing on mount.
+	blockVolumeNoInitItableOption = "noinit_itable"
+
 	// encryptionKeyDriverOption is the driver option used to specify
 	// an encryption key for a Storage struct.
 	encryptionKeyDriverOption = "encryption_key"
