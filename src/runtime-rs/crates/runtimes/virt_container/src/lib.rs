@@ -31,29 +31,17 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use common::{message::Message, types::SandboxConfig, RuntimeHandler, RuntimeInstance};
 use hypervisor::Hypervisor;
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-#[cfg(all(
-    feature = "firecracker",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_firecracker)]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
 #[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 #[cfg(feature = "remote")]
 use hypervisor::{remote::Remote, HYPERVISOR_REMOTE};
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 use kata_types::config::DragonballConfig;
-#[cfg(all(
-    feature = "firecracker",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_firecracker)]
 use kata_types::config::FirecrackerConfig;
 #[cfg(feature = "qemu")]
 use kata_types::config::QemuConfig;
@@ -61,26 +49,14 @@ use kata_types::config::QemuConfig;
 use kata_types::config::RemoteConfig;
 use kata_types::config::{hypervisor::register_hypervisor_plugin, TomlConfig};
 
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use hypervisor::ch::CloudHypervisor;
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use kata_types::config::{hypervisor::HYPERVISOR_NAME_CH, CloudHypervisorConfig};
 
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 use kata_types::config::OpenVmmConfig;
 
 use crate::factory::{matching_template_path, template_device_state_path};
@@ -103,19 +79,13 @@ impl RuntimeHandler for VirtContainer {
         logging::register_subsystem_logger("runtimes", "virt-container");
 
         // register
-        #[cfg(all(
-            feature = "dragonball",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_dragonball)]
         {
             let dragonball_config = Arc::new(DragonballConfig::new());
             register_hypervisor_plugin("dragonball", dragonball_config);
         }
 
-        #[cfg(all(
-            feature = "firecracker",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_firecracker)]
         {
             let firecracker_config = Arc::new(FirecrackerConfig::new());
             register_hypervisor_plugin("firecracker", firecracker_config);
@@ -127,10 +97,7 @@ impl RuntimeHandler for VirtContainer {
             register_hypervisor_plugin("qemu", qemu_config);
         }
 
-        #[cfg(all(
-            feature = "cloud-hypervisor",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_cloud_hypervisor)]
         {
             let ch_config = Arc::new(CloudHypervisorConfig::new());
             register_hypervisor_plugin(HYPERVISOR_NAME_CH, ch_config);
@@ -142,10 +109,7 @@ impl RuntimeHandler for VirtContainer {
             register_hypervisor_plugin("remote", remote_config);
         }
 
-        #[cfg(all(
-            feature = "openvmm",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_openvmm)]
         {
             let openvmm_config = Arc::new(OpenVmmConfig::new());
             register_hypervisor_plugin(HYPERVISOR_NAME_OPENVMM, openvmm_config);
@@ -284,10 +248,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
     // TODO: support other hypervisor
     // issue: https://github.com/kata-containers/kata-containers/issues/4634
     match hypervisor_name.as_str() {
-        #[cfg(all(
-            feature = "dragonball",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_dragonball)]
         HYPERVISOR_DRAGONBALL => {
             let hypervisor = Dragonball::new();
             hypervisor
@@ -308,10 +269,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(all(
-            feature = "firecracker",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_firecracker)]
         HYPERVISOR_FIRECRACKER => {
             let hypervisor = Firecracker::new();
             hypervisor
@@ -319,10 +277,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(all(
-            feature = "cloud-hypervisor",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_cloud_hypervisor)]
         HYPERVISOR_NAME_CH => {
             let hypervisor = CloudHypervisor::new();
             hypervisor
@@ -338,10 +293,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(all(
-            feature = "openvmm",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_openvmm)]
         HYPERVISOR_NAME_OPENVMM => {
             let hypervisor = OpenVmm::new();
             hypervisor

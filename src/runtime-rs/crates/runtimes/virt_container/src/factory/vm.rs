@@ -122,10 +122,7 @@ impl TemplateVm {
                     .await;
                 Ok(Arc::new(h) as Arc<dyn Hypervisor>)
             }
-            #[cfg(all(
-                feature = "cloud-hypervisor",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_cloud_hypervisor)]
             hypervisor::HYPERVISOR_NAME_CH => {
                 let h = hypervisor::ch::CloudHypervisor::new();
                 h.set_hypervisor_config(config.hypervisor_config.clone())
