@@ -2766,29 +2766,6 @@ func (k *kataAgent) checkFast(ctx context.Context) error {
 	return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
 }
 
-// reconnectFresh tears down the current agent client and rebuilds it, then
-// verifies the new connection with a single CheckRequest under the caller's
-// timeout. It is the restore-path liveness check.
-//
-// After a VM snapshot restore, Firecracker resets every vsock connection that
-// was open at snapshot time, so the client left over from the source sandbox
-// rides a transport the resumed guest will never answer. Unlike checkFast (which
-// first spends the probe timeout on that doomed transport, then reconnects),
-// restoreVM knows a priori that the inherited client is dead: rebuilding it up
-// front removes the pointless probe wait and reconnects exactly once.
-func (k *kataAgent) reconnectFresh(ctx context.Context) error {
-	// Force a rebuild regardless of generation: the inherited client is from
-	// before the snapshot and is always stale on this path.
-	gen := k.clientGen.Load()
-	if reconnErr := k.reconnectAtGen(ctx, gen); reconnErr != nil {
-		return fmt.Errorf("restore agent reconnect failed: %w", reconnErr)
-	}
-	if _, err := k.sendReq(ctx, &grpc.CheckRequest{}); err != nil {
-		return fmt.Errorf("Failed to Check if grpc server is working: %s", err)
-	}
-	return nil
-}
-
 // isConnResetErr reports whether err is a connection-level failure that a
 // fresh client can plausibly fix: the transport was closed or reset under us.
 // RPC-level errors (real agent replies, policy denials) are not in this set,

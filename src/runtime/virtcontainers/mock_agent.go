@@ -137,11 +137,6 @@ func (n *mockAgent) checkFast(ctx context.Context) error {
 	return nil
 }
 
-// reconnectFresh is the Noop agent implementation; it succeeds immediately.
-func (n *mockAgent) reconnectFresh(ctx context.Context) error {
-	return nil
-}
-
 // statsContainer is the Noop agent Container stats implementation. It does nothing.
 func (n *mockAgent) statsContainer(ctx context.Context, sandbox *Sandbox, c Container) (*ContainerStats, error) {
 	return &ContainerStats{}, nil

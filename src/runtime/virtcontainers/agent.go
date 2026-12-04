@@ -64,12 +64,6 @@ type agent interface {
 	// fresh client almost immediately.
 	checkFast(ctx context.Context) error
 
-	// reconnectFresh rebuilds the agent client unconditionally, then checks
-	// liveness once on the fresh connection. Use it on the restore path where
-	// the inherited client is known to be stale (Firecracker reset every vsock
-	// connection at snapshot time), so no probe is wasted on the dead transport.
-	reconnectFresh(ctx context.Context) error
-
 	// tell whether the agent is long  live connected or not
 	longLiveConn() bool
 
