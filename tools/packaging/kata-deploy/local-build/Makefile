@@ -11,6 +11,8 @@ V := 1
 
 ARCH := $(shell uname -m)
 
+export RUNTIME_RS_BACKENDS
+
 ifeq ($(ARCH), x86_64)
 BASE_TARBALLS = serial-targets \
 	firecracker-tarball \
