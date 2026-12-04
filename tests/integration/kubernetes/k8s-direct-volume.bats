@@ -99,6 +99,7 @@ setup() {
 	long_pad="$(printf 'a%.0s' $(seq 1 200))"
 	volume_path="/tmp/kata-direct-volume-long-${volume_id}/${long_pad}/volumes/${long_pad}0123456789"
 	disk_path="${volume_path}.img"
+	mount_info="{\"device\":\"${disk_path}\",\"volume-type\":\"directvol\",\"fstype\":\"ext4\",\"metadata\":{},\"options\":[]}"
 	yq -i ".spec.volumes[0].hostPath.path = \"${volume_path}\"" "${yaml_file}"
 
 	exec_host "${node}" "set -e; \
