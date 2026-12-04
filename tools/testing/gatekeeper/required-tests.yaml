@@ -13,6 +13,15 @@ required_tests:
 required_regexps:
   # Always required regexps
 
+runtime_filtered_jobs:
+  # Names of the jobs whose matrix is narrowed to the runtimes to test (see
+  # .github/workflows/filter-vmms.yaml), without their matrix values. A
+  # required name that is one of these jobs is dropped when its hypervisor
+  # belongs to a runtime that is not tested. The hypervisor can be any of the
+  # values, so a job's matrix values must not look like a Rust hypervisor
+  # ("dragonball" or "*-runtime-rs") unless one is. Register a job here in the
+  # same change that converts its matrix.
+
 paths:
   # Mapping of path patterns to set-of-tests. The first rule with a matching
   # pattern decides, so sort by order of importance. A path matching no rule

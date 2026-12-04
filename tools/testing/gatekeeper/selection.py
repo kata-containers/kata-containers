@@ -20,16 +20,26 @@ command must surface as a failure, rather than as a quietly smaller selection.
 
 from fnmatch import fnmatchcase
 import os
+import re
 import subprocess
 from typing import NamedTuple
 
 import yaml
 
+import vmm_runtime
+
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "required-tests.yaml")
 RULE_KEYS = {"paths", "features"}
 OPTIONAL_RULE_KEYS = {"runtimes"}
 MAPPING_KEYS = {"names", "regexps"}
-RUNTIMES = ("go", "rust")
+RUNTIMES = vmm_runtime.RUNTIMES
+# Names of the jobs whose matrix is narrowed to the runtimes to test. Such a
+# job only runs the hypervisors of those runtimes, so only their names are
+# required.
+RUNTIME_FILTERED_KEY = "runtime_filtered_jobs"
+# The values of a job's matrix, which GitHub lists in parentheses after the
+# job name, separated by ", " (as in "job (a, b)")
+MATRIX_VALUES = re.compile(r"\(([^()]*)\)")
 # skips.py prints the test names and the regexps ';'-separated, and the
 # gatekeeper splits them back on ';', so an entry containing it would
 # silently become two different entries
@@ -153,7 +163,7 @@ def validate_config(config):
     for key in ("paths", "mapping"):
         if not config.get(key):
             raise ValueError(f"'{key}' is missing or empty")
-    for key in ("required_tests", "required_regexps"):
+    for key in ("required_tests", "required_regexps", RUNTIME_FILTERED_KEY):
         # An empty YAML value parses as None, meaning no entries
         if config.get(key) is not None:
             _check_entries(config[key], f"'{key}'")
@@ -241,3 +251,61 @@ def runtimes_label(runtimes):
     if runtimes == {"rust"}:
         return "rust"
     return "both"
+
+
+def is_job(name, job):
+    """
+    Tell whether a required name is one of the jobs of a matrix
+
+    :param name: the required name
+    :param job: the name of the job, without its matrix values
+    :returns: True if the name is the job's, followed by its matrix values
+    """
+    return name == job or name.startswith(f"{job} (")
+
+
+def _job_runtime(name, job):
+    """
+    Get the runtime a job of a matrix is tested with, from its name
+
+    The position of the hypervisor among the matrix values differs from job to
+    job, so every value is looked at. The job uses the Rust runtime if any of
+    them is a Rust hypervisor, and the Go one otherwise.
+
+    :param name: the required name, the job followed by its matrix values
+    :param job: the name of the job, without its matrix values
+    :returns: "go" or "rust"
+    :raises ValueError: if the name lists no matrix values
+    """
+    values = [value for group in MATRIX_VALUES.findall(name[len(job):])
+              for value in group.split(", ")]
+    if not values:
+        raise ValueError(f"'{name}' lists no matrix values after the runtime "
+                         f"filtered job '{job}'")
+    if any(vmm_runtime.runtime_of(value) == "rust" for value in values):
+        return "rust"
+    return "go"
+
+
+def filter_required_names(names, runtimes, config):
+    """
+    Drop the required names of the jobs that are not scheduled
+
+    A job registered as runtime filtered only runs the hypervisors of the
+    runtimes to test, so requiring the others would block the pull request
+    for jobs that never run. The names of the other jobs are kept.
+
+    :param names: the required job names
+    :param runtimes: "go", "rust" or "both", as returned by `runtimes_label`
+    :param config: the validated configuration
+    :returns: The names that are still required, in the original order
+    :raises ValueError: if the name of a runtime filtered job lists no values
+    """
+    jobs = config.get(RUNTIME_FILTERED_KEY) or []
+    kept = []
+    for name in names:
+        matched = next((job for job in jobs if is_job(name, job)), None)
+        if matched is None or vmm_runtime.is_tested(
+                _job_runtime(name, matched), runtimes):
+            kept.append(name)
+    return kept
