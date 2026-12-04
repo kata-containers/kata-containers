@@ -578,19 +578,21 @@ func (fc *firecracker) stageRestoreRootfsDiffs() error {
 		// The jailed path is the placeholder created by createDiskPool; the
 		// host-side file lives under the jailer root with the same name.
 		// The exported image is a sparse regular file: apparent size is the
-		// full multi-GB drive, allocated extents are tens of MB. Copy only the
-		// data extents (SEEK_DATA) rather than walking every block with
-		// dd conv=sparse, which dominates restore staging time.
+		// full multi-GB drive, allocated extents are tens of MB. Prefer an O(1)
+		// clone onto the jail drive's sibling path on the filesystem's top-level
+		// mount (the jail is often a bind mount, across which FICLONE fails with
+		// EXDEV); fall back to copying only the data extents (SEEK_DATA) rather
+		// than walking every block, which dominates restore staging time.
 		dst := filepath.Join(fc.jailerRoot, driveID)
-		copied, sparse, err := sparsediff.CopySparse(diff.ImagePath, dst)
+		copied, cloned, err := sparsediff.StageOrCopy(diff.ImagePath, dst)
 		if err != nil {
 			return fmt.Errorf("stage rootfs diff %s to %s: %w", diff.ImagePath, dst, err)
 		}
 		fc.Logger().WithFields(logrus.Fields{
-			"drive":          driveID,
-			"rootfs_diff":    diff.ImagePath,
-			"copied_bytes":   copied,
-			"sparse_extents": sparse,
+			"drive":        driveID,
+			"rootfs_diff":  diff.ImagePath,
+			"copied_bytes": copied,
+			"cloned":       cloned,
 		}).Info("staged Firecracker restore rootfs diff")
 	}
 	return nil
