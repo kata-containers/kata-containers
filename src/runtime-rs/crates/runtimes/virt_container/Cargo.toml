@@ -31,7 +31,7 @@ uuid = { features = ["v4"], version = "1" }
 # Local dependencies
 agent = { workspace = true }
 common = { workspace = true }
-hypervisor = { features = ["cloud-hypervisor"], workspace = true }
+hypervisor = { workspace = true }
 kata-sys-util = { workspace = true }
 kata-types = { workspace = true }
 logging = { workspace = true }

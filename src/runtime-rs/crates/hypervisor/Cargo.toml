@@ -46,7 +46,6 @@ ttrpc = { features = ["async"], workspace = true }
 virtio-bindings = { workspace = true }
 vmm-sys-util = "0.15.0"
 # Local dependencies
-ch-config = { optional = true, workspace = true }
 kata-sys-util = { workspace = true }
 kata-types = { workspace = true }
 logging = { workspace = true }
@@ -69,6 +68,7 @@ tests_utils = { workspace = true }
 #     forcing the new code to grow a proper `cfg(target_arch = ...)`
 #     gate at review time instead of silently shipping dead code.
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+ch-config = { optional = true, workspace = true }
 # `dbs-utils` is only used by the dragonball and firecracker drivers
 # (both x86_64+aarch64 only). It compiles on every arch, but we have no
 # use for it elsewhere, so don't pull it in.
@@ -94,7 +94,7 @@ hyperlocal = { optional = true, workspace = true }
 [features]
 default = ["cloud-hypervisor", "firecracker", "qemu", "remote"]
 
-cloud-hypervisor = ["ch-config"]
+cloud-hypervisor = ["dep:ch-config"]
 dragonball = ["dep:dbs-utils", "dep:dragonball"]
 firecracker = ["dep:dbs-utils", "dep:hyperlocal"]
 openvmm = ["dep:protobuf"]
