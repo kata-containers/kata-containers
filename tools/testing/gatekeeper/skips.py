@@ -48,7 +48,10 @@ class Checks:
                 required_tests.update(values["names"])
             if values.get("regexps"):
                 required_regexps.add(values["regexps"])
-        print(';'.join(sorted(required_tests)))
+        required_tests = selection.filter_required_names(
+            sorted(required_tests), selection.runtimes_label(runtimes),
+            self.config)
+        print(';'.join(required_tests))
         print(';'.join(sorted(required_regexps)))
         return 0
 

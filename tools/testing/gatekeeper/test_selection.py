@@ -83,7 +83,8 @@ class ValidateConfigTests(unittest.TestCase):
         self.assert_rejected(config, r"unknown features \['missing'\]")
 
     def test_required_sections_must_be_lists_of_strings(self):
-        for key in ("required_tests", "required_regexps"):
+        for key in ("required_tests", "required_regexps",
+                    "runtime_filtered_jobs"):
             for value in ("Commit Message Check / Commit Message Check",
                           [1], [["x"]], ["a;b"]):
                 config = make_config()
@@ -264,6 +265,80 @@ class GetRuntimesTests(unittest.TestCase):
     def test_result_is_not_the_configuration(self):
         self.runtimes("unspecified/a").add("another")
         self.assertEqual(self.runtimes("unspecified/a"), {"go", "rust"})
+
+
+class FilterRequiredNamesTests(unittest.TestCase):
+    JOB = "CI / run-a"
+    OTHER = "CI / run-b"
+
+    def setUp(self):
+        self.config = {"runtime_filtered_jobs": [self.JOB]}
+        self.names = [
+            f"{self.JOB} (latest, clh)",
+            f"{self.JOB} (latest, qemu-runtime-rs)",
+            f"{self.JOB} (dragonball, minimum)",
+            f"{self.OTHER} (latest, clh)",
+            f"{self.OTHER} (latest, qemu-runtime-rs)",
+            "Spelling check / check-spelling",
+        ]
+
+    def filtered(self, runtimes):
+        return selection.filter_required_names(self.names, runtimes,
+                                               self.config)
+
+    def test_both_keeps_every_name(self):
+        self.assertEqual(self.filtered("both"), self.names)
+
+    def test_go_drops_the_rust_names_of_the_registered_jobs(self):
+        self.assertEqual(self.filtered("go"), [
+            f"{self.JOB} (latest, clh)", f"{self.OTHER} (latest, clh)",
+            f"{self.OTHER} (latest, qemu-runtime-rs)",
+            "Spelling check / check-spelling"])
+
+    def test_rust_drops_the_go_names_of_the_registered_jobs(self):
+        self.assertEqual(self.filtered("rust"), [
+            f"{self.JOB} (latest, qemu-runtime-rs)",
+            f"{self.JOB} (dragonball, minimum)",
+            f"{self.OTHER} (latest, clh)",
+            f"{self.OTHER} (latest, qemu-runtime-rs)",
+            "Spelling check / check-spelling"])
+
+    def test_anything_unexpected_keeps_every_name(self):
+        for runtimes in ("", "other", None):
+            with self.subTest(runtimes=runtimes):
+                self.assertEqual(self.filtered(runtimes), self.names)
+
+    def test_the_vmm_can_be_at_any_position(self):
+        names = [f"{self.JOB} (clh, latest)", f"{self.JOB} (latest, clh)",
+                 f"{self.JOB} (a, dragonball, b)"]
+        self.assertEqual(
+            selection.filter_required_names(names, "go", self.config),
+            names[:2])
+
+    def test_a_job_with_a_longer_name_is_not_registered_by_a_prefix(self):
+        names = [f"{self.JOB}-extra (latest, qemu-runtime-rs)",
+                 f"{self.JOB}2 (latest, qemu-runtime-rs)"]
+        self.assertEqual(
+            selection.filter_required_names(names, "go", self.config), names)
+
+    def test_without_registered_jobs_nothing_is_dropped(self):
+        for config in ({}, {"runtime_filtered_jobs": None},
+                       {"runtime_filtered_jobs": []}):
+            with self.subTest(config=config):
+                self.assertEqual(
+                    selection.filter_required_names(self.names, "go", config),
+                    self.names)
+
+    def test_a_registered_job_without_matrix_values_is_an_error(self):
+        # Nothing says which runtime the job belongs to, so do not guess
+        with self.assertRaisesRegex(ValueError, "lists no matrix values"):
+            selection.filter_required_names([self.JOB], "go", self.config)
+
+    def test_the_names_are_not_modified_and_the_order_is_kept(self):
+        names = list(self.names)
+        selection.filter_required_names(names, "go", self.config)
+        self.assertEqual(names, self.names)
+        self.assertEqual(self.filtered("both"), self.names)
 
 
 class RuntimesLabelTests(unittest.TestCase):
