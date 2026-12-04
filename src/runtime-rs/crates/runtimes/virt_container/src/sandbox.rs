@@ -42,7 +42,10 @@ use hypervisor::HYPERVISOR_REMOTE;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "firecracker",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
 use hypervisor::{is_vfio_ap_device, BlockConfigModern, Hypervisor, VfioDeviceBase};
 #[cfg(all(
@@ -2433,7 +2436,10 @@ impl Persist for VirtSandbox {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 ))]
                 HYPERVISOR_NAME_CH => Ok(Some(hypervisor_state)),
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                #[cfg(all(
+                    feature = "firecracker",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
                 HYPERVISOR_FIRECRACKER => Ok(Some(hypervisor_state)),
                 #[cfg(feature = "qemu")]
                 HYPERVISOR_QEMU => Ok(Some(hypervisor_state)),
@@ -2479,7 +2485,10 @@ impl Persist for VirtSandbox {
                     Arc::new(CloudHypervisor::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(all(
+                feature = "firecracker",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             HYPERVISOR_FIRECRACKER => {
                 let hypervisor =
                     Arc::new(Firecracker::restore((), h).await?) as Arc<dyn Hypervisor>;

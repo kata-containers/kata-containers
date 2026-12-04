@@ -45,10 +45,11 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
-default = ["cloud-hypervisor", "qemu"]
+default = ["cloud-hypervisor", "firecracker", "qemu"]
 
 # Enable the Cloud Hypervisor driver
 cloud-hypervisor = ["hypervisor/cloud-hypervisor"]
+firecracker = ["hypervisor/firecracker"]
 qemu = ["hypervisor/qemu"]
 
 # Enable the build-in VMM Dragtonball

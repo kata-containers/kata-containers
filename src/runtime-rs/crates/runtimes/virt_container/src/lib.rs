@@ -36,7 +36,10 @@ use hypervisor::Hypervisor;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "firecracker",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
 #[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
@@ -46,7 +49,10 @@ use hypervisor::{remote::Remote, HYPERVISOR_REMOTE};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use kata_types::config::DragonballConfig;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "firecracker",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use kata_types::config::FirecrackerConfig;
 #[cfg(feature = "qemu")]
 use kata_types::config::QemuConfig;
@@ -104,7 +110,10 @@ impl RuntimeHandler for VirtContainer {
             register_hypervisor_plugin("dragonball", dragonball_config);
         }
 
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(all(
+            feature = "firecracker",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         {
             let firecracker_config = Arc::new(FirecrackerConfig::new());
             register_hypervisor_plugin("firecracker", firecracker_config);
@@ -294,7 +303,10 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(all(
+            feature = "firecracker",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         HYPERVISOR_FIRECRACKER => {
             let hypervisor = Firecracker::new();
             hypervisor

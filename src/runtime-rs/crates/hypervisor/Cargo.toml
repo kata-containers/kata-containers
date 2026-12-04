@@ -72,7 +72,7 @@ tests_utils = { workspace = true }
 # `dbs-utils` is only used by the dragonball and firecracker drivers
 # (both x86_64+aarch64 only). It compiles on every arch, but we have no
 # use for it elsewhere, so don't pull it in.
-dbs-utils = { workspace = true }
+dbs-utils = { optional = true, workspace = true }
 # `hyperlocal` is only used by the firecracker driver (UDS HTTP client).
 dragonball = { features = [
   "atomic-guest-memory",
@@ -89,13 +89,14 @@ dragonball = { features = [
   "virtio-rng",
   "virtio-vsock",
 ], optional = true, workspace = true }
-hyperlocal = { workspace = true }
+hyperlocal = { optional = true, workspace = true }
 
 [features]
-default = ["cloud-hypervisor", "qemu"]
+default = ["cloud-hypervisor", "firecracker", "qemu"]
 
 cloud-hypervisor = ["ch-config"]
-dragonball = ["dep:dragonball"]
+dragonball = ["dep:dbs-utils", "dep:dragonball"]
+firecracker = ["dep:dbs-utils", "dep:hyperlocal"]
 openvmm = ["dep:protobuf"]
 qemu = ["dep:qapi", "dep:qapi-qmp", "dep:qapi-spec"]
 

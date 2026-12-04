@@ -23,7 +23,10 @@ pub mod dragonball;
 // (see https://github.com/firecracker-microvm/firecracker/releases), so there
 // is no point compiling the in-tree driver on other architectures. Use the
 // same architecture gate as `ch` (further down in this file) for consistency.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "firecracker",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod firecracker;
 mod kernel_param;
 #[cfg(all(
@@ -118,7 +121,15 @@ const DEFAULT_HOTPLUG_TIMEOUT: u64 = 250;
 // here, `cargo clippy --all-features -- -D warnings` (i.e. what `make check`
 // runs via utils.mk's `standard_rust_check`) fails on s390x/ppc64le/riscv64gc
 // with `enum VmmState is never used`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    any(
+        feature = "dragonball",
+        feature = "firecracker",
+        feature = "cloud-hypervisor",
+        feature = "openvmm"
+    ),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[derive(PartialEq, Debug, Clone)]
 pub(crate) enum VmmState {
     NotReady,

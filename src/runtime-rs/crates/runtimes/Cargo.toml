@@ -73,5 +73,6 @@ wasm = ["wasm_container"]
 
 cloud-hypervisor = ["virt_container/cloud-hypervisor"]
 dragonball = ["virt_container/dragonball"]
+firecracker = ["virt_container/firecracker"]
 openvmm = ["virt_container/openvmm"]
 qemu = ["virt_container/qemu"]

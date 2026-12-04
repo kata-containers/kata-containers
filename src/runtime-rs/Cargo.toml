@@ -19,6 +19,7 @@ path = "crates/shim-ctl/src/main.rs"
 [features]
 cloud-hypervisor = ["runtimes/cloud-hypervisor"]
 dragonball = ["runtimes/dragonball"]
+firecracker = ["runtimes/firecracker"]
 openvmm = ["runtimes/openvmm"]
 qemu = ["runtimes/qemu"]
 
