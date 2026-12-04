@@ -527,6 +527,7 @@ jobs:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
       target-branch: ${{ inputs.target-branch }}
+      runtimes: ${{ inputs.runtimes }}
 
   run-basic-s390x-tests:
     if: ${{ inputs.skip-test != 'yes' }}
