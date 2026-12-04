@@ -113,7 +113,7 @@ dbs-snapshot = { path = "src/dragonball/crates/dbs_snapshot" }
 dbs-upcall = { path = "src/dragonball/crates/dbs_upcall" }
 dbs-utils = { path = "src/dragonball/crates/dbs_utils" }
 dbs-virtio-devices = { path = "src/dragonball/crates/dbs_virtio_devices" }
-dragonball = { path = "src/dragonball" }
+dragonball = { default-features = false, path = "src/dragonball" }
 
 # Local dependencies from runtime-rs
 agent = { path = "src/runtime-rs/crates/agent" }
