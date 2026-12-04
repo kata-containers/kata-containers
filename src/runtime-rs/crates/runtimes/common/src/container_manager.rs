@@ -29,6 +29,9 @@ pub trait ContainerManager: Send + Sync {
     async fn exec_process(&self, req: ExecProcessRequest) -> Result<()>;
     async fn kill_process(&self, req: &KillRequest) -> Result<()>;
     async fn resize_process_pty(&self, req: &ResizePTYRequest) -> Result<()>;
+    /// Fails if Start would be rejected, without side effects. start_process
+    /// repeats the check, so a concurrent request cannot slip past it.
+    async fn check_start_process(&self, process_id: &ContainerProcess) -> Result<()>;
     async fn start_process(&self, process_id: &ContainerProcess) -> Result<PID>;
     async fn state_process(&self, process_id: &ContainerProcess) -> Result<ProcessStateInfo>;
     async fn wait_process(&self, process_id: &ContainerProcess) -> Result<ProcessExitStatus>;
