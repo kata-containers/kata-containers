@@ -43,10 +43,14 @@ pub fn handle_direct_volume(vol_cmd: DirectVolumeCommand) -> Result<()> {
     let cmd_result: Option<String> = match command {
         DirectVolSubcommand::Add(args) => add(&args.volume_path, &args.mount_info)?,
         DirectVolSubcommand::Remove(args) => remove(&args.volume_path)?,
-        DirectVolSubcommand::Stats(args) => executor::block_on(stats(&args.volume_path))?,
-        DirectVolSubcommand::Resize(args) => {
-            executor::block_on(resize(&args.volume_path, args.resize_size))?
+        DirectVolSubcommand::Stats(args) => {
+            executor::block_on(stats(&args.volume_path, args.sandbox_id.as_deref()))?
         }
+        DirectVolSubcommand::Resize(args) => executor::block_on(resize(
+            &args.volume_path,
+            args.resize_size,
+            args.sandbox_id.as_deref(),
+        ))?,
     };
     if let Some(cmd_result) = cmd_result {
         info!(sl!(), "{:?}", cmd_result);
@@ -55,8 +59,15 @@ pub fn handle_direct_volume(vol_cmd: DirectVolumeCommand) -> Result<()> {
     Ok(())
 }
 
-async fn resize(volume_path: &str, size: u64) -> Result<Option<String>> {
-    let sandbox_id = get_sandbox_id_for_volume(volume_path)?;
+fn resolve_sandbox_id(volume_path: &str, sandbox_id: Option<&str>) -> Result<String> {
+    match sandbox_id {
+        Some(id) => Ok(id.to_owned()),
+        None => get_sandbox_id_for_volume(volume_path),
+    }
+}
+
+async fn resize(volume_path: &str, size: u64, sandbox_id: Option<&str>) -> Result<Option<String>> {
+    let sandbox_id = resolve_sandbox_id(volume_path, sandbox_id)?;
     let mount_info = get_volume_mount_info(volume_path)?;
     let resize_req = ResizeVolumeRequest {
         size,
@@ -82,8 +93,8 @@ async fn resize(volume_path: &str, size: u64) -> Result<Option<String>> {
     Ok(None)
 }
 
-async fn stats(volume_path: &str) -> Result<Option<String>> {
-    let sandbox_id = get_sandbox_id_for_volume(volume_path)?;
+async fn stats(volume_path: &str, sandbox_id: Option<&str>) -> Result<Option<String>> {
+    let sandbox_id = resolve_sandbox_id(volume_path, sandbox_id)?;
     let mount_info = get_volume_mount_info(volume_path)?;
 
     let req_url = url::form_urlencoded::Serializer::new(String::from(DIRECT_VOLUME_STATS_URL))
@@ -157,13 +168,50 @@ pub fn get_sandbox_id_for_volume(volume_path: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::{Commands, KataCtlCli};
     use anyhow::anyhow;
+    use clap::Parser;
     use kata_types::mount::DirectVolumeMountInfo;
     use rstest::{fixture, rstest};
     use serial_test::serial;
     use std::{collections::HashMap, fs};
     use tempfile::{tempdir, TempDir};
     use test_utils::skip_if_not_root;
+
+    #[rstest]
+    #[case::stats_explicit(
+        &["kata-ctl", "direct-volume", "stats", "/volume", "--sandbox-id", "explicit_sandbox_id"],
+        Some("explicit_sandbox_id")
+    )]
+    #[case::stats_discovery(&["kata-ctl", "direct-volume", "stats", "/volume"], None)]
+    #[case::resize_explicit(
+        &["kata-ctl", "direct-volume", "resize", "/volume", "1024", "--sandbox-id", "explicit_sandbox_id"],
+        Some("explicit_sandbox_id")
+    )]
+    #[case::resize_discovery(&["kata-ctl", "direct-volume", "resize", "/volume", "1024"], None)]
+    fn test_direct_volume_sandbox_id(#[case] argv: &[&str], #[case] expected: Option<&str>) {
+        let cli = KataCtlCli::try_parse_from(argv).unwrap();
+        let Some(Commands::DirectVolume(command)) = cli.command else {
+            panic!("expected direct-volume command");
+        };
+        let actual = match command.directvol_cmd {
+            DirectVolSubcommand::Stats(args) => args.sandbox_id,
+            DirectVolSubcommand::Resize(args) => args.sandbox_id,
+            _ => panic!("expected stats or resize"),
+        };
+        assert_eq!(actual.as_deref(), expected);
+    }
+
+    #[test]
+    fn test_explicit_sandbox_id_skips_discovery() {
+        // No volume metadata directory exists for this temporary path.
+        let volume = tempdir().unwrap();
+        assert_eq!(
+            resolve_sandbox_id(volume.path().to_str().unwrap(), Some("explicit_sandbox_id"))
+                .unwrap(),
+            "explicit_sandbox_id"
+        );
+    }
 
     #[test]
     #[serial]
@@ -188,6 +236,10 @@ mod tests {
         // test that get_sandbox_id gets the correct sandboxid it sees
         let got = get_sandbox_id_for_volume(&test_volume_path).unwrap();
         assert!(got.eq(test_sandbox_id));
+        assert_eq!(
+            resolve_sandbox_id(&test_volume_path, None).unwrap(),
+            test_sandbox_id
+        );
 
         // test that get_sandbox_id returns error if no sandboxid found
         fs::remove_file(&test_file_dir).expect("failed to remove");
