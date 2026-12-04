@@ -79,7 +79,7 @@ overhead_vcpus = @DEFOVERHEADVCPUS_DB@
 
 
 # Default maximum number of vCPUs per SB/VM:
-# Dragonball supports at most 128 vCPUs; larger values are capped at 128.
+# Dragonball supports at most 254 vCPUs; larger values are capped at 254.
 # unspecified or == 0             --> will be set to the actual number of physical cores or to the maximum number
 #                                     of vCPUs supported by KVM if that number is exceeded
 # > 0 <= number of physical cores --> will be set to the specified number

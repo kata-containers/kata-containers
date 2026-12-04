@@ -207,7 +207,8 @@ impl ConfigPlugin for DragonballConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::hypervisor::Hypervisor;
+    use crate::{annotations::Annotation, config::hypervisor::Hypervisor};
+    use std::collections::HashMap;
 
     #[test]
     fn test_adjust_config_sets_factory_template_path() {
@@ -231,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn test_adjust_config_caps_vcpus_at_128() {
+    fn test_adjust_config_caps_vcpus_at_254() {
         let mut config = TomlConfig::default();
         config.hypervisor.insert(
             HYPERVISOR_NAME_DRAGONBALL.to_string(),
@@ -247,7 +248,39 @@ mod tests {
         DragonballConfig::new().adjust_config(&mut config).unwrap();
 
         let hypervisor = config.hypervisor.get(HYPERVISOR_NAME_DRAGONBALL).unwrap();
-        assert_eq!(hypervisor.cpu_info.default_vcpus, 128.0);
-        assert_eq!(hypervisor.cpu_info.default_maxvcpus, 128);
+        assert_eq!(hypervisor.cpu_info.default_vcpus, 254.0);
+        assert_eq!(hypervisor.cpu_info.default_maxvcpus, 254);
+    }
+
+    #[test]
+    fn test_annotation_readjustment_caps_default_maxvcpus() {
+        DragonballConfig::new().register();
+        let mut config = TomlConfig::default();
+        config.runtime.name = "virt_container".to_string();
+        config.runtime.hypervisor_name = HYPERVISOR_NAME_DRAGONBALL.to_string();
+        config.runtime.agent_name = "kata".to_string();
+        config.agent.insert("kata".to_string(), Default::default());
+        config.hypervisor.insert(
+            HYPERVISOR_NAME_DRAGONBALL.to_string(),
+            Hypervisor::default(),
+        );
+        let hypervisor = config
+            .hypervisor
+            .get_mut(HYPERVISOR_NAME_DRAGONBALL)
+            .unwrap();
+        hypervisor.boot_info.kernel = "/bin/ls".to_string();
+        hypervisor.boot_info.image = "/bin/ls".to_string();
+        hypervisor.blockdev_info.block_device_driver = VIRTIO_BLK_PCI.to_string();
+        hypervisor.cpu_info.default_maxvcpus = 0;
+
+        config.adjust_config().unwrap();
+        Annotation::new(HashMap::new())
+            .update_config_by_annotation(&mut config)
+            .unwrap();
+
+        let expected = num_cpus::get().min(254) as u32;
+        let hypervisor = config.hypervisor.get(HYPERVISOR_NAME_DRAGONBALL).unwrap();
+        assert_eq!(hypervisor.cpu_info.default_maxvcpus, expected);
+        config.validate().unwrap();
     }
 }
