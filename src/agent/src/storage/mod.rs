@@ -38,7 +38,7 @@ use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
 use crate::mount::{baremount_with_result, is_mounted, remove_mounts, MountResult};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Sandbox, StorageState};
 
 mod bind_watcher_handler;
 mod block_handler;
@@ -64,6 +64,40 @@ pub struct StorageContext<'a> {
     is_pod_sandbox: bool,
     logger: &'a Logger,
     sandbox: &'a Arc<Mutex<Sandbox>>,
+}
+
+struct PendingStorage {
+    sandbox: Arc<Mutex<Sandbox>>,
+    path: String,
+    state: StorageState,
+    device: Option<Arc<dyn StorageDevice>>,
+    logger: Logger,
+    // Keep retries serialized until even deferred rollback has finished.
+    _setup_lock: OwnedMutexGuard<()>,
+}
+
+impl PendingStorage {
+    fn rollback(self) {
+        let sandbox = self.sandbox.clone();
+        if let Ok(mut sandbox) = sandbox.try_lock() {
+            self.cleanup(&mut sandbox);
+            return;
+        }
+        tokio::spawn(async move {
+            let mut sandbox = sandbox.lock().await;
+            self.cleanup(&mut sandbox);
+        });
+    }
+
+    fn cleanup(self, sandbox: &mut Sandbox) {
+        sandbox.remove_pending_storage(&self.path, &self.state);
+        if let Some(device) = self.device {
+            if let Err(e) = device.cleanup() {
+                error!(self.logger, "failed to clean state for storage device";
+                    "mount-point" => &self.path, "error" => ?e);
+            }
+        }
+    }
 }
 
 /// An implementation of generic storage device.
@@ -346,12 +380,16 @@ pub async fn add_storages(
         // Standard storage handling
         let path = storage.mount_point.clone();
         // Wait before reserving storage so cancellation cannot leave a placeholder.
-        let _setup_lock = lock_storage_target(&path).await?;
-        let state = sandbox
-            .lock()
-            .await
-            .add_sandbox_storage(&path, storage.shared)
-            .await;
+        let setup_lock = lock_storage_target(&path).await?;
+        let mut sb = sandbox.lock().await;
+        if sb
+            .storages
+            .get(&path)
+            .is_some_and(|state| !state.is_initialized())
+        {
+            return Err(anyhow!("Storage {} is still being initialized", path));
+        }
+        let state = sb.add_sandbox_storage(&path, storage.shared).await;
         if state.ref_count().await > 1 {
             if let Some(p) = state.path() {
                 if !p.is_empty() {
@@ -361,6 +399,19 @@ pub async fn add_storages(
             // The device already exists.
             continue;
         }
+
+        let mut registration = scopeguard::guard(
+            PendingStorage {
+                sandbox: sandbox.clone(),
+                path: path.clone(),
+                state,
+                device: None,
+                logger: logger.clone(),
+                _setup_lock: setup_lock,
+            },
+            PendingStorage::rollback,
+        );
+        drop(sb);
 
         // Create device using handler
         let device = if let Some(handler) = STORAGE_HANDLERS.handler(&storage.driver) {
@@ -382,7 +433,12 @@ pub async fn add_storages(
 
         match device {
             Ok(device) => {
-                update_storage_device(sandbox, &path, device.clone(), &logger).await?;
+                registration.device = Some(device.clone());
+                let mut sb = sandbox.lock().await;
+                sb.update_sandbox_storage(&path, device.clone())
+                    .map_err(|_| anyhow!("failed to update device for storage: {}", path))?;
+                scopeguard::ScopeGuard::into_inner(registration);
+                drop(sb);
                 if let Some(p) = device.path() {
                     if !p.is_empty() {
                         mount_list.push(p.to_string());
@@ -391,9 +447,6 @@ pub async fn add_storages(
             }
             Err(e) => {
                 error!(logger, "failed to create device for storage"; "error" => ?e);
-                if let Err(e) = sandbox.lock().await.remove_sandbox_storage(&path).await {
-                    warn!(logger, "failed to remove dummy sandbox storage"; "error" => ?e);
-                }
                 return Err(e);
             }
         }
@@ -726,6 +779,227 @@ mod tests {
     use test_utils::{
         skip_if_not_root, skip_loop_by_user, skip_loop_if_not_root, skip_loop_if_root, TestUserType,
     };
+
+    #[rstest::rstest]
+    #[case::private(false, false)]
+    #[case::shared(true, false)]
+    #[case::private_contended(false, true)]
+    #[case::shared_contended(true, true)]
+    #[tokio::test]
+    async fn test_cancelled_storage_registration_retry(
+        #[case] shared: bool,
+        #[case] contended: bool,
+    ) {
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_BLK_MMIO_TYPE.to_string(),
+            source: "/dev/kata-test-missing-device".to_string(),
+            mount_point: path.clone(),
+            shared,
+            ..Default::default()
+        };
+        let local = Storage {
+            driver: kata_types::device::DRIVER_LOCAL_TYPE.to_string(),
+            ..storage.clone()
+        };
+
+        for _ in 0..2 {
+            let mut pending = Box::pin(add_storages(
+                logger.clone(),
+                vec![storage.clone()],
+                &sandbox,
+                None,
+                false,
+            ));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            {
+                let sb = sandbox.lock().await;
+                assert_eq!(sb.storages[&path].ref_count().await, 1);
+                assert!(sb.storages[&path].path().is_none());
+            }
+            let held = if contended {
+                Some(sandbox.lock().await)
+            } else {
+                None
+            };
+            drop(pending);
+            let mut retry = Box::pin(add_storages(
+                logger.clone(),
+                vec![local.clone()],
+                &sandbox,
+                None,
+                false,
+            ));
+            if contended {
+                let alias = root.path().join(".").join("mount").display().to_string();
+                let mut target_lock = Box::pin(lock_storage_target(&alias));
+                assert!(
+                    futures::poll!(target_lock.as_mut()).is_pending(),
+                    "cancellation released the target lock before rollback"
+                );
+                assert!(futures::poll!(retry.as_mut()).is_pending());
+            }
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(1), retry)
+                .await
+                .expect("retry remained blocked after cancellation")
+                .unwrap();
+            assert!(
+                Path::new(&path).is_dir(),
+                "retry skipped its storage handler"
+            );
+            let mut sb = sandbox.lock().await;
+            assert_eq!(sb.storages[&path].path(), Some(""));
+            assert_eq!(sb.storages[&path].ref_count().await, 1);
+            // End the successful attempt so the next iteration starts afresh.
+            sb.storages.remove(&path);
+            fs::remove_dir(&path).unwrap();
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::replacement_pending(true, false)]
+    #[case::replacement_ready(true, true)]
+    #[case::completed_original(false, true)]
+    #[tokio::test]
+    async fn test_cancelled_storage_preserves_new_registration(
+        #[case] replace: bool,
+        #[case] initialized: bool,
+    ) {
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_BLK_MMIO_TYPE.to_string(),
+            source: "/dev/kata-test-missing-device".to_string(),
+            mount_point: path.clone(),
+            shared: true,
+            ..Default::default()
+        };
+        let mut pending = Box::pin(add_storages(logger, vec![storage], &sandbox, None, false));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        let mut sb = sandbox.lock().await;
+        drop(pending);
+        if replace {
+            sb.storages.remove(&path);
+            sb.add_sandbox_storage(&path, true).await;
+        }
+        if initialized {
+            assert!(sb
+                .update_sandbox_storage(&path, new_device(String::new()).unwrap())
+                .is_ok());
+        }
+        drop(sb);
+
+        // Acquiring the target lock ensures deferred rollback has finished.
+        let _target_lock = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            lock_storage_target(&path),
+        )
+        .await
+        .expect("cancellation cleanup did not release its target")
+        .unwrap();
+        let sb = sandbox.lock().await;
+        assert!(sb.storages.contains_key(&path));
+        assert_eq!(sb.storages[&path].is_initialized(), initialized);
+        assert_eq!(sb.storages[&path].ref_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_storage_cleans_device_before_retry() {
+        skip_if_not_root!();
+
+        struct HoldSandbox {
+            sandbox: std::sync::Mutex<Arc<Mutex<Sandbox>>>,
+            held: Arc<std::sync::Mutex<Option<OwnedMutexGuard<Sandbox>>>>,
+        }
+
+        impl slog::Drain for HoldSandbox {
+            type Ok = ();
+            type Err = slog::Never;
+
+            fn log(
+                &self,
+                record: &slog::Record,
+                _values: &slog::OwnedKVList,
+            ) -> std::result::Result<(), slog::Never> {
+                if record.msg().to_string() == "mounting storage" {
+                    *self.held.lock().unwrap() = Some(
+                        self.sandbox
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .try_lock_owned()
+                            .unwrap(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let blocking_logger = Logger::root(
+            HoldSandbox {
+                sandbox: std::sync::Mutex::new(sandbox.clone()),
+                held: held.clone(),
+            },
+            o!(),
+        );
+        let root = tempdir().unwrap();
+        let path = root.path().join("mount").display().to_string();
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_VIRTIOFS_TYPE.to_string(),
+            source: "tmpfs".to_string(),
+            fstype: "tmpfs".to_string(),
+            mount_point: path.clone(),
+            ..Default::default()
+        };
+        scopeguard::defer! {
+            if is_mounted(&path).unwrap() {
+                nix::mount::umount(path.as_str()).unwrap();
+            }
+        }
+        let mut pending = Box::pin(add_storages(
+            blocking_logger,
+            vec![storage.clone()],
+            &sandbox,
+            None,
+            false,
+        ));
+        // The handler completes its mount but cannot register the device.
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        assert!(is_mounted(&path).unwrap());
+        drop(pending);
+        drop(held.lock().unwrap().take());
+        let target_lock = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            lock_storage_target(&path),
+        )
+        .await
+        .expect("cancelled device cleanup did not finish")
+        .unwrap();
+        assert!(!is_mounted(&path).unwrap());
+        assert!(!sandbox.lock().await.storages.contains_key(&path));
+        drop(target_lock);
+
+        let mounts = add_storages(logger, vec![storage], &sandbox, None, false)
+            .await
+            .unwrap();
+        assert_eq!(mounts, vec![path.clone()]);
+        assert!(is_mounted(&path).unwrap());
+        assert!(sandbox
+            .lock()
+            .await
+            .remove_sandbox_storage(&path)
+            .await
+            .unwrap());
+    }
 
     #[tokio::test]
     async fn test_failed_shared_storage_retry() {
