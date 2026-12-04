@@ -38,6 +38,7 @@ use hypervisor::Hypervisor;
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
+#[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use hypervisor::{remote::Remote, HYPERVISOR_REMOTE};
 #[cfg(all(
@@ -47,8 +48,10 @@ use hypervisor::{remote::Remote, HYPERVISOR_REMOTE};
 use kata_types::config::DragonballConfig;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use kata_types::config::FirecrackerConfig;
+#[cfg(feature = "qemu")]
+use kata_types::config::QemuConfig;
 use kata_types::config::RemoteConfig;
-use kata_types::config::{hypervisor::register_hypervisor_plugin, QemuConfig, TomlConfig};
+use kata_types::config::{hypervisor::register_hypervisor_plugin, TomlConfig};
 
 #[cfg(all(
     feature = "cloud-hypervisor",
@@ -107,8 +110,11 @@ impl RuntimeHandler for VirtContainer {
             register_hypervisor_plugin("firecracker", firecracker_config);
         }
 
-        let qemu_config = Arc::new(QemuConfig::new());
-        register_hypervisor_plugin("qemu", qemu_config);
+        #[cfg(feature = "qemu")]
+        {
+            let qemu_config = Arc::new(QemuConfig::new());
+            register_hypervisor_plugin("qemu", qemu_config);
+        }
 
         #[cfg(all(
             feature = "cloud-hypervisor",
@@ -280,6 +286,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
             }
             Ok(Arc::new(hypervisor))
         }
+        #[cfg(feature = "qemu")]
         HYPERVISOR_QEMU => {
             let hypervisor = Qemu::new();
             hypervisor
@@ -368,6 +375,7 @@ agent_name="kata"
         assert!(res.is_ok());
     }
 
+    #[cfg(feature = "qemu")]
     #[tokio::test]
     async fn test_new_hypervisor() {
         VirtContainer::init().unwrap();

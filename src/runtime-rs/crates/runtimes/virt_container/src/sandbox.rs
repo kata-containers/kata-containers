@@ -50,6 +50,7 @@ use hypervisor::{is_vfio_ap_device, BlockConfigModern, Hypervisor, VfioDeviceBas
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
+#[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use hypervisor::{
     utils::{
@@ -2434,6 +2435,7 @@ impl Persist for VirtSandbox {
                 HYPERVISOR_NAME_CH => Ok(Some(hypervisor_state)),
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 HYPERVISOR_FIRECRACKER => Ok(Some(hypervisor_state)),
+                #[cfg(feature = "qemu")]
                 HYPERVISOR_QEMU => Ok(Some(hypervisor_state)),
                 HYPERVISOR_REMOTE => Ok(Some(hypervisor_state)),
                 #[cfg(all(
@@ -2483,6 +2485,7 @@ impl Persist for VirtSandbox {
                     Arc::new(Firecracker::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
+            #[cfg(feature = "qemu")]
             HYPERVISOR_QEMU => {
                 let hypervisor = Arc::new(Qemu::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)

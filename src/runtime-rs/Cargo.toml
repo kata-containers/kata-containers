@@ -20,6 +20,7 @@ path = "crates/shim-ctl/src/main.rs"
 cloud-hypervisor = ["runtimes/cloud-hypervisor"]
 dragonball = ["runtimes/dragonball"]
 openvmm = ["runtimes/openvmm"]
+qemu = ["runtimes/qemu"]
 
 [dependencies]
 anyhow = { workspace = true }

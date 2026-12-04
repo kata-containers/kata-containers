@@ -8,9 +8,11 @@ use std::{collections::HashMap, sync::Arc};
 use agent::{kata::KataAgent, Agent, AgentManager, AGENT_KATA};
 use anyhow::{anyhow, Context, Result};
 use common::{message::Message, types::SandboxConfig, Sandbox, SandboxNetworkEnv};
+use hypervisor::Hypervisor;
 #[cfg(all(feature = "dragonball", target_arch = "x86_64"))]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-use hypervisor::{qemu::Qemu, Hypervisor, HYPERVISOR_QEMU};
+#[cfg(feature = "qemu")]
+use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use kata_types::config::{Agent as AgentConfig, Hypervisor as HypervisorConfig, TomlConfig};
 use resource::{cpu_mem::initial_size::InitialSizeManager, ResourceManager};
 use runtime_spec;
@@ -113,6 +115,7 @@ impl TemplateVm {
         _toml_config: &TomlConfig,
     ) -> Result<Arc<dyn Hypervisor>> {
         let hypervisor: Arc<dyn Hypervisor> = match config.hypervisor_name.as_str() {
+            #[cfg(feature = "qemu")]
             HYPERVISOR_QEMU => {
                 let h = Qemu::new();
                 h.set_hypervisor_config(config.hypervisor_config.clone())
