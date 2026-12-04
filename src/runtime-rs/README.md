@@ -148,6 +148,21 @@ cargo build --locked -p runtime-rs --bin containerd-shim-kata-v2 --release \
     --no-default-features --features dragonball
 ```
 
+The Makefile accepts the same backend names through `RUNTIME_RS_BACKENDS`:
+
+```bash
+make -C src/runtime-rs RUNTIME_RS_BACKENDS=dragonball
+make -C src/runtime-rs RUNTIME_RS_BACKENDS=dragonball DESTDIR=/tmp/kata install
+```
+
+Use a comma-separated list to include multiple backends. The first backend in
+the list supplies the default configuration; `HYPERVISOR` can select another
+backend from that list, using its Makefile name. Only configurations for the
+selected backends are installed. An explicit selection takes precedence over
+`USE_BUILTIN_DB` and `USE_OPENVMM`. Leaving `RUNTIME_RS_BACKENDS` empty preserves
+the existing build defaults and configuration set. Cargo is invoked on every
+build so that changing the selection also updates an existing shim binary.
+
 Use the Dragonball configuration with this binary. Dragonball, Firecracker,
 Cloud Hypervisor and OpenVMM drivers support x86_64 and aarch64. Selecting
 their features on another architecture does not add those drivers.
