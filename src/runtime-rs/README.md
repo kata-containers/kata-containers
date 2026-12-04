@@ -167,6 +167,12 @@ at the same time can enable additional backends.
 individual backend dependency graph. On x86_64 and aarch64 it also compiles
 the Dragonball-only runtime. This is also part of `make check`.
 
+The `Static checks` pull-request workflow also has one job per backend. Each
+job links the shim with only that backend selected and runs the `virt_container`
+and `runtimes` unit suites separately with the same backend selected. These jobs
+run on GitHub-hosted x86_64 Linux runners and are required by Gatekeeper when
+static checks apply. They do not boot workload VMs.
+
 ### Install Without Built-in Dragonball VMM
 
 To build without the built-in Dragonball hypervisor:
