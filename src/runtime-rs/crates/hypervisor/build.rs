@@ -46,11 +46,23 @@ fn replace_in_file(path: &str, from: &str, to: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "openvmm"))]
-fn main() {}
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    cfg_aliases::cfg_aliases! {
+        backend_arch: { any(target_arch = "x86_64", target_arch = "aarch64") },
+        has_cloud_hypervisor: { all(feature = "cloud-hypervisor", backend_arch) },
+        has_dragonball: { all(feature = "dragonball", backend_arch) },
+        has_firecracker: { all(feature = "firecracker", backend_arch) },
+        has_openvmm: { all(feature = "openvmm", backend_arch) },
+        has_image_rootfs_kernel_params: { any(feature = "qemu", has_dragonball, has_cloud_hypervisor) },
+    }
+
+    #[cfg(feature = "openvmm")]
+    generate_openvmm_bindings();
+}
 
 #[cfg(feature = "openvmm")]
-fn main() {
+fn generate_openvmm_bindings() {
     use ttrpc_codegen::{Codegen, Customize, ProtobufCustomize};
 
     let protos = ["src/openvmm/protos/vmservice.proto"];
@@ -59,8 +71,7 @@ fn main() {
         "src/openvmm/protos/google/protobuf/struct.proto",
     ];
 
-    // Only regenerate when a vendored proto input (or this script) changes.
-    println!("cargo:rerun-if-changed=build.rs");
+    // Also regenerate when a vendored proto input changes.
     for proto in protos.iter().chain(&proto_dependencies) {
         println!("cargo:rerun-if-changed={proto}");
     }

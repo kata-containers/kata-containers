@@ -162,6 +162,7 @@ bytes = "1.0"
 capctl = "0.2.0"
 caps = "0.5.3"
 cfg-if = "1.0.0"
+cfg_aliases = "0.2.1"
 cgroups = { features = ["oci"], package = "cgroups-rs", version = "0.5.1" }
 clap = { features = ["derive"], version = "4.5.40" }
 const_format = "0.2.30"

@@ -14,25 +14,16 @@ pub mod hypervisor_persist;
 pub use device::driver::*;
 pub use device::pci_path::PciPath;
 use device::DeviceType;
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 pub mod dragonball;
 // Firecracker upstream only releases binaries for x86_64 and aarch64
 // (see https://github.com/firecracker-microvm/firecracker/releases), so there
 // is no point compiling the in-tree driver on other architectures. Use the
 // same architecture gate as `ch` (further down in this file) for consistency.
-#[cfg(all(
-    feature = "firecracker",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_firecracker)]
 pub mod firecracker;
 mod kernel_param;
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 pub mod openvmm;
 #[cfg(feature = "qemu")]
 pub mod qemu;
@@ -43,10 +34,7 @@ pub use kernel_param::Param;
 pub mod utils;
 use std::{collections::HashMap, path::PathBuf};
 
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 pub mod ch;
 
 use anyhow::Result;
@@ -59,10 +47,7 @@ use kata_types::config::hypervisor::{
 
 pub use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
 
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 pub use kata_types::config::hypervisor::HYPERVISOR_NAME_OPENVMM;
 
 /// A start that fails with this spawned no VMM, so its caller has no exit
@@ -89,20 +74,11 @@ pub const HUGETLBFS: &str = "hugetlbfs";
 // Constants required for Dragonball VMM when enabled.
 // Gated on both feature and arch so they activate together with `pub mod
 // dragonball;` above (the dragonball crate only builds on x86_64/aarch64).
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 const DEV_HUGEPAGES: &str = "/dev/hugepages";
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 const SHMEM: &str = "shmem";
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 const HUGE_SHMEM: &str = "hugeshmem";
 
 pub const HYPERVISOR_DRAGONBALL: &str = "dragonball";
@@ -122,15 +98,7 @@ const DEFAULT_HOTPLUG_TIMEOUT: u64 = 250;
 // here, `cargo clippy --all-features -- -D warnings` (i.e. what `make check`
 // runs via utils.mk's `standard_rust_check`) fails on s390x/ppc64le/riscv64gc
 // with `enum VmmState is never used`.
-#[cfg(all(
-    any(
-        feature = "dragonball",
-        feature = "firecracker",
-        feature = "cloud-hypervisor",
-        feature = "openvmm"
-    ),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(has_dragonball, has_firecracker, has_cloud_hypervisor, has_openvmm))]
 #[derive(PartialEq, Debug, Clone)]
 pub(crate) enum VmmState {
     NotReady,

@@ -16,18 +16,9 @@ use std::{
     process::Command,
 };
 
-#[cfg(all(
-    any(feature = "cloud-hypervisor", feature = "openvmm"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(has_cloud_hypervisor, has_openvmm))]
 use std::collections::HashMap;
-#[cfg(any(
-    feature = "qemu",
-    all(
-        feature = "cloud-hypervisor",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(feature = "qemu", has_cloud_hypervisor))]
 use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
 use anyhow::{anyhow, Context, Result};
@@ -50,23 +41,11 @@ use crate::device::Tap;
 
 use crate::{DEFAULT_HYBRID_VSOCK_NAME, JAILER_ROOT};
 
-#[cfg(any(
-    feature = "qemu",
-    all(
-        feature = "cloud-hypervisor",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(feature = "qemu", has_cloud_hypervisor))]
 const SIGNAL_EXIT_CODE_BASE: i32 = 128;
 
 /// Preserve normal exit codes and encode signal termination using shell semantics.
-#[cfg(any(
-    feature = "qemu",
-    all(
-        feature = "cloud-hypervisor",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(feature = "qemu", has_cloud_hypervisor))]
 pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
     status
         .code()
@@ -883,10 +862,7 @@ pub fn uses_native_ccw_bus() -> bool {
 /// (Cloud Hypervisor uses the prefix "vcpu", OpenVMM uses "vp-"). Threads whose
 /// name does not start with `prefix` are ignored. The returned map may be empty;
 /// callers decide whether that is an error.
-#[cfg(all(
-    any(feature = "cloud-hypervisor", feature = "openvmm"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(has_cloud_hypervisor, has_openvmm))]
 pub(crate) fn get_vcpu_tids(proc_path: &str, prefix: &str) -> Result<HashMap<u32, u32>> {
     let src = std::fs::canonicalize(proc_path)
         .map_err(|e| anyhow!("Invalid proc path: {proc_path}: {e}"))?;

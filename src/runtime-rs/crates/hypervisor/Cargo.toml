@@ -103,6 +103,7 @@ hypervisor = { workspace = true }
 test-utils = { workspace = true }
 
 [build-dependencies]
+cfg_aliases = { workspace = true }
 ttrpc-codegen = { optional = true, version = "0.6.0" }
 
 [lints.rust]
