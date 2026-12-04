@@ -590,6 +590,10 @@ impl VfioDeviceMgr {
         let id = pci_manager
             .new_device_id(cfg.guest_dev_id)
             .ok_or(VfioDeviceError::NoResource)?;
+        // activate() and register_regions() lock the same PciSystemManager
+        // through the device context. std Mutex is not reentrant, so holding
+        // this guard across them deadlocks the VMM thread.
+        drop(pci_manager);
         slog::info!(
             ctx.logger(),
             "PCI:{} vfio pci device id: {}, vendor_device: 0x{:x}",
