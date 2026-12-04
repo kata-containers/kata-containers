@@ -917,6 +917,7 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 			Ambient:     []string{},
 		},
 	}
+	execStart := time.Now()
 	process, err := sandbox.agent.exec(ctx, sandbox, target, cmd)
 	if err != nil {
 		return fmt.Errorf("identity rewrite exec failed: %w", err)
@@ -928,20 +929,25 @@ func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *San
 	if status != 0 {
 		return fmt.Errorf("identity rewrite exited with status %d", status)
 	}
+	execDur := time.Since(execStart)
 
 	// The network identity rewrite flushed each link's addresses above, which also
 	// dropped the interface-attached routes from the snapshot (including the
 	// default route via the pod gateway). Re-apply the endpoint routes and ARP
 	// neighbors so the restored guest can answer traffic sourced from outside
 	// the on-link pod subnet, not just peers within it.
+	routesStart := time.Now()
 	if err := k.reapplyRestoredRoutes(ctx, sandbox); err != nil {
 		return fmt.Errorf("restored guest route restoration failed: %w", err)
 	}
+	routesDur := time.Since(routesStart)
 
 	k.Logger().WithFields(logrus.Fields{
 		"sandbox":   sandbox.id,
 		"hostname":  hostname,
 		"machineID": machineID,
+		"exec_ms":   execDur.Milliseconds(),
+		"routes_ms": routesDur.Milliseconds(),
 	}).Info("restored guest personalized")
 	return nil
 }
@@ -2735,7 +2741,7 @@ func (k *kataAgent) check(ctx context.Context) error {
 // the guest will never answer. A quick timeout fails that probe fast and lets
 // checkFast rebuild the client before the caller's real RPCs, instead of
 // blocking for the full checkRequestTimeout on a dead connection.
-var checkFastProbeTimeout = 1500 * time.Millisecond
+var checkFastProbeTimeout = 300 * time.Millisecond
 
 // checkFast is a restore-aware liveness probe. It first issues a CheckRequest
 // under a short deadline; if that times out (expected on a stale transport) it
