@@ -1,0 +1,69 @@
+name: Filter vmms
+
+# Narrows a list of hypervisors (vmms) down to the runtimes whose tests have to
+# run, so that a workflow does not have to hand-roll the filtering of its
+# matrix. The runtime of a vmm is read from its name by
+# tools/testing/gatekeeper/vmm_runtime.py, the same code the gatekeeper uses to
+# filter the required test names. The script is read from the revision of the
+# workflow, never from the head of a pull request, so that a pull request that
+# predates it does not break, and cannot change its own filter. Sample usage:
+#
+#   filter-vmms:
+#     uses: ./.github/workflows/filter-vmms.yaml
+#     with:
+#       runtimes: ${{ inputs.runtimes }}
+#       vmms: '["clh", "clh-runtime-rs", "dragonball", "qemu"]'
+#
+#   your-job:
+#     needs: filter-vmms
+#     strategy:
+#       matrix:
+#         vmm: ${{ fromJSON(needs.filter-vmms.outputs.vmms) }}
+#
+# Anything other than "go" or "rust" for the runtimes, an empty value included,
+# keeps every vmm. The list is empty when no vmm belongs to the runtimes, and
+# GitHub rejects an empty matrix, so a job whose list can end up empty must
+# also be skipped by its own 'if'.
+
+on:
+  workflow_call:
+    inputs:
+      runtimes:
+        description: Runtimes whose tests to run, go, rust or both
+        required: false
+        type: string
+        default: both
+      vmms:
+        description: JSON list of the vmms to filter
+        required: true
+        type: string
+    outputs:
+      vmms:
+        description: JSON list of the vmms to test
+        value: ${{ jobs.filter-vmms.outputs.vmms }}
+
+permissions: {}
+
+jobs:
+  filter-vmms:
+    name: filter-vmms
+    concurrency:
+      group: ${{ github.workflow }}-filter-vmms-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runtimes }}-${{ inputs.vmms }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      vmms: ${{ steps.filter.outputs.vmms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/testing/gatekeeper
+
+      - id: filter
+        env:
+          RUNTIMES: ${{ inputs.runtimes }}
+          VMMS: ${{ inputs.vmms }}
+        run: |
+          filtered="$(python3 tools/testing/gatekeeper/vmm_runtime.py "${RUNTIMES}" "${VMMS}")"
+          echo "vmms=${filtered}" | tee -a "${GITHUB_OUTPUT}"
