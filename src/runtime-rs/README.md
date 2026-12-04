@@ -132,6 +132,41 @@ After installation:
 - Config file: `/usr/share/defaults/kata-containers/configuration.toml`
 - Binary: `/usr/local/bin/containerd-shim-kata-v2`
 
+### Select a backend at build time
+
+Each hypervisor has a Cargo feature: `cloud-hypervisor`, `dragonball`,
+`firecracker`, `openvmm`, `qemu`, and `remote`. The default Cargo build keeps
+Cloud Hypervisor, Firecracker, QEMU, and remote support. The Makefile also
+selects Dragonball and OpenVMM on supported architectures.
+
+For a Dragonball-only backend build on Linux, first generate the runtime's
+configuration sources, then build the shim from the repository root:
+
+```bash
+make -C src/runtime-rs LIBC=gnu static-checks-build
+cargo build --locked -p runtime-rs --bin containerd-shim-kata-v2 --release \
+    --no-default-features --features dragonball
+```
+
+Use the Dragonball configuration with this binary. Dragonball, Firecracker,
+Cloud Hypervisor and OpenVMM drivers support x86_64 and aarch64. Selecting
+their features on another architecture does not add those drivers.
+
+Restoring saved sandbox state requires its backend to be compiled into the
+shim. Before replacing an installed shim with a build that excludes backends,
+use the existing shim to stop and remove sandboxes that use those backends,
+or retain their backends in the replacement build. Otherwise, later operations
+on those sandboxes, including cleanup, can fail.
+
+This selects backends only. Dragonball's device set, guest assets and release
+packaging are unchanged. PMEM and further device or guest reductions require
+separate work. Cargo features are additive: building other workspace packages
+at the same time can enable additional backends.
+
+`make -C src/runtime-rs check-backend-features` checks the default and each
+individual backend dependency graph. On x86_64 and aarch64 it also compiles
+the Dragonball-only runtime. This is also part of `make check`.
+
 ### Install Without Built-in Dragonball VMM
 
 To build without the built-in Dragonball hypervisor:
