@@ -163,6 +163,22 @@ selected backends are installed. An explicit selection takes precedence over
 the existing build defaults and configuration set. Cargo is invoked on every
 build so that changing the selection also updates an existing shim binary.
 
+The Rust shim tarball accepts the same selection from the repository root:
+
+```bash
+make shim-v2-rust-tarball RUNTIME_RS_BACKENDS=dragonball
+```
+
+Backend selections use separate packaging cache entries and staging
+directories. The output archive retains its usual name,
+`kata-static-shim-v2-rust.tar.zst`; copy it elsewhere before building another
+selection if both archives are needed. A selected Rust shim archive points
+its default configuration at the selected backend's runtime-rs configuration.
+The packaging script's `--build=all` mode requires `RUNTIME_RS_BACKENDS`
+to be unset.
+Complete release targets continue to select their own kernel, guest and
+external hypervisor archives.
+
 Use the Dragonball configuration with this binary. Dragonball, Firecracker,
 Cloud Hypervisor and OpenVMM drivers support x86_64 and aarch64. Selecting
 their features on another architecture does not add those drivers.
@@ -173,8 +189,8 @@ use the existing shim to stop and remove sandboxes that use those backends,
 or retain their backends in the replacement build. Otherwise, later operations
 on those sandboxes, including cleanup, can fail.
 
-This selects backends only. Dragonball's device set, guest assets and release
-packaging are unchanged. PMEM and further device or guest reductions require
+This selects backends only. Dragonball's device set and guest assets are
+unchanged. PMEM and further device or guest reductions require
 separate work. Cargo features are additive: building other workspace packages
 at the same time can enable additional backends.
 

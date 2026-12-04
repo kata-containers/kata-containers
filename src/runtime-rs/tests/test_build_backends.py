@@ -145,6 +145,98 @@ class BackendBuildTests(unittest.TestCase):
                 self.make(*args, "runtime", succeeds=False)
         self.assertFalse(self.log.exists())
 
+    def test_packaged_backend_selection_and_cache_isolation(self):
+        repo = RUNTIME.parents[1]
+        for name in (
+            "tools/packaging/scripts/lib.sh",
+            "tools/packaging/scripts/assert-tarball-host-safe.sh",
+            "tools/packaging/static-build/shim-v2/build.sh",
+            "tools/packaging/kata-deploy/local-build/kata-deploy-binaries.sh",
+            "VERSION",
+        ):
+            destination = self.root / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / name, destination)
+            destination.chmod(0o755)
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] == 'pull': sys.exit(0)\n"
+            "assert args.pop(0) == 'run'\n"
+            "env = dict(os.environ)\n"
+            "env.pop('RUNTIME_RS_BACKENDS', None)\n"
+            "cwd = None\n"
+            "while args[0].startswith('-'):\n"
+            "    option = args.pop(0)\n"
+            "    if option in ('--rm', '-i'): continue\n"
+            "    value = args.pop(0)\n"
+            "    if option == '--env':\n"
+            "        key, value = value.split('=', 1)\n"
+            "        env[key] = value\n"
+            "    elif option == '-w': cwd = value\n"
+            "args.pop(0)\n"
+            "sys.exit(subprocess.run(args, cwd=cwd, env=env).returncode)\n"
+        )
+        docker.chmod(0o755)
+        driver = self.root / "tools/packaging/kata-deploy/local-build/kata-deploy-binaries.sh"
+        cache_log = self.root / "cache.log"
+        script = r"""
+source "$TEST_DRIVER"
+get_last_modification() { echo fixture; }
+get_from_kata_deps() { echo fixture; }
+get_shim_v2_image_name() { echo fixture; }
+_collect_root_hashes() { :; }
+oras() { printf '%s\n' "$*" >> "$TEST_CACHE_LOG"; return 1; }
+main --build=shim-v2-rust
+"""
+        env = dict(self.env, TEST_DRIVER=str(driver), TEST_CACHE_LOG=str(cache_log),
+                   WORKDIR=str(self.root / "packages"), DEBUG="", USE_CACHE="yes",
+                   PUSH_TO_REGISTRY="no", SHIM_V2_CONTAINER_BUILDER="fixture",
+                   EXTRA_OPTS="BUILD_TYPE=debug LIBC=gnu", ARCH="x86_64",
+                   TARGET_BRANCH="main")
+        work = self.root / "packages/build"
+        for backend in ("", "dragonball", "qemu", "dragonball"):
+            with self.subTest(backend=backend):
+                env['RUNTIME_RS_BACKENDS'] = backend
+                result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        check=False)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                unpacked = self.root / "unpacked"
+                shutil.rmtree(unpacked, ignore_errors=True)
+                unpacked.mkdir()
+                subprocess.run(["tar", "--zstd", "-xf", str(work / "kata-static-shim-v2-rust.tar.zst"),
+                                "-C", str(unpacked)], check=True)
+                directory = unpacked / "opt/kata/share/defaults/kata-containers"
+                if backend:
+                    self.assertTrue((directory / "configuration.toml").is_file())
+                    self.assertEqual(os.readlink(directory / "runtime-rs/configuration.toml"), CONFIGS[backend])
+                    names = {path.name for path in (directory / "runtime-rs").iterdir()}
+                    self.assertNotIn(CONFIGS['firecracker'], names)
+                else:
+                    self.assertTrue((directory / "runtime-rs" / CONFIGS['firecracker']).is_file())
+        requests = cache_log.read_text().splitlines()
+        self.assertIn("/shim-v2-rust:", requests[0])
+        self.assertIn("/shim-v2-rust-backends-", requests[1])
+        self.assertNotEqual(requests[0], requests[1])
+        self.assertNotEqual(requests[1], requests[2])
+        self.assertEqual(requests[1], requests[3])
+        staging = list(work.glob('shim-v2-rust*/destdir'))
+        self.assertEqual(len(staging), 3)
+
+        aggregate = work / "kata-static-all.tar.zst"
+        aggregate.write_bytes(b"existing aggregate archive")
+        result = subprocess.run(
+            ["bash", "-c", script.replace("--build=shim-v2-rust", "--build=all")],
+            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("RUNTIME_RS_BACKENDS is unsupported with --build=all", result.stdout)
+        self.assertEqual(aggregate.read_bytes(), b"existing aggregate archive")
+
     def test_arm_configuration_availability(self):
         for backend in ("cloud-hypervisor", "remote"):
             with self.subTest(backend=backend):
