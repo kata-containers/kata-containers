@@ -4,7 +4,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use anyhow::{anyhow, Context, Result};
+#[cfg(any(
+    feature = "qemu",
+    all(
+        any(feature = "dragonball", feature = "cloud-hypervisor"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
 
 use crate::{
     VM_ROOTFS_DRIVER_BLK, VM_ROOTFS_DRIVER_BLK_CCW, VM_ROOTFS_DRIVER_MMIO, VM_ROOTFS_DRIVER_PMEM,
@@ -127,6 +135,13 @@ impl KernelParams {
     // All image-booting backends must select the rootfs independently of the
     // guest's asynchronous virtio-blk probe order. PARTUUID is resolved by the
     // kernel itself, before an initrd or udev could provide /dev/disk symlinks.
+    #[cfg(any(
+        feature = "qemu",
+        all(
+            any(feature = "dragonball", feature = "cloud-hypervisor"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     pub(crate) fn new_image_rootfs_kernel_params(
         image: &str,
         kernel_verity_params: &str,
@@ -392,6 +407,13 @@ pub(crate) mod tests {
         VM_ROOTFS_FILESYSTEM_EROFS, VM_ROOTFS_FILESYSTEM_EXT4, VM_ROOTFS_FILESYSTEM_XFS,
     };
 
+    #[cfg(any(
+        feature = "qemu",
+        all(
+            any(feature = "dragonball", feature = "cloud-hypervisor"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     pub(crate) fn rootfs_image() -> tempfile::NamedTempFile {
         use std::io::Write;
         let mut image = tempfile::NamedTempFile::new().unwrap();

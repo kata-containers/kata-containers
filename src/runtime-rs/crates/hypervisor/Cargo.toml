@@ -97,7 +97,7 @@ default = ["cloud-hypervisor", "firecracker", "qemu", "remote"]
 cloud-hypervisor = ["dep:ch-config"]
 dragonball = ["dep:dbs-utils", "dep:dragonball"]
 firecracker = ["dep:dbs-utils", "dep:hyperlocal"]
-openvmm = ["dep:protobuf"]
+openvmm = ["dep:protobuf", "dep:ttrpc-codegen"]
 qemu = ["dep:qapi", "dep:qapi-qmp", "dep:qapi-spec"]
 remote = []
 
@@ -110,7 +110,7 @@ hypervisor = { workspace = true }
 test-utils = { workspace = true }
 
 [build-dependencies]
-ttrpc-codegen = "0.6.0"
+ttrpc-codegen = { optional = true, version = "0.6.0" }
 
 [lints.rust]
 unexpected_cfgs = { check-cfg = [

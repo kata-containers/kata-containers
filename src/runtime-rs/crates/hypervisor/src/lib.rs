@@ -134,6 +134,11 @@ const DEFAULT_HOTPLUG_TIMEOUT: u64 = 250;
 #[derive(PartialEq, Debug, Clone)]
 pub(crate) enum VmmState {
     NotReady,
+    #[cfg(any(
+        feature = "dragonball",
+        feature = "firecracker",
+        feature = "cloud-hypervisor"
+    ))]
     VmmServerReady,
     VmRunning,
 }

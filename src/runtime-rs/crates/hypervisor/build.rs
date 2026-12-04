@@ -14,7 +14,9 @@
 //! (`make update-proto`) and pinned via `versions.yaml`; this script only
 //! compiles the committed proto, so builds remain hermetic and offline-capable.
 
+#[cfg(feature = "openvmm")]
 use std::fs::{File, OpenOptions};
+#[cfg(feature = "openvmm")]
 use std::io::{Error, ErrorKind, Read, Write};
 
 /// Replace every occurrence of `from` with `to` in the file at `path`.
@@ -22,6 +24,7 @@ use std::io::{Error, ErrorKind, Read, Write};
 /// Returns an error if `from` does not appear in the file, so a patch that has
 /// silently become a no-op (e.g. the generated output changed shape) fails the
 /// build instead of passing unnoticed.
+#[cfg(feature = "openvmm")]
 fn replace_in_file(path: &str, from: &str, to: &str) -> std::io::Result<()> {
     let mut contents = String::new();
     File::open(path)?.read_to_string(&mut contents)?;
@@ -43,14 +46,11 @@ fn replace_in_file(path: &str, from: &str, to: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn main() {
-    // The generated bindings are only needed for the OpenVMM backend, whose
-    // module also requires `target_arch = "x86_64"`. When the feature is off,
-    // the gitignored output is never referenced, so skip codegen entirely.
-    if std::env::var("CARGO_FEATURE_OPENVMM").is_err() {
-        return;
-    }
+#[cfg(not(feature = "openvmm"))]
+fn main() {}
 
+#[cfg(feature = "openvmm")]
+fn main() {
     use ttrpc_codegen::{Codegen, Customize, ProtobufCustomize};
 
     let protos = ["src/openvmm/protos/vmservice.proto"];
