@@ -27,11 +27,11 @@ dd if="${work}/first.img" of="${work}/part.ext4" bs=512 skip=4096 status=none
 e2fsck -fn "${work}/part.ext4"
 [[ $(debugfs -R 'cat /payload' "${work}/part.ext4" 2>/dev/null) == 'guest payload' ]]
 tune2fs -l "${work}/part.ext4" > "${work}/superblock"
-if grep '^Filesystem features:' "${work}/superblock" | grep -q has_journal; then
+if grep -q has_journal < <(grep '^Filesystem features:' "${work}/superblock"); then
 	echo 'Read-only image must not have a journal' >&2
 	exit 1
 fi
-grep '^Default mount options:' "${work}/superblock" | grep -q journal_data_ordered
+grep -q journal_data_ordered < <(grep '^Default mount options:' "${work}/superblock")
 if MEASURED_ROOTFS=yes bash "${builder}" -o "${work}/measured.img" "${rootfs}" > "${work}/rejected.log" 2>&1; then
 	echo 'Measured rootfs must be rejected' >&2
 	exit 1

@@ -37,7 +37,7 @@ for i in $(find "${BASE_DIR}/kata-directvolume" -name 'csi-directvol-*.yaml' | s
     modified="$(sed -e "s;${default_kubelet_data_dir}/;${KUBELET_DATA_DIR}/;" "${i}" | while IFS= read -r line; do
         # shellcheck disable=SC2001
         nocomments="$(echo "${line}" | sed -e 's/ *#.*$//')"
-        if echo "${nocomments}" | grep -q '^[[:space:]]*image:[[:space:]]*'; then
+        if grep -q '^[[:space:]]*image:[[:space:]]*' <<< "${nocomments}"; then
             # Split 'image: quay.io/k8scsi/csi-attacher:vx.y.z'
             # into image (quay.io/k8scsi/csi-attacher:vx.y.z),
             # registry (quay.io/k8scsi),

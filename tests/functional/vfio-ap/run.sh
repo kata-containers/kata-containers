@@ -141,7 +141,7 @@ validate_env() {
         fi
     done
 
-    if ! ${container_engine} ps | grep -q "${registry_name}"; then
+    if ! grep -q "${registry_name}" < <(${container_engine} ps); then
         echo "Docker registry not found. Installing..."
         ${container_engine} run -d -p "${registry_port}":5000 --restart=always --name "${registry_name}" "${registry_image}"
         # wait for registry container
