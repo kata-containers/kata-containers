@@ -21,6 +21,7 @@ runtime_filtered_jobs:
   # values, so a job's matrix values must not look like a Rust hypervisor
   # ("dragonball" or "*-runtime-rs") unless one is. Register a job here in the
   # same change that converts its matrix.
+  - Kata Containers CI / kata-containers-ci-on-push / run-basic-amd64-tests / run-containerd-stability
 
 paths:
   # Mapping of path patterns to set-of-tests. The first rule with a matching
