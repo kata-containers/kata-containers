@@ -5,7 +5,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # check_agent_policy_coverage.sh - Static check that every RPC method in
-# AgentService has a policy gate in rpc.rs and a default rule in rules.rego.
+# AgentService has a policy gate in rpc.rs and a default rule in rules.rego and in
+# the allow-all policies.
 #
 # Usage: ./ci/check_agent_policy_coverage.sh
 
@@ -21,6 +22,11 @@ repo_root="$(cd "${script_dir}/.." && pwd)"
 PROTO="${repo_root}/src/libs/protocols/protos/agent.proto"
 RPC_RS="${repo_root}/src/agent/src/rpc.rs"
 RULES_REGO="${repo_root}/src/tools/genpolicy/rules.rego"
+# Permissive policies that must also define every request type
+ALLOW_ALL_REGOS=(
+    "${repo_root}/src/kata-opa/allow-all.rego"
+    "${repo_root}/src/kata-opa/allow-all-except-exec-process.rego"
+)
 
 # ---------------------------------------------------------------------------
 # 1. Extract unique request types from AgentService in the proto file
@@ -68,6 +74,7 @@ rpc_cache=$(tail -n +"${impl_start}" "${RPC_RS}" | tr '\n' ' ' | tr -s ' ')
 # ---------------------------------------------------------------------------
 missing_rpc=()
 missing_rego=()
+missing_allow_all=()
 
 for req_type in "${request_types[@]}"; do
     # --- Check rpc.rs ---
@@ -89,6 +96,13 @@ for req_type in "${request_types[@]}"; do
     if ! grep -Eq "^[[:space:]]*default[[:space:]]+${req_type}[[:space:]]*(:=|=)" "${RULES_REGO}"; then
         missing_rego+=("${req_type}")
     fi
+
+    # --- Check the allow-all policies ---
+    for allow_all in "${ALLOW_ALL_REGOS[@]}"; do
+        if ! grep -Eq "^[[:space:]]*default[[:space:]]+${req_type}[[:space:]]*(:=|=)" "${allow_all}"; then
+            missing_allow_all+=("${req_type}  [${allow_all#"${repo_root}"/}]")
+        fi
+    done
 done
 
 # ---------------------------------------------------------------------------
@@ -116,8 +130,16 @@ if (( ${#missing_rego[@]} > 0 )); then
     failed=1
 fi
 
+if (( ${#missing_allow_all[@]} > 0 )); then
+    echo -e "\nFAIL: The following request types are missing a 'default <TypeName>' rule in an allow-all policy:"
+    for entry in "${missing_allow_all[@]}"; do
+        echo "  - ${entry}"
+    done
+    failed=1
+fi
+
 if (( failed == 0 )); then
-    echo "OK: all ${#request_types[@]} AgentService request types have policy gates and rules.rego entries."
+    echo "OK: all ${#request_types[@]} AgentService request types have policy gates and rego entries."
 fi
 
 exit "${failed}"
