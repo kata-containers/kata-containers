@@ -26,6 +26,9 @@ nav:
       - Run envd inside a container: how-to/how-to-use-kata-envd.md
     - Contributing:
       - Documentation: doc-contributing.md
+      - Component Maintenance: Maintenance.md
+      - Deprecation Process: deprecation.md
+      - Removed Features: removed-features.md
   - Releases:
     - "4.4.0": releases/4.4.0.md
     - "4.3.1": releases/4.3.1.md
