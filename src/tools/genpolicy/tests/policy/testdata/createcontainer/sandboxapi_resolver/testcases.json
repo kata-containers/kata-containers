@@ -340,9 +340,9 @@
       "patch": []
     },
     {
-      "description": "Legacy sharedfs system files remain allowed",
+      "description": "Shared filesystem system files are rejected",
       "base": "sandbox-rw",
-      "allowed": true,
+      "allowed": false,
       "patch": [
         {
           "op": "replace",
