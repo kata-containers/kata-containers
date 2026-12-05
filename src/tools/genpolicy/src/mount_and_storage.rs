@@ -51,7 +51,7 @@ pub fn get_policy_mounts(
             if mount.source.is_empty() && mount.type_.eq("bind") {
                 if let Some(file_name) = Path::new(&mount.destination).file_name() {
                     if let Some(file_name) = file_name.to_str() {
-                        mount.source = format!("$(sfprefix){file_name}$");
+                        mount.source = format!("$(sfprefix){}$", regex::escape(file_name));
                     }
                 }
             }
