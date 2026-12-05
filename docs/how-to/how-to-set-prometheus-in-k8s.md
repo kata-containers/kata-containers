@@ -36,15 +36,17 @@ This will create a new namespace, `prometheus`, and create the following resourc
 * `Deployment` that run Prometheus in `Pod`.
 * `Service` with `type` of `NodePort`(`30909` in this how to), that we can access Prometheus through `<hostIP>:30909`. In production environment, this `type` may be `LoadBalancer` or `Ingress` resource.
 
-After the Prometheus server is running, run `curl -s http://hostIP:NodePort:30909/metrics`, if Prometheus is working correctly, you will get response like these:
+Wait for Prometheus to start, then leave the port forward running while you follow the guide.
 
+```bash
+kubectl -n prometheus rollout status deployment/prometheus
+kubectl -n prometheus port-forward service/prometheus 9090:9090
 ```
-# HELP go_gc_duration_seconds A summary of the GC invocation durations.
-# TYPE go_gc_duration_seconds summary
-go_gc_duration_seconds{quantile="0"} 3.9403e-05
-go_gc_duration_seconds{quantile="0.25"} 0.000169907
-go_gc_duration_seconds{quantile="0.5"} 0.000207421
-go_gc_duration_seconds{quantile="0.75"} 0.000229911
+
+From another terminal, check that Prometheus is ready.
+
+```bash
+curl --fail http://127.0.0.1:9090/-/ready
 ```
 
 ## Configure `kata-monitor`
@@ -77,7 +79,8 @@ This will create a new namespace `kata-system` and a `daemonset` in it.
 > Containers version installed on your nodes. The dedicated
 > `kata-monitor` image is published starting with Kata Containers 3.32.0.
 
-Once the `daemonset` is running, Prometheus should discover `kata-monitor` as a target. You can open `http://<hostIP>:30909/service-discovery` and find `kubernetes-pods` under the `Service Discovery` list
+Once the DaemonSet is running, open `http://127.0.0.1:9090/targets` and
+check that the `kubernetes-pods` job shows the `kata-monitor` targets as up.
 
 
 ## Setup Grafana
@@ -90,15 +93,23 @@ $ kubectl apply -f https://raw.githubusercontent.com/kata-containers/kata-contai
 
 This will create deployment and service for Grafana under namespace `prometheus`.
 
-After the Grafana deployment is ready, you can open `http://hostIP:NodePort:30000/` to access Grafana server. For Grafana 7.0.5, the default user/password is `admin/admin`. You can modify the default account and adjust other security settings by editing the [Grafana configuration](https://grafana.com/docs/grafana/latest/installation/configuration/#security).
+Wait for Grafana to start and forward its service in a separate terminal.
+
+```bash
+kubectl -n prometheus rollout status deployment/grafana
+kubectl -n prometheus port-forward service/grafana 3000:3000
+```
+
+Open `http://127.0.0.1:3000/` to access Grafana. For Grafana 7.0.5, the default user/password is `admin/admin`. You can modify the default account and adjust other security settings by editing the [Grafana configuration](https://grafana.com/docs/grafana/latest/installation/configuration/#security).
 
 To use Grafana show data from Prometheus, you must create a Prometheus `datasource` and dashboard.
 
 ### Create `datasource`
 
-Open `http://hostIP:NodePort:30000/datasources/new` in your browser, select Prometheus from time series databases list.
+Open `http://127.0.0.1:3000/datasources/new` in your browser and select Prometheus.
 
-Normally you only need to set `URL` to `http://hostIP:NodePort:30909` to let it work, and leave the name as `Prometheus` as default.
+Set the URL to `http://prometheus:9090`. Grafana connects to the Prometheus Service in the same namespace.
+Keep the default data source name `Prometheus`.
 
 ### Import dashboard
 
@@ -108,7 +119,7 @@ You can import this dashboard using Grafana UI, or using `curl` command in conso
 
 
 ```
-$ curl -XPOST -i localhost:3000/api/dashboards/import \
+$ curl -XPOST -i http://127.0.0.1:3000/api/dashboards/import \
     -u admin:admin \
     -H "Content-Type: application/json" \
 	-d "{\"dashboard\":$(curl -sL https://raw.githubusercontent.com/kata-containers/kata-containers/main/docs/how-to/data/dashboard.json )}"
