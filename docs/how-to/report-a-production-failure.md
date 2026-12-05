@@ -1,7 +1,7 @@
 # Report a Production Failure
 
 If the evidence suggests an isolation breach or other security vulnerability,
-follow the [security policy's private reporting instructions](../../SECURITY.md#how-to-report).
+follow the [security policy's private reporting instructions](https://github.com/kata-containers/kata-containers/blob/main/SECURITY.md#how-to-report).
 Do not open a public GitHub issue or pull request for it.
 
 Use this checklist with the [bug report
