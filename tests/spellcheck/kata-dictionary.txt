@@ -78,6 +78,7 @@ nvlib
 pgpu
 PPCIE
 Quadro
+qcow
 RCAR
 
 # Storage & Filesystems
