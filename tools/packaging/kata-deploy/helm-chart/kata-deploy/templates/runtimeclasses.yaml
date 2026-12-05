@@ -20,6 +20,7 @@
   "qemu" (dict "memory" "320Mi" "cpu" "250m")
   "qemu-coco-dev" (dict "memory" "160Mi" "cpu" "250m")
   "qemu-coco-dev-runtime-rs" (dict "memory" "320Mi" "cpu" "250m")
+  "qemu-pvm-runtime-rs" (dict "memory" "320Mi" "cpu" "250m")
   "qemu-runtime-rs" (dict "memory" "320Mi" "cpu" "250m")
   "qemu-se-runtime-rs" (dict "memory" "1024Mi" "cpu" "1.0")
   "qemu-se" (dict "memory" "1024Mi" "cpu" "1.0")

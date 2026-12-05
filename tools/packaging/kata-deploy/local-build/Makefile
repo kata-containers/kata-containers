@@ -17,6 +17,7 @@ BASE_TARBALLS = serial-targets \
 	kernel-debug-tarball \
 	kernel-dragonball-experimental-tarball \
 	kernel-nvidia-gpu-tarball \
+	kernel-pvm-experimental-tarball \
 	kernel-tarball \
 	nydus-tarball \
 	ovmf-sev-tarball \
@@ -288,6 +289,10 @@ kernel-nvidia-gpu-dragonball-experimental-tarball:
 	${MAKE} $@-build
 
 kernel-dragonball-experimental-tarball:
+	${MAKE} $@-build
+
+.PHONY: kernel-pvm-experimental-tarball
+kernel-pvm-experimental-tarball:
 	${MAKE} $@-build
 
 kernel-nvidia-gpu-tarball:

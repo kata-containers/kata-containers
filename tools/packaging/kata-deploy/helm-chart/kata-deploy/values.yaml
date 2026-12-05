@@ -671,6 +671,7 @@ nodeBinaries: {}
 #   try-kata-nvidia-cpu.values.yaml  NVIDIA userspace without GPU passthrough (erofs)
 #   try-kata-fc.values.yaml          Firecracker (devmapper, set up by you)
 #   try-kata-remote.values.yaml      remote hypervisor / peer pods (nydus + guest pull)
+#   try-kata-pvm.values.yaml         experimental PVM (PVM OOT, adds to the default shims)
 #
 #   helm install kata-deploy oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy \
 #     --version VERSION -f try-kata-tee.values.yaml
@@ -681,10 +682,11 @@ nodeBinaries: {}
 #   helm pull oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy \
 #     --version VERSION --untar
 #
-# A profile is a complete values file, not a fragment: it starts from
-# `disableAll: true` and enables its own shims. Pick the one that matches your
-# nodes rather than combining two - the last `-f` wins key by key, which for two
-# profiles means a mixture neither of them describes.
+# Most profiles replace the default shims: they set `disableAll: true` and
+# enable their own shims. Pick the replacement profile that matches your nodes
+# rather than combining two: the last `-f` wins key by key.
+# The PVM profile is additive. It does not set `disableAll` and enables the PVM
+# shim alongside the default shims.
 #
 # Re-adding one of those shims by hand takes its whole block, not just
 # `enabled: true`: a shim with no `supportedArches` matches no architecture and

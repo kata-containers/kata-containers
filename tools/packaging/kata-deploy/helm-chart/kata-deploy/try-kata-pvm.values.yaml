@@ -1,0 +1,14 @@
+# Add the experimental PVM class alongside the default Kata classes.
+# Use a matching kata-deploy image that ships the amd64 PVM guest component.
+# Enable the matching PVM OOT modules on amd64 nodes before labeling them:
+#   kubectl label node NODE katacontainers.io/pvm=true
+shims:
+  qemu-pvm-runtime-rs:
+    enabled: true
+    supportedArches:
+      - amd64
+    allowedHypervisorAnnotations: []
+    runtimeClass:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        katacontainers.io/pvm: "true"

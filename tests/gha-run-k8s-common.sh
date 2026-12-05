@@ -1044,9 +1044,13 @@ function helm_helper() {
 		yq -i ".runtimeClasses.createDefault = true" "${values_yaml}"
 	fi
 
-	# Azure CLH jobs run on CBL-Mariner AKS nodes; keep NFD disabled to avoid
-	# virtualization gating preventing kata-deploy pod creation.
-	if [[ "${KATA_HYPERVISOR}" == *azure* ]]; then
+	if is_pvm_hypervisor "${KATA_HYPERVISOR}"; then
+		# PVM provides the KVM API without VMX/SVM.
+		yq -i '."node-feature-discovery".enabled = false |
+			.nodeSelector."kubernetes.io/arch" = "amd64" |
+			.nodeSelector."katacontainers.io/pvm" = "true"' "${values_yaml}"
+	elif [[ "${KATA_HYPERVISOR}" == *azure* ]]; then
+		# Azure CLH jobs need NFD disabled to avoid virtualization gating.
 		yq -i ".node-feature-discovery.enabled = false" "${values_yaml}"
 	fi
 
@@ -1117,6 +1121,10 @@ function helm_helper() {
 					yq -i ".shims.${shim}.supportedArches = [\"s390x\"]" "${values_yaml}"
 				elif is_snp_hypervisor "${shim}" || is_tdx_hypervisor "${shim}" || is_confidential_gpu_hypervisor "${shim}"; then
 					yq -i ".shims.${shim}.supportedArches = [\"amd64\"]" "${values_yaml}"
+				elif is_pvm_hypervisor "${shim}"; then
+					yq -i ".shims.${shim}.supportedArches = [\"amd64\"]" "${values_yaml}"
+					yq -i ".shims.${shim}.runtimeClass.nodeSelector.\"kubernetes.io/arch\" = \"amd64\" |
+						.shims.${shim}.runtimeClass.nodeSelector.\"katacontainers.io/pvm\" = \"true\"" "${values_yaml}"
 				# Firecracker is built for amd64 only, which is what
 				# try-kata-fc.values.yaml says; without this the fallback
 				# below would widen it to every architecture.

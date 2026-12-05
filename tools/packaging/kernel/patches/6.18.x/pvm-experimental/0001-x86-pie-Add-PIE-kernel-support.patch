@@ -1,0 +1,2321 @@
+From 2389747cc4c5bb9379c51b7cca20a5ba95a00f12 Mon Sep 17 00:00:00 2001
+Message-ID: <2389747cc4c5bb9379c51b7cca20a5ba95a00f12.1796388667.git.houwenlong.hwl@antgroup.com>
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 5 Dec 2022 20:45:35 +0800
+Subject: [PATCH 1/2] x86/pie: Add PIE kernel support
+
+Co-developed-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+
+Notes (pvm-provenance):
+    Source: https://github.com/virt-pvm/linux/tree/pvm-612
+    Source revision: 9a5f15e83e894eeb4f8e56dbb146d325d405e754
+    Target: Linux 6.18.62
+    Scope: x86 PIE build, relocation, and early boot support for patch 2/2.
+
+ Documentation/arch/x86/x86_64/mm.rst    |   4 +
+ Documentation/arch/x86/zero-page.rst    |   1 +
+ arch/x86/Kconfig                        |  45 +++++++-
+ arch/x86/Makefile                       |  17 +++
+ arch/x86/boot/Makefile                  |   1 +
+ arch/x86/boot/compressed/Makefile       |   2 +-
+ arch/x86/boot/compressed/kaslr.c        |  59 ++++++++++-
+ arch/x86/boot/compressed/misc.c         |   4 +
+ arch/x86/boot/compressed/misc.h         |   9 ++
+ arch/x86/boot/startup/exports.h         |   4 +
+ arch/x86/boot/startup/map_kernel.c      |  43 ++++++--
+ arch/x86/entry/calling.h                |   9 +-
+ arch/x86/entry/entry_64.S               |  14 ++-
+ arch/x86/entry/vdso/Makefile            |   2 +
+ arch/x86/entry/vsyscall/vsyscall_64.c   |   7 +-
+ arch/x86/include/asm/fixmap.h           |  28 +----
+ arch/x86/include/asm/kmsan.h            |   6 +-
+ arch/x86/include/asm/module.h           |  11 ++
+ arch/x86/include/asm/module.lds.h       |   7 ++
+ arch/x86/include/asm/page_64.h          |   8 +-
+ arch/x86/include/asm/page_64_types.h    |   8 ++
+ arch/x86/include/asm/paravirt.h         |   7 ++
+ arch/x86/include/asm/paravirt_types.h   |   4 +
+ arch/x86/include/asm/pgtable_64_types.h |  10 +-
+ arch/x86/include/asm/pm-trace.h         |   4 +-
+ arch/x86/include/asm/setup.h            |   1 +
+ arch/x86/include/asm/sync_core.h        |   3 +-
+ arch/x86/include/asm/vsyscall.h         |  13 +++
+ arch/x86/include/uapi/asm/bootparam.h   |   2 +-
+ arch/x86/kernel/acpi/wakeup_64.S        |  11 +-
+ arch/x86/kernel/ftrace.c                |  50 ++++++++-
+ arch/x86/kernel/head64.c                |  65 ++++++++++--
+ arch/x86/kernel/head_64.S               |  31 ++++--
+ arch/x86/kernel/kvm.c                   |   9 ++
+ arch/x86/kernel/module.c                | 132 ++++++++++++++++++++++++
+ arch/x86/kernel/paravirt.c              |   4 +
+ arch/x86/kernel/rethook.c               |   4 +
+ arch/x86/kernel/setup.c                 |   6 ++
+ arch/x86/kernel/vmlinux.lds.S           |  41 +++++++-
+ arch/x86/mm/dump_pagetables.c           |  36 ++++++-
+ arch/x86/mm/fault.c                     |   1 -
+ arch/x86/mm/init_64.c                   |  10 +-
+ arch/x86/mm/ioremap.c                   |   5 +-
+ arch/x86/mm/kasan_init_64.c             |   4 +-
+ arch/x86/mm/pat/set_memory.c            |   2 +-
+ arch/x86/mm/pgtable.c                   |  13 +++
+ arch/x86/mm/pgtable_32.c                |   3 -
+ arch/x86/mm/physaddr.c                  |  14 +--
+ arch/x86/net/bpf_jit_comp.c             |  20 +++-
+ arch/x86/platform/efi/efi_thunk_64.S    |   4 +
+ arch/x86/power/hibernate_asm_64.S       |   4 +-
+ arch/x86/realmode/rm/Makefile           |   1 +
+ arch/x86/xen/mmu_pv.c                   |  32 ++++--
+ drivers/base/power/trace.c              |   6 +-
+ drivers/firmware/efi/libstub/x86-stub.c |   2 +
+ include/asm-generic/vmlinux.lds.h       |   9 ++
+ scripts/kallsyms.c                      |   2 +-
+ tools/objtool/arch/loongarch/decode.c   |   5 +
+ tools/objtool/arch/powerpc/decode.c     |   5 +
+ tools/objtool/arch/x86/decode.c         |  16 +++
+ tools/objtool/check.c                   |  40 +++++--
+ tools/objtool/elf.c                     |   2 +-
+ tools/objtool/include/objtool/arch.h    |   1 +
+ 63 files changed, 772 insertions(+), 151 deletions(-)
+ create mode 100644 arch/x86/include/asm/module.lds.h
+
+diff --git a/Documentation/arch/x86/x86_64/mm.rst b/Documentation/arch/x86/x86_64/mm.rst
+index a6cf05d51bd8..db2af3bc52b1 100644
+--- a/Documentation/arch/x86/x86_64/mm.rst
++++ b/Documentation/arch/x86/x86_64/mm.rst
+@@ -172,6 +172,10 @@ Note that if CONFIG_RANDOMIZE_MEMORY is enabled, the direct mapping of all
+ physical memory, vmalloc/ioremap space and virtual memory map are randomized.
+ Their order is preserved but their base will be offset early at boot time.
+ 
++Note that if EXTENDED_RANDOMIZE_BASE is enabled, the kernel image area
++including kernel image, module area and fixmap area is randomized as a whole
++in top 512G of address space.
++
+ Be very careful vs. KASLR when changing anything here. The KASLR address
+ range must not overlap with anything except the KASAN shadow area, which is
+ correct as KASAN disables KASLR.
+diff --git a/Documentation/arch/x86/zero-page.rst b/Documentation/arch/x86/zero-page.rst
+index 45aa9cceb4f1..663909b58076 100644
+--- a/Documentation/arch/x86/zero-page.rst
++++ b/Documentation/arch/x86/zero-page.rst
+@@ -20,6 +20,7 @@ Offset/Size	Proto	Name			Meaning
+ 060/010		ALL	ist_info		Intel SpeedStep (IST) BIOS support information
+ 						(struct ist_info)
+ 070/008		ALL	acpi_rsdp_addr		Physical address of ACPI RSDP table
++078/008		64-bit	kaslr_va_shift		Virtual kASLR displacement of the core kernel
+ 080/010		ALL	hd0_info		hd0 disk parameter, OBSOLETE!!
+ 090/010		ALL	hd1_info		hd1 disk parameter, OBSOLETE!!
+ 0A0/010		ALL	sys_desc_table		System description table (struct sys_desc_table),
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 8623c4a5ce7b..482522078e79 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -40,15 +40,30 @@ config X86_64
+ 
+ config FORCE_DYNAMIC_FTRACE
+ 	def_bool y
+-	depends on X86_32
++	depends on X86_32 || X86_PIE
+ 	depends on FUNCTION_TRACER
+ 	select DYNAMIC_FTRACE
+ 	help
+ 	  We keep the static function tracing (!DYNAMIC_FTRACE) around
+ 	  in order to test the non static function tracing in the
+ 	  generic code, as other architectures still use it. But we
+-	  only need to keep it around for x86_64. No need to keep it
+-	  for x86_32. For x86_32, force DYNAMIC_FTRACE.
++	  only need to keep it around for x86_64 when PIE is disabled.
++	  No need to keep it for x86_32. For x86_32, force DYNAMIC_FTRACE.
++	  To avoid adding more updates to !DYNAMIC_FTRACE code, force
++	  DYNAMIC_FTRACE when PIE is enabled.
++
++config CC_HAS_INDIRECT_FTRACE_CALL
++	bool
++	depends on X86_PIE
++	depends on DYNAMIC_FTRACE
++	depends on CC_IS_GCC
++	default $(success,$(srctree)/scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh $(CC))
++	help
++	  Before GCC 14, the compiler would generate a 6-byte GOT indirect
++	  call for ftrace, which is incompatible with the default ftrace nop
++	  patching. So we need to patch the indirect GOT call as a 5-byte nop
++	  followed a 1-byte nop to preserve the previous 5-byte format as before.
++
+ #
+ # Arch settings
+ #
+@@ -219,7 +234,7 @@ config X86
+ 	select HAVE_CMPXCHG_LOCAL
+ 	select HAVE_CONTEXT_TRACKING_USER		if X86_64
+ 	select HAVE_CONTEXT_TRACKING_USER_OFFSTACK	if HAVE_CONTEXT_TRACKING_USER
+-	select HAVE_C_RECORDMCOUNT
++	select HAVE_C_RECORDMCOUNT		if !X86_PIE
+ 	select HAVE_OBJTOOL_MCOUNT		if HAVE_OBJTOOL
+ 	select HAVE_OBJTOOL_NOP_MCOUNT		if HAVE_OBJTOOL_MCOUNT
+ 	select HAVE_BUILDTIME_MCOUNT_SORT
+@@ -2079,6 +2094,16 @@ config RELOCATABLE
+ 	  it has been loaded at and the compile time physical address
+ 	  (CONFIG_PHYSICAL_START) is used as the minimum location.
+ 
++config X86_PIE
++	bool "Build a PIE kernel"
++	default n
++	depends on X86_64
++	select ARCH_HAS_RELR
++	select RELOCATABLE
++	help
++	  This builds a PIE kernel image that could be put at any
++	  virtual address.
++
+ config RANDOMIZE_BASE
+ 	bool "Randomize the address of the kernel image (KASLR)"
+ 	depends on RELOCATABLE
+@@ -2114,10 +2139,22 @@ config RANDOMIZE_BASE
+ 
+ 	  If unsure, say Y.
+ 
++config EXTENDED_RANDOMIZE_BASE
++	bool "Randomize the address of the kernel image (PIE)"
++	default y
++	depends on X86_PIE && RANDOMIZE_BASE
++	help
++	  This packs kernel image, module area and fixmap area as a
++	  whole, and allows it to be randomized in top 512G of virtual
++	  address space when PIE is enabled.
++
++	  If unsure, say Y.
++
+ # Relocation on x86 needs some additional build support
+ config X86_NEED_RELOCS
+ 	def_bool y
+ 	depends on RANDOMIZE_BASE || (X86_32 && RELOCATABLE)
++	depends on !X86_PIE
+ 	select ARCH_VMLINUX_NEEDS_RELOCS
+ 
+ config PHYSICAL_ALIGN
+diff --git a/arch/x86/Makefile b/arch/x86/Makefile
+index 9f3553263f7b..4cabfed1672e 100644
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -184,6 +184,17 @@ endif
+         KBUILD_RUSTFLAGS += -Cno-redzone=y
+         KBUILD_RUSTFLAGS += -Ccode-model=kernel
+ 
++        ifeq ($(CONFIG_X86_PIE),y)
++                PIE_CFLAGS-y := -fpie -mcmodel=small \
++                                -include $(srctree)/include/linux/hidden.h
++
++                PIE_CFLAGS-$(CONFIG_CC_IS_GCC) += $(call cc-option.-mdirect-extern-access)
++                PIE_CFLAGS-$(CONFIG_CC_IS_CLANG) += -fdirect-access-external-data
++
++                KBUILD_CFLAGS_KERNEL += $(PIE_CFLAGS-y)
++                KBUILD_CFLAGS_MODULE += $(PIE_CFLAGS-y)
++        endif
++
+         percpu_seg := gs
+ endif
+ 
+@@ -248,6 +259,12 @@ endif
+ 
+ KBUILD_LDFLAGS += -m elf_$(UTS_MACHINE)
+ 
++ifdef CONFIG_X86_PIE
++ldflags-pie-$(CONFIG_LD_IS_LLD)	:= --apply-dynamic-relocs
++ldflags-pie-$(CONFIG_LD_IS_BFD)	:= -z call-nop=suffix-nop
++LDFLAGS_vmlinux			+= --pie -z text $(ldflags-pie-y)
++endif
++
+ #
+ # The 64-bit kernel must be aligned to 2MB.  Pass -z max-page-size=0x200000 to
+ # the linker to force 2MB page size regardless of the default page size used
+diff --git a/arch/x86/boot/Makefile b/arch/x86/boot/Makefile
+index 3f9fb3698d66..491b3b2a9a02 100644
+--- a/arch/x86/boot/Makefile
++++ b/arch/x86/boot/Makefile
+@@ -55,6 +55,7 @@ KBUILD_CFLAGS	:= $(REALMODE_CFLAGS) -D_SETUP
+ KBUILD_AFLAGS	:= $(KBUILD_CFLAGS) -D__ASSEMBLY__
+ KBUILD_CFLAGS	+= -fno-asynchronous-unwind-tables
+ KBUILD_CFLAGS	+= $(CONFIG_CC_IMPLICIT_FALLTHROUGH)
++KBUILD_CFLAGS_KERNEL :=
+ 
+ $(obj)/bzImage: asflags-y  := $(SVGA_MODE)
+ 
+diff --git a/arch/x86/boot/compressed/Makefile b/arch/x86/boot/compressed/Makefile
+index 99d85503e509..bd7b2eb40e7a 100644
+--- a/arch/x86/boot/compressed/Makefile
++++ b/arch/x86/boot/compressed/Makefile
+@@ -74,7 +74,7 @@ LDFLAGS_vmlinux += -T
+ hostprogs	:= mkpiggy
+ HOST_EXTRACFLAGS += -I$(srctree)/tools/include
+ 
+-sed-voffset := -e 's/^\([0-9a-fA-F]*\) [ABbCDGRSTtVW] \(_text\|__start_rodata\|_sinittext\|__inittext_end\|__bss_start\|_end\)$$/\#define VO_\2 _AC(0x\1,UL)/p'
++sed-voffset := -e 's/^\([0-9a-fA-F]*\) [ABbCDdGRSTtVW] \(_text\|__start_rodata\|_sinittext\|__inittext_end\|__bss_start\|_end\)$$/\#define VO_\2 _AC(0x\1,UL)/p'
+ 
+ quiet_cmd_voffset = VOFFSET $@
+       cmd_voffset = $(NM) $< | sed -n $(sed-voffset) > $@
+diff --git a/arch/x86/boot/compressed/kaslr.c b/arch/x86/boot/compressed/kaslr.c
+index 3b0948ad449f..0b762e967533 100644
+--- a/arch/x86/boot/compressed/kaslr.c
++++ b/arch/x86/boot/compressed/kaslr.c
+@@ -902,7 +902,64 @@ void choose_random_location(unsigned long input,
+ 
+ 
+ 	/* Pick random virtual address starting from LOAD_PHYSICAL_ADDR. */
+-	if (IS_ENABLED(CONFIG_X86_64))
++	if (IS_ENABLED(CONFIG_X86_64)) {
+ 		random_addr = find_random_virt_addr(LOAD_PHYSICAL_ADDR, output_size);
++		random_addr += pie_randomize();
++	}
+ 	*virt_addr = random_addr;
+ }
++
++#ifdef CONFIG_EXTENDED_RANDOMIZE_BASE
++struct kernel_image_slot {
++	unsigned long start;
++	unsigned long end;
++	unsigned long pud_slots;
++};
++
++/*
++ * Currently, there are two unused hole in top 512G, see
++ * Documentation/x86/x86_64/mm.rst, use the hole as the kernel image base.
++ */
++struct kernel_image_slot available_slots[] = {
++	{
++		.start = 0xffffff8000000000UL,
++		.end = 0xffffffeeffffffffUL,
++	},
++	{
++		.start = 0xffffffff00000000UL,
++		.end = 0xffffffffffffffffUL,
++	},
++};
++
++unsigned long pie_randomize(void)
++{
++	unsigned long total, slot;
++	int i;
++
++	if (cmdline_find_option_bool("nokaslr"))
++		return 0;
++
++	total = 0;
++	for (i = 0; i < ARRAY_SIZE(available_slots); i++) {
++		available_slots[i].pud_slots = (available_slots[i].end -
++						available_slots[i].start + 1UL) /
++						PUD_SIZE - 1UL;
++		total += available_slots[i].pud_slots;
++	}
++
++	slot = kaslr_get_random_long("PIE slot") % total;
++	for (i = 0; i < ARRAY_SIZE(available_slots); i++) {
++		if (slot < available_slots[i].pud_slots)
++			break;
++
++		slot -= available_slots[i].pud_slots;
++	}
++
++	if (i == ARRAY_SIZE(available_slots) || slot >= available_slots[i].pud_slots) {
++		warn("PIE randomize disabled: available slots are bad!");
++		return 0;
++	}
++
++	return (available_slots[i].start + slot * PUD_SIZE) - __START_KERNEL_map;
++}
++#endif
+diff --git a/arch/x86/boot/compressed/misc.c b/arch/x86/boot/compressed/misc.c
+index 0f41ca0e52c0..d7bb46e38402 100644
+--- a/arch/x86/boot/compressed/misc.c
++++ b/arch/x86/boot/compressed/misc.c
+@@ -500,8 +500,10 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
+ #ifdef CONFIG_X86_64
+ 	if (heap > 0x3fffffffffffUL)
+ 		error("Destination address too large");
++#ifndef CONFIG_X86_PIE
+ 	if (virt_addr + needed_size > KERNEL_IMAGE_SIZE)
+ 		error("Destination virtual address is beyond the kernel mapping area");
++#endif
+ #else
+ 	if (heap > ((-__PAGE_OFFSET-(128<<20)-1) & 0x7fffffff))
+ 		error("Destination address too large");
+@@ -511,6 +513,8 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
+ 		error("Destination virtual address changed when not relocatable");
+ #endif
+ 
++	boot_params_ptr->kaslr_va_shift = virt_addr - LOAD_PHYSICAL_ADDR;
++
+ 	debug_putstr("\nDecompressing Linux... ");
+ 
+ 	if (init_unaccepted_memory()) {
+diff --git a/arch/x86/boot/compressed/misc.h b/arch/x86/boot/compressed/misc.h
+index db1048621ea2..15dc2421fd07 100644
+--- a/arch/x86/boot/compressed/misc.h
++++ b/arch/x86/boot/compressed/misc.h
+@@ -115,6 +115,15 @@ static inline void choose_random_location(unsigned long input,
+ }
+ #endif
+ 
++#ifdef CONFIG_EXTENDED_RANDOMIZE_BASE
++unsigned long pie_randomize(void);
++#else
++static inline unsigned long pie_randomize(void)
++{
++	return 0;
++}
++#endif
++
+ /* cpuflags.c */
+ bool has_cpuflag(int flag);
+ 
+diff --git a/arch/x86/boot/startup/exports.h b/arch/x86/boot/startup/exports.h
+index 01d2363dc445..6f7e3fa19cae 100644
+--- a/arch/x86/boot/startup/exports.h
++++ b/arch/x86/boot/startup/exports.h
+@@ -12,3 +12,7 @@ PROVIDE(snp_cpuid			= __pi_snp_cpuid);
+ PROVIDE(snp_cpuid_get_table		= __pi_snp_cpuid_get_table);
+ PROVIDE(svsm_issue_call			= __pi_svsm_issue_call);
+ PROVIDE(svsm_process_result_codes	= __pi_svsm_process_result_codes);
++
++#ifdef CONFIG_X86_PIE
++PROVIDE(__pi___FIXADDR_TOP		= __FIXADDR_TOP);
++#endif
+diff --git a/arch/x86/boot/startup/map_kernel.c b/arch/x86/boot/startup/map_kernel.c
+index 83ba98d61572..3944f273dd60 100644
+--- a/arch/x86/boot/startup/map_kernel.c
++++ b/arch/x86/boot/startup/map_kernel.c
+@@ -7,6 +7,7 @@
+ #include <linux/pgtable.h>
+ 
+ #include <asm/init.h>
++#include <asm/fixmap.h>
+ #include <asm/sections.h>
+ #include <asm/setup.h>
+ #include <asm/sev.h>
+@@ -92,6 +93,7 @@ unsigned long __init __startup_64(unsigned long p2v_offset,
+ 	unsigned long va_text, va_end;
+ 	unsigned long pgtable_flags;
+ 	unsigned long load_delta;
++	unsigned long kernel_map_base_offset = 0;
+ 	pgdval_t *pgd;
+ 	p4dval_t *p4d;
+ 	pudval_t *pud;
+@@ -124,18 +126,37 @@ unsigned long __init __startup_64(unsigned long p2v_offset,
+ 	/* Fixup the physical addresses in the page table */
+ 
+ 	pgd = rip_rel_ptr(early_top_pgt);
+-	pgd[pgd_index(__START_KERNEL_map)] += load_delta;
+-
+-	if (la57) {
+-		p4d = (p4dval_t *)rip_rel_ptr(level4_kernel_pgt);
+-		p4d[MAX_PTRS_PER_P4D - 1] += load_delta;
+-
+-		pgd[pgd_index(__START_KERNEL_map)] = (pgdval_t)p4d | _PAGE_TABLE;
++	if (IS_ENABLED(CONFIG_X86_PIE)) {
++		pgd[pgd_index(__START_KERNEL_map)] = 0;
++		pud = (pudval_t *)rip_rel_ptr(level3_kernel_pgt);
++		if (la57) {
++			p4d = (p4dval_t *)rip_rel_ptr(level4_kernel_pgt);
++			p4d[MAX_PTRS_PER_P4D - 1] = 0;
++			p4d[p4d_index(va_text)] = (p4dval_t)pud | _PAGE_TABLE;
++			pgd[pgd_index(va_text)] = (pgdval_t)p4d | _PAGE_TABLE;
++		} else {
++			pgd[pgd_index(va_text)] = (pgdval_t)pud | _PAGE_TABLE;
++		}
++		pud[PTRS_PER_PUD - 2] = 0;
++		pud[PTRS_PER_PUD - 1] = 0;
++		i = pud_index(va_text);
++		pud[i] = (pudval_t)rip_rel_ptr(level2_kernel_pgt) | _KERNPG_TABLE;
++		pud[i + 1] = (pudval_t)rip_rel_ptr(level2_fixmap_pgt) | _PAGE_TABLE;
++		kernel_map_base = va_text & PUD_MASK;
++		kernel_map_base_offset = kernel_map_base - __START_KERNEL_map;
++		phys_base += kernel_map_base_offset;
++		__FIXADDR_TOP += kernel_map_base_offset;
++	} else {
++		pgd[pgd_index(__START_KERNEL_map)] += load_delta;
++		if (la57) {
++			p4d = (p4dval_t *)rip_rel_ptr(level4_kernel_pgt);
++			p4d[MAX_PTRS_PER_P4D - 1] += load_delta;
++			pgd[pgd_index(__START_KERNEL_map)] = (pgdval_t)p4d | _PAGE_TABLE;
++		}
++		level3_kernel_pgt[PTRS_PER_PUD - 2].pud += load_delta;
++		level3_kernel_pgt[PTRS_PER_PUD - 1].pud += load_delta;
+ 	}
+ 
+-	level3_kernel_pgt[PTRS_PER_PUD - 2].pud += load_delta;
+-	level3_kernel_pgt[PTRS_PER_PUD - 1].pud += load_delta;
+-
+ 	for (i = FIXMAP_PMD_TOP; i > FIXMAP_PMD_TOP - FIXMAP_PMD_NUM; i--)
+ 		level2_fixmap_pgt[i].pmd += load_delta;
+ 
+@@ -207,7 +228,7 @@ unsigned long __init __startup_64(unsigned long p2v_offset,
+ 	/* fixup pages that are part of the kernel image */
+ 	for (; i <= pmd_index(va_end); i++)
+ 		if (pmd[i] & _PAGE_PRESENT)
+-			pmd[i] += load_delta;
++			pmd[i] += load_delta + kernel_map_base_offset;
+ 
+ 	/* invalidate pages after the kernel image */
+ 	for (; i < PTRS_PER_PMD; i++)
+diff --git a/arch/x86/entry/calling.h b/arch/x86/entry/calling.h
+index 77e2d920a640..7bcdad226786 100644
+--- a/arch/x86/entry/calling.h
++++ b/arch/x86/entry/calling.h
+@@ -376,8 +376,8 @@ For 32-bit we have the following conventions - kernel is built with
+ .endm
+ 
+ .macro SAVE_AND_SET_GSBASE scratch_reg:req save_reg:req
++	GET_PERCPU_BASE \scratch_reg \save_reg
+ 	rdgsbase \save_reg
+-	GET_PERCPU_BASE \scratch_reg
+ 	wrgsbase \scratch_reg
+ .endm
+ 
+@@ -413,15 +413,16 @@ For 32-bit we have the following conventions - kernel is built with
+  * Thus the kernel would consume a guest's TSC_AUX if an NMI arrives
+  * while running KVM's run loop.
+  */
+-.macro GET_PERCPU_BASE reg:req
++.macro GET_PERCPU_BASE reg:req scratch_reg:req
+ 	LOAD_CPU_AND_NODE_SEG_LIMIT \reg
+ 	andq	$VDSO_CPUNODE_MASK, \reg
+-	movq	__per_cpu_offset(, \reg, 8), \reg
++	leaq	__per_cpu_offset(%rip), \scratch_reg
++	movq	(\scratch_reg, \reg, 8), \reg
+ .endm
+ 
+ #else
+ 
+-.macro GET_PERCPU_BASE reg:req
++.macro GET_PERCPU_BASE reg:req scratch_reg:req
+ 	movq	pcpu_unit_offsets(%rip), \reg
+ .endm
+ 
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index 1bb73f4c26c2..9d18cadd2555 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -1046,7 +1046,8 @@ SYM_CODE_START(error_entry)
+ 
+ 	HANDLE_INTR_SAFERET 8(%rsp)
+ 
+-	cmpq	$.Lgs_change, RIP+8(%rsp)
++	leaq	.Lgs_change(%rip), %rcx
++	cmpq	%rcx, RIP+8(%rsp)
+ 	jne	.Lerror_entry_done_lfence
+ 
+ 	/*
+@@ -1257,10 +1258,10 @@ SYM_CODE_START(asm_exc_nmi)
+ 	 * the outer NMI.
+ 	 */
+ 
+-	movq	$repeat_nmi, %rdx
++	leaq	repeat_nmi(%rip), %rdx
+ 	cmpq	8(%rsp), %rdx
+ 	ja	1f
+-	movq	$end_repeat_nmi, %rdx
++	leaq	end_repeat_nmi(%rip), %rdx
+ 	cmpq	8(%rsp), %rdx
+ 	ja	nested_nmi_out
+ 1:
+@@ -1314,7 +1315,8 @@ nested_nmi:
+ 	pushq	%rdx
+ 	pushfq
+ 	pushq	$__KERNEL_CS
+-	pushq	$repeat_nmi
++	leaq	repeat_nmi(%rip), %rdx
++	pushq	%rdx
+ 
+ 	/* Put stack back */
+ 	addq	$(6*8), %rsp
+@@ -1353,7 +1355,11 @@ first_nmi:
+ 	addq	$8, (%rsp)	/* Fix up RSP */
+ 	pushfq			/* RFLAGS */
+ 	pushq	$__KERNEL_CS	/* CS */
++#ifdef CONFIG_X86_PIE
++	pushq	1f@GOTPCREL(%rip) /* RIP */
++#else
+ 	pushq	$1f		/* RIP */
++#endif
+ 	iretq			/* continues at repeat_nmi below */
+ 	UNWIND_HINT_IRET_REGS
+ 1:
+diff --git a/arch/x86/entry/vdso/Makefile b/arch/x86/entry/vdso/Makefile
+index 5836d77aa974..1cb7e8fe737b 100644
+--- a/arch/x86/entry/vdso/Makefile
++++ b/arch/x86/entry/vdso/Makefile
+@@ -64,6 +64,7 @@ endif
+ endif
+ 
+ $(vobjs): KBUILD_CFLAGS := $(filter-out $(PADDING_CFLAGS) $(CC_FLAGS_LTO) $(CC_FLAGS_CFI) $(RANDSTRUCT_CFLAGS) $(KSTACK_ERASE_CFLAGS) $(GCC_PLUGINS_CFLAGS) $(RETPOLINE_CFLAGS),$(KBUILD_CFLAGS)) $(CFL)
++$(vobjs): KBUILD_CFLAGS_KERNEL :=
+ $(vobjs): KBUILD_AFLAGS += -DBUILD_VDSO
+ 
+ #
+@@ -144,6 +145,7 @@ endif
+ endif
+ 
+ $(obj)/vdso32.so.dbg: KBUILD_CFLAGS = $(KBUILD_CFLAGS_32)
++$(obj)/vdso32.so.dbg: KBUILD_CFLAGS_KERNEL :=
+ 
+ $(obj)/vdso32.so.dbg: $(obj)/vdso32/vdso32.lds $(vobjs32) FORCE
+ 	$(call if_changed,vdso_and_check)
+diff --git a/arch/x86/entry/vsyscall/vsyscall_64.c b/arch/x86/entry/vsyscall/vsyscall_64.c
+index 6e6c0a740837..016601dbb9b2 100644
+--- a/arch/x86/entry/vsyscall/vsyscall_64.c
++++ b/arch/x86/entry/vsyscall/vsyscall_64.c
+@@ -35,7 +35,6 @@
+ 
+ #include <asm/vsyscall.h>
+ #include <asm/unistd.h>
+-#include <asm/fixmap.h>
+ #include <asm/traps.h>
+ #include <asm/paravirt.h>
+ 
+@@ -370,14 +369,10 @@ void __init map_vsyscall(void)
+ 	 * page.
+ 	 */
+ 	if (vsyscall_mode == EMULATE) {
+-		__set_fixmap(VSYSCALL_PAGE, physaddr_vsyscall,
+-			     PAGE_KERNEL_VVAR);
++		__set_vsyscall_page(physaddr_vsyscall, PAGE_KERNEL_VVAR);
+ 		set_vsyscall_pgtable_user_bits(swapper_pg_dir);
+ 	}
+ 
+ 	if (vsyscall_mode == XONLY)
+ 		vm_flags_init(&gate_vma, VM_EXEC);
+-
+-	BUILD_BUG_ON((unsigned long)__fix_to_virt(VSYSCALL_PAGE) !=
+-		     (unsigned long)VSYSCALL_ADDR);
+ }
+diff --git a/arch/x86/include/asm/fixmap.h b/arch/x86/include/asm/fixmap.h
+index 4519c9f35ba0..1327cbc2138a 100644
+--- a/arch/x86/include/asm/fixmap.h
++++ b/arch/x86/include/asm/fixmap.h
+@@ -23,13 +23,13 @@
+  * covered fully.
+  */
+ #ifndef CONFIG_DEBUG_KMAP_LOCAL_FORCE_MAP
+-# define FIXMAP_PMD_NUM	2
++# define FIXMAP_PMD_NUM	1
+ #else
+ # define KM_PMDS	(KM_MAX_IDX * ((CONFIG_NR_CPUS + 511) / 512))
+-# define FIXMAP_PMD_NUM (KM_PMDS + 2)
++# define FIXMAP_PMD_NUM (KM_PMDS + 1)
+ #endif
+-/* fixmap starts downwards from the 507th entry in level2_fixmap_pgt */
+-#define FIXMAP_PMD_TOP	507
++/* fixmap starts downwards from the 506th entry in level2_fixmap_pgt */
++#define FIXMAP_PMD_TOP	506
+ 
+ #ifndef __ASSEMBLER__
+ #include <linux/kernel.h>
+@@ -38,26 +38,10 @@
+ #include <asm/pgtable_types.h>
+ #ifdef CONFIG_X86_32
+ #include <linux/threads.h>
+-#else
+-#include <uapi/asm/vsyscall.h>
+ #endif
+ 
+-/*
+- * We can't declare FIXADDR_TOP as variable for x86_64 because vsyscall
+- * uses fixmaps that relies on FIXADDR_TOP for proper address calculation.
+- * Because of this, FIXADDR_TOP x86 integration was left as later work.
+- */
+-#ifdef CONFIG_X86_32
+-/*
+- * Leave one empty page between vmalloc'ed areas and
+- * the start of the fixmap.
+- */
+ extern unsigned long __FIXADDR_TOP;
+ #define FIXADDR_TOP	((unsigned long)__FIXADDR_TOP)
+-#else
+-#define FIXADDR_TOP	(round_up(VSYSCALL_ADDR + PAGE_SIZE, 1<<PMD_SHIFT) - \
+-			 PAGE_SIZE)
+-#endif
+ 
+ /*
+  * Here we define all the compile-time 'special' virtual
+@@ -81,10 +65,6 @@ extern unsigned long __FIXADDR_TOP;
+ enum fixed_addresses {
+ #ifdef CONFIG_X86_32
+ 	FIX_HOLE,
+-#else
+-#ifdef CONFIG_X86_VSYSCALL_EMULATION
+-	VSYSCALL_PAGE = (FIXADDR_TOP - VSYSCALL_ADDR) >> PAGE_SHIFT,
+-#endif
+ #endif
+ 	FIX_DBGP_BASE,
+ 	FIX_EARLYCON_MEM_BASE,
+diff --git a/arch/x86/include/asm/kmsan.h b/arch/x86/include/asm/kmsan.h
+index d91b37f5b4bb..8f7cae0dfb1d 100644
+--- a/arch/x86/include/asm/kmsan.h
++++ b/arch/x86/include/asm/kmsan.h
+@@ -63,17 +63,17 @@ static inline bool kmsan_phys_addr_valid(unsigned long addr)
+ static inline bool kmsan_virt_addr_valid(void *addr)
+ {
+ 	unsigned long x = (unsigned long)addr;
+-	unsigned long y = x - __START_KERNEL_map;
++	unsigned long y = x - KERNEL_MAP_BASE;
+ 	bool ret;
+ 
+-	/* use the carry flag to determine if x was < __START_KERNEL_map */
++	/* use the carry flag to determine if x was < KERNEL_MAP_BASE */
+ 	if (unlikely(x > y)) {
+ 		x = y + phys_base;
+ 
+ 		if (y >= KERNEL_IMAGE_SIZE)
+ 			return false;
+ 	} else {
+-		x = y + (__START_KERNEL_map - PAGE_OFFSET);
++		x = y + (KERNEL_MAP_BASE - PAGE_OFFSET);
+ 
+ 		/* carry flag will be set if starting x was >= PAGE_OFFSET */
+ 		if ((x > y) || !kmsan_phys_addr_valid(x))
+diff --git a/arch/x86/include/asm/module.h b/arch/x86/include/asm/module.h
+index 3c2de4ce3b10..dc2f4203ab53 100644
+--- a/arch/x86/include/asm/module.h
++++ b/arch/x86/include/asm/module.h
+@@ -12,6 +12,14 @@ struct its_array {
+ #endif
+ };
+ 
++#ifdef CONFIG_X86_PIE
++struct mod_section {
++	unsigned int shndx;
++	unsigned int num_entries;
++	unsigned int max_entries;
++};
++#endif
++
+ struct mod_arch_specific {
+ #ifdef CONFIG_UNWINDER_ORC
+ 	unsigned int num_orcs;
+@@ -19,6 +27,9 @@ struct mod_arch_specific {
+ 	struct orc_entry *orc_unwind;
+ #endif
+ 	struct its_array its_pages;
++#ifdef CONFIG_X86_PIE
++	struct mod_section got;
++#endif
+ };
+ 
+ #endif /* _ASM_X86_MODULE_H */
+diff --git a/arch/x86/include/asm/module.lds.h b/arch/x86/include/asm/module.lds.h
+new file mode 100644
+index 000000000000..82007a46569e
+--- /dev/null
++++ b/arch/x86/include/asm/module.lds.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifdef CONFIG_X86_PIE
++SECTIONS {
++	/* The module loader replaces this placeholder with the actual GOT. */
++	.got 0 : { BYTE(0) }
++}
++#endif
+diff --git a/arch/x86/include/asm/page_64.h b/arch/x86/include/asm/page_64.h
+index 53f4089333f2..cf9b5f8974d4 100644
+--- a/arch/x86/include/asm/page_64.h
++++ b/arch/x86/include/asm/page_64.h
+@@ -21,10 +21,10 @@ extern unsigned long direct_map_physmem_end;
+ 
+ static __always_inline unsigned long __phys_addr_nodebug(unsigned long x)
+ {
+-	unsigned long y = x - __START_KERNEL_map;
++	unsigned long y = x - KERNEL_MAP_BASE;
+ 
+-	/* use the carry flag to determine if x was < __START_KERNEL_map */
+-	x = y + ((x > y) ? phys_base : (__START_KERNEL_map - PAGE_OFFSET));
++	/* use the carry flag to determine if x was < KERNEL_MAP_BASE */
++	x = y + ((x > y) ? phys_base : (KERNEL_MAP_BASE - PAGE_OFFSET));
+ 
+ 	return x;
+ }
+@@ -35,7 +35,7 @@ extern unsigned long __phys_addr_symbol(unsigned long);
+ #else
+ #define __phys_addr(x)		__phys_addr_nodebug(x)
+ #define __phys_addr_symbol(x) \
+-	((unsigned long)(x) - __START_KERNEL_map + phys_base)
++	((unsigned long)(x) - KERNEL_MAP_BASE + phys_base)
+ #endif
+ 
+ #define __phys_reloc_hide(x)	(x)
+diff --git a/arch/x86/include/asm/page_64_types.h b/arch/x86/include/asm/page_64_types.h
+index 7400dab373fe..1f36f3d21d3a 100644
+--- a/arch/x86/include/asm/page_64_types.h
++++ b/arch/x86/include/asm/page_64_types.h
+@@ -4,6 +4,8 @@
+ 
+ #ifndef __ASSEMBLER__
+ #include <asm/kaslr.h>
++
++extern unsigned long kernel_map_base;
+ #endif
+ 
+ #ifdef CONFIG_KASAN
+@@ -45,6 +47,12 @@
+ 
+ #define __START_KERNEL_map	_AC(0xffffffff80000000, UL)
+ 
++#ifdef CONFIG_X86_PIE
++#define KERNEL_MAP_BASE		kernel_map_base
++#else
++#define KERNEL_MAP_BASE		__START_KERNEL_map
++#endif /* CONFIG_X86_PIE */
++
+ /* See Documentation/arch/x86/x86_64/mm.rst for a description of the memory map. */
+ 
+ #define __PHYSICAL_MASK_SHIFT	52
+diff --git a/arch/x86/include/asm/paravirt.h b/arch/x86/include/asm/paravirt.h
+index b5e59a7ba0d0..c1c79ebe9f9b 100644
+--- a/arch/x86/include/asm/paravirt.h
++++ b/arch/x86/include/asm/paravirt.h
+@@ -547,6 +547,13 @@ static inline void __set_fixmap(unsigned /* enum fixed_addresses */ idx,
+ {
+ 	pv_ops.mmu.set_fixmap(idx, phys, flags);
+ }
++
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++static inline void __set_vsyscall_page(phys_addr_t phys, pgprot_t flags)
++{
++	pv_ops.mmu.set_vsyscall_page(phys, flags);
++}
++#endif
+ #endif
+ 
+ #if defined(CONFIG_SMP) && defined(CONFIG_PARAVIRT_SPINLOCKS)
+diff --git a/arch/x86/include/asm/paravirt_types.h b/arch/x86/include/asm/paravirt_types.h
+index 37a8627d8277..c9e7d67f2f95 100644
+--- a/arch/x86/include/asm/paravirt_types.h
++++ b/arch/x86/include/asm/paravirt_types.h
+@@ -202,6 +202,10 @@ struct pv_mmu_ops {
+ 	   an mfn.  We can tell which is which from the index. */
+ 	void (*set_fixmap)(unsigned /* enum fixed_addresses */ idx,
+ 			   phys_addr_t phys, pgprot_t flags);
++
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++	void (*set_vsyscall_page)(phys_addr_t phys, pgprot_t flags);
++#endif
+ #endif
+ } __no_randomize_layout;
+ 
+diff --git a/arch/x86/include/asm/pgtable_64_types.h b/arch/x86/include/asm/pgtable_64_types.h
+index 7eb61ef6a185..20806ff247ef 100644
+--- a/arch/x86/include/asm/pgtable_64_types.h
++++ b/arch/x86/include/asm/pgtable_64_types.h
+@@ -168,14 +168,16 @@ extern unsigned int ptrs_per_p4d;
+ #define KMSAN_MODULES_ORIGIN_START	(KMSAN_MODULES_SHADOW_START + MODULES_LEN)
+ #endif /* CONFIG_KMSAN */
+ 
+-#define MODULES_VADDR		(__START_KERNEL_map + KERNEL_IMAGE_SIZE)
++#define RAW_MODULES_VADDR	(__START_KERNEL_map + KERNEL_IMAGE_SIZE)
++#define MODULES_VADDR		(KERNEL_MAP_BASE + KERNEL_IMAGE_SIZE)
+ /* The module sections ends with the start of the fixmap */
+ #ifndef CONFIG_DEBUG_KMAP_LOCAL_FORCE_MAP
+-# define MODULES_END		_AC(0xffffffffff000000, UL)
++# define RAW_MODULES_END       _AC(0xffffffffff000000, UL)
+ #else
+-# define MODULES_END		_AC(0xfffffffffe000000, UL)
++# define RAW_MODULES_END       _AC(0xfffffffffe000000, UL)
+ #endif
+-#define MODULES_LEN		(MODULES_END - MODULES_VADDR)
++#define MODULES_LEN		(RAW_MODULES_END - RAW_MODULES_VADDR)
++#define MODULES_END		(MODULES_VADDR + MODULES_LEN)
+ 
+ #define ESPFIX_PGD_ENTRY	_AC(-2, UL)
+ #define ESPFIX_BASE_ADDR	(ESPFIX_PGD_ENTRY << P4D_SHIFT)
+diff --git a/arch/x86/include/asm/pm-trace.h b/arch/x86/include/asm/pm-trace.h
+index bfa32aa428e5..123faf978473 100644
+--- a/arch/x86/include/asm/pm-trace.h
++++ b/arch/x86/include/asm/pm-trace.h
+@@ -8,10 +8,10 @@
+ do {								\
+ 	if (pm_trace_enabled) {					\
+ 		const void *tracedata;				\
+-		asm volatile(_ASM_MOV " $1f,%0\n"		\
++		asm volatile("lea " _ASM_RIP(1f) ", %0\n"	\
+ 			     ".section .tracedata,\"a\"\n"	\
+ 			     "1:\t.word %c1\n\t"		\
+-			     _ASM_PTR " %c2\n"			\
++			     ".long %c2 - .\n"			\
+ 			     ".previous"			\
+ 			     :"=r" (tracedata)			\
+ 			     : "i" (__LINE__), "i" (__FILE__));	\
+diff --git a/arch/x86/include/asm/setup.h b/arch/x86/include/asm/setup.h
+index 914eb32581c7..cbb00e6f60fd 100644
+--- a/arch/x86/include/asm/setup.h
++++ b/arch/x86/include/asm/setup.h
+@@ -54,6 +54,7 @@ extern unsigned long __startup_64(unsigned long p2v_offset, struct boot_params *
+ extern void startup_64_setup_gdt_idt(void);
+ extern void startup_64_load_idt(void *vc_handler);
+ extern void __pi_startup_64_load_idt(void *vc_handler);
++extern void startup_64_apply_relocations(struct boot_params *bp);
+ extern void early_setup_idt(void);
+ extern void __init do_early_exception(struct pt_regs *regs, int trapnr);
+ 
+diff --git a/arch/x86/include/asm/sync_core.h b/arch/x86/include/asm/sync_core.h
+index 96bda43538ee..547fdc690ecc 100644
+--- a/arch/x86/include/asm/sync_core.h
++++ b/arch/x86/include/asm/sync_core.h
+@@ -31,7 +31,8 @@ static __always_inline void iret_to_self(void)
+ 		"pushfq\n\t"
+ 		"mov %%cs, %0\n\t"
+ 		"pushq %q0\n\t"
+-		"pushq $1f\n\t"
++		"leaq 1f(%%rip), %q0\n\t"
++		"pushq %q0\n\t"
+ 		"iretq\n\t"
+ 		"1:"
+ 		: "=&r" (tmp), ASM_CALL_CONSTRAINT : : "cc", "memory");
+diff --git a/arch/x86/include/asm/vsyscall.h b/arch/x86/include/asm/vsyscall.h
+index 472f0263dbc6..ae706e10d77c 100644
+--- a/arch/x86/include/asm/vsyscall.h
++++ b/arch/x86/include/asm/vsyscall.h
+@@ -2,6 +2,7 @@
+ #ifndef _ASM_X86_VSYSCALL_H
+ #define _ASM_X86_VSYSCALL_H
+ 
++#include <asm/pgtable.h>
+ #include <linux/seqlock.h>
+ #include <uapi/asm/vsyscall.h>
+ #include <asm/page_types.h>
+@@ -16,6 +17,18 @@ extern void set_vsyscall_pgtable_user_bits(pgd_t *root);
+  */
+ extern bool emulate_vsyscall(unsigned long error_code,
+ 			     struct pt_regs *regs, unsigned long address);
++static inline void native_set_vsyscall_page(phys_addr_t phys, pgprot_t flags)
++{
++	pgprot_val(flags) &= __default_kernel_pte_mask;
++	set_pte_vaddr(VSYSCALL_ADDR, pfn_pte(phys >> PAGE_SHIFT, flags));
++}
++
++#ifndef CONFIG_PARAVIRT_XXL
++#define __set_vsyscall_page	native_set_vsyscall_page
++#else
++#include <asm/paravirt.h>
++#endif
++
+ #else
+ static inline void map_vsyscall(void) {}
+ static inline bool emulate_vsyscall(unsigned long error_code,
+diff --git a/arch/x86/include/uapi/asm/bootparam.h b/arch/x86/include/uapi/asm/bootparam.h
+index dafbf581c515..8ad373366f77 100644
+--- a/arch/x86/include/uapi/asm/bootparam.h
++++ b/arch/x86/include/uapi/asm/bootparam.h
+@@ -120,7 +120,7 @@ struct boot_params {
+ 	__u64  tboot_addr;				/* 0x058 */
+ 	struct ist_info ist_info;			/* 0x060 */
+ 	__u64 acpi_rsdp_addr;				/* 0x070 */
+-	__u8  _pad3[8];					/* 0x078 */
++	__u64 kaslr_va_shift;				/* 0x078 */
+ 	__u8  hd0_info[16];	/* obsolete! */		/* 0x080 */
+ 	__u8  hd1_info[16];	/* obsolete! */		/* 0x090 */
+ 	struct sys_desc_table sys_desc_table; /* obsolete! */	/* 0x0a0 */
+diff --git a/arch/x86/kernel/acpi/wakeup_64.S b/arch/x86/kernel/acpi/wakeup_64.S
+index 04f561f75e99..15233a4e1c95 100644
+--- a/arch/x86/kernel/acpi/wakeup_64.S
++++ b/arch/x86/kernel/acpi/wakeup_64.S
+@@ -14,7 +14,7 @@
+ 
+ .code64
+ 	/*
+-	 * Hooray, we are in Long 64-bit mode (but still running in low memory)
++	 * Hooray, we are in Long 64-bit mode
+ 	 */
+ SYM_FUNC_START(wakeup_long64)
+ 	ANNOTATE_NOENDBR
+@@ -41,7 +41,7 @@ SYM_FUNC_START(wakeup_long64)
+ 	movq	saved_rsi(%rip), %rsi
+ 	movq	saved_rbp(%rip), %rbp
+ 
+-	movq	saved_rip(%rip), %rax
++	leaq	.Lresume_point(%rip), %rax
+ 	ANNOTATE_RETPOLINE_SAFE
+ 	jmp	*%rax
+ SYM_FUNC_END(wakeup_long64)
+@@ -52,7 +52,7 @@ SYM_FUNC_START(do_suspend_lowlevel)
+ 	xorl	%eax, %eax
+ 	call	save_processor_state
+ 
+-	movq	$saved_context, %rax
++	leaq	saved_context(%rip), %rax
+ 	movq	%rsp, pt_regs_sp(%rax)
+ 	movq	%rbp, pt_regs_bp(%rax)
+ 	movq	%rsi, pt_regs_si(%rax)
+@@ -71,8 +71,6 @@ SYM_FUNC_START(do_suspend_lowlevel)
+ 	pushfq
+ 	popq	pt_regs_flags(%rax)
+ 
+-	movq	$.Lresume_point, saved_rip(%rip)
+-
+ 	movq	%rsp, saved_rsp(%rip)
+ 	movq	%rbp, saved_rbp(%rip)
+ 	movq	%rbx, saved_rbx(%rip)
+@@ -90,7 +88,7 @@ SYM_FUNC_START(do_suspend_lowlevel)
+ .Lresume_point:
+ 	ANNOTATE_NOENDBR
+ 	/* We don't restore %rax, it must be 0 anyway */
+-	movq	$saved_context, %rax
++	leaq	saved_context(%rip), %rax
+ 	movq	saved_context_cr4(%rax), %rbx
+ 	movq	%rbx, %cr4
+ 	movq	saved_context_cr3(%rax), %rbx
+@@ -139,7 +137,6 @@ saved_rsi:		.quad	0
+ saved_rdi:		.quad	0
+ saved_rbx:		.quad	0
+ 
+-saved_rip:		.quad	0
+ saved_rsp:		.quad	0
+ 
+ SYM_DATA(saved_magic,	.quad	0)
+diff --git a/arch/x86/kernel/ftrace.c b/arch/x86/kernel/ftrace.c
+index 41d6807cec41..0a71b30d550e 100644
+--- a/arch/x86/kernel/ftrace.c
++++ b/arch/x86/kernel/ftrace.c
+@@ -125,6 +125,54 @@ ftrace_modify_code_direct(unsigned long ip, const char *old_code,
+ 	return 0;
+ }
+ 
++/* Bytes before call GOT offset */
++static const unsigned char got_call_preinsn[] = { 0xff, 0x15 };
++
++static int __ref
++ftrace_modify_initial_code(struct module *mod, unsigned long ip, unsigned const char *old_code,
++			   unsigned const char *new_code)
++{
++	unsigned char replaced[MCOUNT_INSN_SIZE + 1];
++
++	/*
++	 * When PIE is enabled, GCC versions before 14.0 generate a 6-byte GOT
++	 * indirect call for ftrace. The linker can relax this to a 5-byte
++	 * direct call followed by a 1-byte nop, which is compatible with the
++	 * default nop patching. However, it cannot be relaxed for modules, so
++	 * we need to patch it as a 5-byte nop followed by a 1-byte nop to
++	 * preserve the original 5-byte format.
++	 */
++	if (!IS_ENABLED(CONFIG_CC_HAS_INDIRECT_FTRACE_CALL) || !mod)
++		return ftrace_modify_code_direct(ip, old_code, new_code);
++
++	ftrace_expected = old_code;
++
++	/* Ensure the instructions point to a call to the GOT */
++	if (copy_from_kernel_nofault(replaced, (void *)ip, sizeof(replaced))) {
++		WARN_ONCE(1, "invalid function");
++		return -EFAULT;
++	}
++
++	if (memcmp(replaced, got_call_preinsn, sizeof(got_call_preinsn))) {
++		WARN_ONCE(1, "invalid function call");
++		return -EINVAL;
++	}
++
++	/*
++	 * Build a nop slide with a 5-byte nop and 1-byte nop to keep the ftrace
++	 * hooking algorithm working with the expected 5 bytes instruction.
++	 */
++	memset(replaced, x86_nops[1][0], sizeof(replaced));
++	memcpy(replaced, new_code, MCOUNT_INSN_SIZE);
++
++	/* replace the text with the new text */
++	if (ftrace_poke_late)
++		smp_text_poke_batch_add((void *)ip, replaced, MCOUNT_INSN_SIZE + 1, NULL);
++	else
++		text_poke_early((void *)ip, replaced, MCOUNT_INSN_SIZE + 1);
++	return 0;
++}
++
+ int ftrace_make_nop(struct module *mod, struct dyn_ftrace *rec, unsigned long addr)
+ {
+ 	unsigned long ip = rec->ip;
+@@ -142,7 +190,7 @@ int ftrace_make_nop(struct module *mod, struct dyn_ftrace *rec, unsigned long ad
+ 	 * just modify the code directly.
+ 	 */
+ 	if (addr == MCOUNT_ADDR)
+-		return ftrace_modify_code_direct(ip, old, new);
++		return ftrace_modify_initial_code(mod, ip, old, new);
+ 
+ 	/*
+ 	 * x86 overrides ftrace_replace_code -- this function will never be used
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index fd28b53dbac5..2921ac842e24 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -18,6 +18,7 @@
+ #include <linux/io.h>
+ #include <linux/memblock.h>
+ #include <linux/cc_platform.h>
++#include <linux/elf.h>
+ #include <linux/pgtable.h>
+ 
+ #include <asm/asm.h>
+@@ -67,10 +68,18 @@ EXPORT_SYMBOL(vmalloc_base);
+ unsigned long vmemmap_base __ro_after_init = __VMEMMAP_BASE_L4;
+ EXPORT_SYMBOL(vmemmap_base);
+ 
++#ifdef CONFIG_X86_PIE
++unsigned long kernel_map_base __ro_after_init = __START_KERNEL_map;
++EXPORT_SYMBOL(kernel_map_base);
++SYM_PIC_ALIAS(kernel_map_base);
++#endif
++
+ /* Wipe all early page tables except for the kernel symbol map */
+ static void __init reset_early_page_tables(void)
+ {
+-	memset(early_top_pgt, 0, sizeof(pgd_t)*(PTRS_PER_PGD-1));
++	int k_index = pgd_index((unsigned long)_text);
++
++	memset(early_top_pgt, 0, sizeof(pgd_t) * k_index);
+ 	next_early_pgt = 0;
+ 	write_cr3(__sme_pa_nodebug(early_top_pgt));
+ }
+@@ -100,7 +109,7 @@ bool __init __early_make_pgtable(unsigned long address, pmdval_t pmd)
+ 	if (!pgtable_l5_enabled())
+ 		p4d_p = pgd_p;
+ 	else if (pgd)
+-		p4d_p = (p4dval_t *)((pgd & PTE_PFN_MASK) + __START_KERNEL_map - phys_base);
++		p4d_p = (p4dval_t *)((pgd & PTE_PFN_MASK) + KERNEL_MAP_BASE - phys_base);
+ 	else {
+ 		if (next_early_pgt >= EARLY_DYNAMIC_PAGE_TABLES) {
+ 			reset_early_page_tables();
+@@ -109,13 +118,13 @@ bool __init __early_make_pgtable(unsigned long address, pmdval_t pmd)
+ 
+ 		p4d_p = (p4dval_t *)early_dynamic_pgts[next_early_pgt++];
+ 		memset(p4d_p, 0, sizeof(*p4d_p) * PTRS_PER_P4D);
+-		*pgd_p = (pgdval_t)p4d_p - __START_KERNEL_map + phys_base + _KERNPG_TABLE;
++		*pgd_p = (pgdval_t)p4d_p - KERNEL_MAP_BASE + phys_base + _KERNPG_TABLE;
+ 	}
+ 	p4d_p += p4d_index(address);
+ 	p4d = *p4d_p;
+ 
+ 	if (p4d)
+-		pud_p = (pudval_t *)((p4d & PTE_PFN_MASK) + __START_KERNEL_map - phys_base);
++		pud_p = (pudval_t *)((p4d & PTE_PFN_MASK) + KERNEL_MAP_BASE - phys_base);
+ 	else {
+ 		if (next_early_pgt >= EARLY_DYNAMIC_PAGE_TABLES) {
+ 			reset_early_page_tables();
+@@ -124,13 +133,13 @@ bool __init __early_make_pgtable(unsigned long address, pmdval_t pmd)
+ 
+ 		pud_p = (pudval_t *)early_dynamic_pgts[next_early_pgt++];
+ 		memset(pud_p, 0, sizeof(*pud_p) * PTRS_PER_PUD);
+-		*p4d_p = (p4dval_t)pud_p - __START_KERNEL_map + phys_base + _KERNPG_TABLE;
++		*p4d_p = (p4dval_t)pud_p - KERNEL_MAP_BASE + phys_base + _KERNPG_TABLE;
+ 	}
+ 	pud_p += pud_index(address);
+ 	pud = *pud_p;
+ 
+ 	if (pud)
+-		pmd_p = (pmdval_t *)((pud & PTE_PFN_MASK) + __START_KERNEL_map - phys_base);
++		pmd_p = (pmdval_t *)((pud & PTE_PFN_MASK) + KERNEL_MAP_BASE - phys_base);
+ 	else {
+ 		if (next_early_pgt >= EARLY_DYNAMIC_PAGE_TABLES) {
+ 			reset_early_page_tables();
+@@ -139,7 +148,7 @@ bool __init __early_make_pgtable(unsigned long address, pmdval_t pmd)
+ 
+ 		pmd_p = (pmdval_t *)early_dynamic_pgts[next_early_pgt++];
+ 		memset(pmd_p, 0, sizeof(*pmd_p) * PTRS_PER_PMD);
+-		*pud_p = (pudval_t)pmd_p - __START_KERNEL_map + phys_base + _KERNPG_TABLE;
++		*pud_p = (pudval_t)pmd_p - KERNEL_MAP_BASE + phys_base + _KERNPG_TABLE;
+ 	}
+ 	pmd_p[pmd_index(address)] = pmd;
+ 
+@@ -221,6 +230,9 @@ static void __init copy_bootdata(char *real_mode_data)
+ 
+ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode_data)
+ {
++	int k_index = pgd_index((unsigned long)_text);
++
++#ifndef CONFIG_X86_PIE
+ 	/*
+ 	 * Build-time sanity checks on the kernel image and module
+ 	 * area mappings. (these are purely build-time and produce no code)
+@@ -233,7 +245,7 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 	BUILD_BUG_ON(!(MODULES_VADDR > __START_KERNEL));
+ 	MAYBE_BUILD_BUG_ON(!(((MODULES_END - 1) & PGDIR_MASK) ==
+ 				(__START_KERNEL & PGDIR_MASK)));
+-	BUILD_BUG_ON(__fix_to_virt(__end_of_fixed_addresses) <= MODULES_END);
++#endif
+ 
+ 	cr4_init_shadow();
+ 
+@@ -286,7 +298,7 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 	load_ucode_bsp();
+ 
+ 	/* set init_top_pgt kernel high mapping*/
+-	init_top_pgt[511] = early_top_pgt[511];
++	init_top_pgt[k_index] = early_top_pgt[k_index];
+ 
+ 	x86_64_start_reservations(real_mode_data);
+ }
+@@ -321,3 +333,38 @@ void early_setup_idt(void)
+ 
+ 	__pi_startup_64_load_idt(handler);
+ }
++
++#ifdef CONFIG_X86_PIE
++void __head startup_64_apply_relocations(struct boot_params *bp)
++{
++	extern const Elf64_Rela __rela_start[], __rela_end[];
++	extern const u64 __relr_start[], __relr_end[];
++	u64 va_offset = (u64)RIP_REL_REF(_text) - __START_KERNEL;
++	u64 va_shift = bp->kaslr_va_shift;
++	u64 *place = NULL;
++
++	if (!va_shift)
++		return;
++
++	for (const Elf64_Rela *r = __rela_start; r < __rela_end; r++) {
++		if (ELF64_R_TYPE(r->r_info) != R_X86_64_RELATIVE)
++			continue;
++
++		place = (u64 *)(r->r_offset + va_offset);
++		*place += va_shift;
++	}
++
++	for (const u64 *rel = __relr_start; rel < __relr_end; rel++) {
++		if ((*rel & 1) == 0) {
++			place = (u64 *)(*rel + va_offset);
++			*place++ += va_shift;
++			continue;
++		}
++
++		for (u64 *p = place, r = *rel >> 1; r; p++, r >>= 1)
++			if (r & 1)
++				*p += va_shift;
++		place += 63;
++	}
++}
++#endif
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 21816b48537c..6fe19bc68e9b 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -71,6 +71,11 @@ SYM_CODE_START_NOALIGN(startup_64)
+ 	xorl	%edx, %edx
+ 	wrmsr
+ 
++#ifdef CONFIG_X86_PIE
++	movq	%r15, %rdi
++	call	startup_64_apply_relocations
++#endif
++
+ 	call	__pi_startup_64_setup_gdt_idt
+ 
+ 	/* Now switch to __KERNEL_CS so IRET works reliably */
+@@ -140,7 +145,7 @@ SYM_CODE_START_NOALIGN(startup_64)
+ 	jmp	*.Lcommon_startup_64(%rip)
+ SYM_CODE_END(startup_64)
+ 
+-	__INITRODATA
++	__INITDATA
+ SYM_DATA_LOCAL(.Lcommon_startup_64, .quad common_startup_64)
+ 
+ 	.text
+@@ -179,8 +184,13 @@ SYM_INNER_LABEL(secondary_startup_64_no_verify, SYM_L_GLOBAL)
+ 	xorl	%r15d, %r15d
+ 
+ 	/* Derive the runtime physical address of init_top_pgt[] */
+-	movq	phys_base(%rip), %rax
+-	addq	$(init_top_pgt - __START_KERNEL_map), %rax
++	leaq	init_top_pgt(%rip), %rax
++#ifdef CONFIG_X86_PIE
++	subq	kernel_map_base(%rip), %rax
++#else
++	subq	$__START_KERNEL_map, %rax
++#endif
++	addq	phys_base(%rip), %rax
+ 
+ 	/*
+ 	 * Retrieve the modifier (SME encryption mask if SME is active) to be
+@@ -311,7 +321,8 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 
+ .Lsetup_cpu:
+ 	/* Get the per cpu offset for the given CPU# which is in ECX */
+-	movq	__per_cpu_offset(,%rcx,8), %rdx
++	leaq	__per_cpu_offset(%rip), %rdx
++	movq	(%rdx,%rcx,8), %rdx
+ #else
+ 	xorl	%edx, %edx /* zero-extended to clear all of RDX */
+ #endif /* CONFIG_SMP */
+@@ -322,7 +333,8 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 	 *
+ 	 * RDX contains the per-cpu offset
+ 	 */
+-	movq	current_task(%rdx), %rax
++	leaq	current_task(%rip), %rax
++	movq	(%rax,%rdx), %rax
+ 	movq	TASK_threadsp(%rax), %rsp
+ 
+ 	/*
+@@ -343,7 +355,8 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 	 */
+ 	subq	$16, %rsp
+ 	movw	$(GDT_SIZE-1), (%rsp)
+-	leaq	gdt_page(%rdx), %rax
++	leaq	gdt_page(%rip), %rax
++	addq	%rdx, %rax
+ 	movq	%rax, 2(%rsp)
+ 	lgdt	(%rsp)
+ 	addq	$16, %rsp
+@@ -682,15 +695,15 @@ SYM_DATA_END(level2_kernel_pgt)
+ SYM_PIC_ALIAS(level2_kernel_pgt)
+ 
+ SYM_DATA_START_PAGE_ALIGNED(level2_fixmap_pgt)
+-	.fill	(512 - 4 - FIXMAP_PMD_NUM),8,0
++	.fill	(512 - 5 - FIXMAP_PMD_NUM),8,0
+ 	pgtno = 0
+ 	.rept (FIXMAP_PMD_NUM)
+ 	.quad level1_fixmap_pgt + (pgtno << PAGE_SHIFT) - __START_KERNEL_map \
+ 		+ _PAGE_TABLE_NOENC;
+ 	pgtno = pgtno + 1
+ 	.endr
+-	/* 6 MB reserved space + a 2MB hole */
+-	.fill	4,8,0
++	/* 2MB (with 4KB vsyscall page inside) + 6 MB reserved space + a 2MB hole */
++	.fill	5,8,0
+ SYM_DATA_END(level2_fixmap_pgt)
+ SYM_PIC_ALIAS(level2_fixmap_pgt)
+ 
+diff --git a/arch/x86/kernel/kvm.c b/arch/x86/kernel/kvm.c
+index 38c7509e16de..3bbddc4b2d8a 100644
+--- a/arch/x86/kernel/kvm.c
++++ b/arch/x86/kernel/kvm.c
+@@ -831,10 +831,19 @@ extern bool __raw_callee_save___kvm_vcpu_is_preempted(long);
+  * Hand-optimize version for x86-64 to avoid 8 64-bit register saving and
+  * restoring to/from the stack.
+  */
++#ifdef CONFIG_X86_PIE
++#define PV_VCPU_PREEMPTED_ASM						\
++ "leaq   __per_cpu_offset(%rip), %rax				\n\t"	\
++ "movq   (%rax,%rdi,8), %rax					\n\t"	\
++ "addq   steal_time@GOTPCREL(%rip), %rax			\n\t"	\
++ "cmpb   $0, " __stringify(KVM_STEAL_TIME_preempted) "(%rax)	\n\t"	\
++ "setne  %al\n\t"
++#else
+ #define PV_VCPU_PREEMPTED_ASM						     \
+  "movq   __per_cpu_offset(,%rdi,8), %rax\n\t"				     \
+  "cmpb   $0, " __stringify(KVM_STEAL_TIME_preempted) "+steal_time(%rax)\n\t" \
+  "setne  %al\n\t"
++#endif
+ 
+ DEFINE_ASM_FUNC(__raw_callee_save___kvm_vcpu_is_preempted,
+ 		PV_VCPU_PREEMPTED_ASM, .text);
+diff --git a/arch/x86/kernel/module.c b/arch/x86/kernel/module.c
+index 0ffbae902e2f..a4fc78500993 100644
+--- a/arch/x86/kernel/module.c
++++ b/arch/x86/kernel/module.c
+@@ -20,6 +20,7 @@
+ #include <linux/random.h>
+ #include <linux/memory.h>
+ #include <linux/stackprotector.h>
++#include <linux/sort.h>
+ 
+ #include <asm/text-patching.h>
+ #include <asm/page.h>
+@@ -37,6 +38,124 @@ do {							\
+ } while (0)
+ #endif
+ 
++#ifdef CONFIG_X86_PIE
++static u64 module_emit_got_entry(struct module *mod, Elf_Shdr *sechdrs, u64 val)
++{
++	struct mod_section *got_sec = &mod->arch.got;
++	unsigned int i = got_sec->num_entries;
++	u64 *got = (u64 *)sechdrs[got_sec->shndx].sh_addr;
++
++	/*
++	 * Check if the entry we just created is a duplicate. Given that the
++	 * relocations are sorted, this will be the last entry we allocated.
++	 * (if one exists).
++	 */
++	if (i > 0 && val == got[i - 1])
++		return (u64)&got[i - 1];
++
++	got[i] = val;
++	got_sec->num_entries++;
++	if (WARN_ON(got_sec->num_entries > got_sec->max_entries))
++		return 0;
++
++	return (u64)&got[i];
++}
++
++#define cmp_3way(a, b)	((a) < (b) ? -1 : (a) > (b))
++
++static int cmp_rela(const void *a, const void *b)
++{
++	const Elf64_Rela *x = a, *y = b;
++	int i;
++
++	/* sort by type, symbol index and addend */
++	i = cmp_3way(ELF64_R_TYPE(x->r_info), ELF64_R_TYPE(y->r_info));
++	if (i == 0)
++		i = cmp_3way(ELF64_R_SYM(x->r_info), ELF64_R_SYM(y->r_info));
++	if (i == 0)
++		i = cmp_3way(x->r_addend, y->r_addend);
++	return i;
++}
++
++static bool duplicate_rel(const Elf64_Rela *rela, unsigned int num)
++{
++	/*
++	 * Entries are sorted by type, symbol index and addend. That means
++	 * that, if a duplicate entry exists, it must be in the preceding
++	 * slot.
++	 */
++	return num > 0 && cmp_rela(rela + num, rela + num - 1) == 0;
++}
++
++static unsigned int count_gots(Elf64_Rela *rela, unsigned int num)
++{
++	unsigned int i, ret = 0;
++
++	for (i = 0; i < num; i++) {
++		switch (ELF64_R_TYPE(rela[i].r_info)) {
++		case R_X86_64_GOTPCREL:
++		case R_X86_64_GOTPCRELX:
++		case R_X86_64_REX_GOTPCRELX:
++			if (!duplicate_rel(rela, i))
++				ret++;
++			break;
++		}
++	}
++
++	return ret;
++}
++
++int module_frob_arch_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs,
++			      char *secstrings, struct module *mod)
++{
++	unsigned int i, gots = 0;
++	Elf64_Sym *syms = NULL;
++	Elf_Shdr *got_sec;
++
++	/*
++	 * Find the empty .got section so we can expand it to store the GOT
++	 * entries. Record the symtab address as well.
++	 */
++	for (i = 0; i < ehdr->e_shnum; i++) {
++		if (!strcmp(secstrings + sechdrs[i].sh_name, ".got"))
++			mod->arch.got.shndx = i;
++		else if (sechdrs[i].sh_type == SHT_SYMTAB)
++			syms = (Elf64_Sym *)sechdrs[i].sh_addr;
++	}
++
++	if (!mod->arch.got.shndx) {
++		pr_err("%s: module GOT section(s) missing\n", mod->name);
++		return -ENOEXEC;
++	}
++	if (!syms) {
++		pr_err("%s: module symtab section missing\n", mod->name);
++		return -ENOEXEC;
++	}
++
++	for (i = 0; i < ehdr->e_shnum; i++) {
++		Elf64_Rela *rela = (void *)ehdr + sechdrs[i].sh_offset;
++		unsigned int num = sechdrs[i].sh_size / sizeof(Elf64_Rela);
++
++		if (sechdrs[i].sh_type != SHT_RELA)
++			continue;
++
++		sort(rela, num, sizeof(Elf64_Rela), cmp_rela, NULL);
++
++		gots += count_gots(rela, num);
++	}
++
++	got_sec = sechdrs + mod->arch.got.shndx;
++	got_sec->sh_type = SHT_NOBITS;
++	got_sec->sh_flags = SHF_ALLOC;
++	got_sec->sh_addralign = L1_CACHE_BYTES;
++	got_sec->sh_size = (gots + 1) * sizeof(u64);
++	mod->arch.got.num_entries = 0;
++	mod->arch.got.max_entries = gots;
++
++	return 0;
++}
++#endif
++
+ #ifdef CONFIG_X86_32
+ int apply_relocate(Elf32_Shdr *sechdrs,
+ 		   const char *strtab,
+@@ -121,6 +240,7 @@ static int __write_relocate_add(Elf64_Shdr *sechdrs,
+ 		case R_X86_64_64:
+ 			size = 8;
+ 			break;
++#ifndef CONFIG_X86_PIE
+ 		case R_X86_64_32:
+ 			if (val != *(u32 *)&val)
+ 				goto overflow;
+@@ -144,6 +264,16 @@ static int __write_relocate_add(Elf64_Shdr *sechdrs,
+ 			val = (u64)&addr + rel[i].r_addend;
+ 			fallthrough;
+ 		}
++#endif
++#else
++		case R_X86_64_GOTPCREL:
++		case R_X86_64_GOTPCRELX:
++		case R_X86_64_REX_GOTPCRELX:
++			val = module_emit_got_entry(me, sechdrs, sym->st_value);
++			if (!val)
++				return -ENOEXEC;
++			val += rel[i].r_addend;
++			fallthrough;
+ #endif
+ 		case R_X86_64_PC32:
+ 		case R_X86_64_PLT32:
+@@ -178,12 +308,14 @@ static int __write_relocate_add(Elf64_Shdr *sechdrs,
+ 	}
+ 	return 0;
+ 
++#ifndef CONFIG_X86_PIE
+ overflow:
+ 	pr_err("overflow in relocation type %d val %Lx\n",
+ 	       (int)ELF64_R_TYPE(rel[i].r_info), val);
+ 	pr_err("`%s' likely not compiled with -mcmodel=kernel\n",
+ 	       me->name);
+ 	return -ENOEXEC;
++#endif
+ }
+ 
+ static int write_relocate_add(Elf64_Shdr *sechdrs,
+diff --git a/arch/x86/kernel/paravirt.c b/arch/x86/kernel/paravirt.c
+index ab3e172dcc69..29eb34fe248d 100644
+--- a/arch/x86/kernel/paravirt.c
++++ b/arch/x86/kernel/paravirt.c
+@@ -34,6 +34,7 @@
+ #include <asm/io_bitmap.h>
+ #include <asm/gsseg.h>
+ #include <asm/msr.h>
++#include <asm/vsyscall.h>
+ 
+ /* stub always returning 0. */
+ DEFINE_ASM_FUNC(paravirt_ret0, "xor %eax,%eax", .entry.text);
+@@ -231,6 +232,9 @@ struct paravirt_patch_template pv_ops = {
+ 	},
+ 
+ 	.mmu.set_fixmap		= native_set_fixmap,
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++	.mmu.set_vsyscall_page	= native_set_vsyscall_page,
++#endif
+ #endif /* CONFIG_PARAVIRT_XXL */
+ 
+ #if defined(CONFIG_PARAVIRT_SPINLOCKS)
+diff --git a/arch/x86/kernel/rethook.c b/arch/x86/kernel/rethook.c
+index 8a1c0111ae79..407a95fd6308 100644
+--- a/arch/x86/kernel/rethook.c
++++ b/arch/x86/kernel/rethook.c
+@@ -27,7 +27,11 @@ asm(
+ #ifdef CONFIG_X86_64
+ 	ANNOTATE_NOENDBR	/* This is only jumped from ret instruction */
+ 	/* Push a fake return address to tell the unwinder it's a rethook. */
++#ifdef CONFIG_X86_PIE
++	"	pushq arch_rethook_trampoline@GOTPCREL(%rip)\n"
++#else
+ 	"	pushq $arch_rethook_trampoline\n"
++#endif
+ 	UNWIND_HINT_FUNC
+ 	"       pushq $" __stringify(__KERNEL_DS) "\n"
+ 	/* Save the 'sp - 16', this will be fixed later. */
+diff --git a/arch/x86/kernel/setup.c b/arch/x86/kernel/setup.c
+index 383d4a4784f5..2bafca83a7af 100644
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -834,11 +834,17 @@ static int
+ dump_kernel_offset(struct notifier_block *self, unsigned long v, void *p)
+ {
+ 	if (kaslr_enabled()) {
++#ifdef CONFIG_X86_PIE
++		pr_emerg("Kernel Offset: 0x%lx from 0x%lx\n",
++			kaslr_offset(),
++			__START_KERNEL);
++#else
+ 		pr_emerg("Kernel Offset: 0x%lx from 0x%lx (relocation range: 0x%lx-0x%lx)\n",
+ 			 kaslr_offset(),
+ 			 __START_KERNEL,
+ 			 __START_KERNEL_map,
+ 			 MODULES_VADDR-1);
++#endif
+ 	} else {
+ 		pr_emerg("Kernel Offset: disabled\n");
+ 	}
+diff --git a/arch/x86/kernel/vmlinux.lds.S b/arch/x86/kernel/vmlinux.lds.S
+index 4ed82b1fe173..5a66878bcef5 100644
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -21,6 +21,13 @@
+ #define EMITS_PT_NOTE
+ #define RO_EXCEPTION_TABLE_ALIGN	16
+ 
++#ifdef CONFIG_X86_PIE
++#define RO_GOT				\
++	.got : AT(ADDR(.got) - LOAD_OFFSET) {	\
++		*(.got) *(.igot.*)		\
++	}
++#endif
++
+ #include <asm-generic/vmlinux.lds.h>
+ #include <asm/asm-offsets.h>
+ #include <asm/thread_info.h>
+@@ -213,6 +220,20 @@ SECTIONS
+ 
+ 	INIT_TEXT_SECTION(PAGE_SIZE)
+ 
++#ifdef CONFIG_X86_PIE
++	.init.rela : {
++		__rela_start = .;
++		*(.rela.*) *(.rela_*)
++		__rela_end = .;
++	}
++
++	.init.relr : {
++		__relr_start = .;
++		*(.relr.dyn)
++		__relr_end = .;
++	}
++#endif
++
+ 	/*
+ 	 * Section for code used exclusively before alternatives are run. All
+ 	 * references to such code must be patched out by alternatives, normally
+@@ -429,6 +450,13 @@ SECTIONS
+ 
+ 	DISCARDS
+ 
++#ifdef CONFIG_X86_PIE
++	/DISCARD/ : {
++		*(.dynsym .gnu.hash .hash .dynamic .dynstr)
++		*(.interp .dynbss .eh_frame .sframe)
++	}
++#endif
++
+ 	/*
+ 	 * Make sure that the .got.plt is either completely empty or it
+ 	 * contains only the lazy dispatch entries.
+@@ -442,6 +470,7 @@ SECTIONS
+ #endif
+ 	       "Unexpected GOT/PLT entries detected!")
+ 
++#ifndef CONFIG_X86_PIE
+ 	/*
+ 	 * Sections that should stay zero sized, which is safer to
+ 	 * explicitly check instead of blindly discarding.
+@@ -451,11 +480,6 @@ SECTIONS
+ 	}
+ 	ASSERT(SIZEOF(.got) == 0, "Unexpected GOT entries detected!")
+ 
+-	.plt : {
+-		*(.plt) *(.plt.*) *(.iplt)
+-	}
+-	ASSERT(SIZEOF(.plt) == 0, "Unexpected run-time procedure linkages detected!")
+-
+ 	.rel.dyn : {
+ 		*(.rel.*) *(.rel_*)
+ 	}
+@@ -465,6 +489,13 @@ SECTIONS
+ 		*(.rela.*) *(.rela_*)
+ 	}
+ 	ASSERT(SIZEOF(.rela.dyn) == 0, "Unexpected run-time relocations (.rela) detected!")
++#endif
++
++	.plt : {
++		*(.plt) *(.plt.*) *(.iplt)
++	}
++	ASSERT(SIZEOF(.plt) == 0, "Unexpected run-time procedure linkages detected!")
++
+ }
+ 
+ /*
+diff --git a/arch/x86/mm/dump_pagetables.c b/arch/x86/mm/dump_pagetables.c
+index a4700ef6eb64..1efa4a6db1c0 100644
+--- a/arch/x86/mm/dump_pagetables.c
++++ b/arch/x86/mm/dump_pagetables.c
+@@ -17,6 +17,7 @@
+ #include <linux/highmem.h>
+ #include <linux/pci.h>
+ #include <linux/ptdump.h>
++#include <linux/sort.h>
+ 
+ #include <asm/e820/types.h>
+ 
+@@ -101,10 +102,10 @@ static struct addr_marker address_markers[] = {
+ #ifdef CONFIG_EFI
+ 	[EFI_END_NR]		= { EFI_VA_END,		"EFI Runtime Services" },
+ #endif
+-	[HIGH_KERNEL_NR]	= { __START_KERNEL_map,	"High Kernel Mapping" },
+-	[MODULES_VADDR_NR]	= { MODULES_VADDR,	"Modules" },
+-	[MODULES_END_NR]	= { MODULES_END,	"End Modules" },
+-	[FIXADDR_START_NR]	= { FIXADDR_START,	"Fixmap Area" },
++	[HIGH_KERNEL_NR]	= { 0UL,		"High Kernel Mapping" },
++	[MODULES_VADDR_NR]	= { 0UL,		"Modules" },
++	[MODULES_END_NR]	= { 0UL,		"End Modules" },
++	[FIXADDR_START_NR]	= { 0UL,		"Fixmap Area" },
+ 	[END_OF_SPACE_NR]	= { -1,			NULL }
+ };
+ 
+@@ -511,6 +512,27 @@ bool ptdump_walk_pgd_level_checkwx(void)
+ 	return ptdump_walk_pgd_level_core(NULL, &init_mm, INIT_PGD, true, false);
+ }
+ 
++#ifdef CONFIG_X86_PIE
++static int __init address_markers_sort_cmp(const void *pa, const void *pb)
++{
++	struct addr_marker *a = (struct addr_marker *)pa;
++	struct addr_marker *b = (struct addr_marker *)pb;
++
++	return (a->start_address > b->start_address) -
++	       (a->start_address < b->start_address);
++}
++
++static void __init address_markers_sort(void)
++{
++	sort(&address_markers[0], ARRAY_SIZE(address_markers), sizeof(address_markers[0]),
++	     address_markers_sort_cmp, NULL);
++}
++#else
++static void __init address_markers_sort(void)
++{
++}
++#endif
++
+ static int __init pt_dump_init(void)
+ {
+ 	/*
+@@ -528,6 +550,10 @@ static int __init pt_dump_init(void)
+ 	address_markers[KASAN_SHADOW_START_NR].start_address = KASAN_SHADOW_START;
+ 	address_markers[KASAN_SHADOW_END_NR].start_address = KASAN_SHADOW_END;
+ #endif
++	address_markers[HIGH_KERNEL_NR].start_address = KERNEL_MAP_BASE;
++	address_markers[MODULES_VADDR_NR].start_address = MODULES_VADDR;
++	address_markers[MODULES_END_NR].start_address = MODULES_END;
++	address_markers[FIXADDR_START_NR].start_address = FIXADDR_START;
+ #endif
+ #ifdef CONFIG_X86_32
+ 	address_markers[VMALLOC_START_NR].start_address = VMALLOC_START;
+@@ -541,6 +567,8 @@ static int __init pt_dump_init(void)
+ 	address_markers[LDT_NR].start_address = LDT_BASE_ADDR;
+ # endif
+ #endif
++	address_markers_sort();
++
+ 	return 0;
+ }
+ __initcall(pt_dump_init);
+diff --git a/arch/x86/mm/fault.c b/arch/x86/mm/fault.c
+index b33a52a3c515..dd9c04d5505c 100644
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -22,7 +22,6 @@
+ 
+ #include <asm/cpufeature.h>		/* boot_cpu_has, ...		*/
+ #include <asm/traps.h>			/* dotraplinkage, ...		*/
+-#include <asm/fixmap.h>			/* VSYSCALL_ADDR		*/
+ #include <asm/vsyscall.h>		/* emulate_vsyscall		*/
+ #include <asm/vm86.h>			/* struct vm86			*/
+ #include <asm/mmu_context.h>		/* vma_pkey()			*/
+diff --git a/arch/x86/mm/init_64.c b/arch/x86/mm/init_64.c
+index 74eda988e0b0..31005501d14a 100644
+--- a/arch/x86/mm/init_64.c
++++ b/arch/x86/mm/init_64.c
+@@ -40,7 +40,7 @@
+ #include <linux/uaccess.h>
+ #include <asm/pgalloc.h>
+ #include <asm/dma.h>
+-#include <asm/fixmap.h>
++#include <asm/vsyscall.h>
+ #include <asm/e820/api.h>
+ #include <asm/apic.h>
+ #include <asm/tlb.h>
+@@ -431,7 +431,7 @@ void __init init_extra_mapping_uc(unsigned long phys, unsigned long size)
+ /*
+  * The head.S code sets up the kernel high mapping:
+  *
+- *   from __START_KERNEL_map to __START_KERNEL_map + size (== _end-_text)
++ *   from KERNEL_MAP_BASE to KERNEL_MAP_BASE + size (== _end-_text)
+  *
+  * phys_base holds the negative offset to the kernel, which is added
+  * to the compile time generated pmds. This results in invalid pmds up
+@@ -443,8 +443,8 @@ void __init init_extra_mapping_uc(unsigned long phys, unsigned long size)
+  */
+ void __init cleanup_highmap(void)
+ {
+-	unsigned long vaddr = __START_KERNEL_map;
+-	unsigned long vaddr_end = __START_KERNEL_map + KERNEL_IMAGE_SIZE;
++	unsigned long vaddr = KERNEL_MAP_BASE;
++	unsigned long vaddr_end = KERNEL_MAP_BASE + KERNEL_IMAGE_SIZE;
+ 	unsigned long end = roundup((unsigned long)_brk_end, PMD_SIZE) - 1;
+ 	pmd_t *pmd = level2_kernel_pgt;
+ 
+@@ -454,7 +454,7 @@ void __init cleanup_highmap(void)
+ 	 *	arch/x86/xen/mmu.c:xen_setup_kernel_pagetable().
+ 	 */
+ 	if (max_pfn_mapped)
+-		vaddr_end = __START_KERNEL_map + (max_pfn_mapped << PAGE_SHIFT);
++		vaddr_end = KERNEL_MAP_BASE + (max_pfn_mapped << PAGE_SHIFT);
+ 
+ 	for (; vaddr + PMD_SIZE - 1 < vaddr_end; pmd++, vaddr += PMD_SIZE) {
+ 		if (pmd_none(*pmd))
+diff --git a/arch/x86/mm/ioremap.c b/arch/x86/mm/ioremap.c
+index 12c8180ca1ba..8b88777b1796 100644
+--- a/arch/x86/mm/ioremap.c
++++ b/arch/x86/mm/ioremap.c
+@@ -850,10 +850,9 @@ void __init early_ioremap_init(void)
+ 	pmd_t *pmd;
+ 
+ #ifdef CONFIG_X86_64
+-	BUILD_BUG_ON((fix_to_virt(0) + PAGE_SIZE) & ((1 << PMD_SHIFT) - 1));
+-#else
+-	WARN_ON((fix_to_virt(0) + PAGE_SIZE) & ((1 << PMD_SHIFT) - 1));
++	BUG_ON(__fix_to_virt(__end_of_fixed_addresses) <= MODULES_END);
+ #endif
++	WARN_ON((fix_to_virt(0) + PAGE_SIZE) & ((1 << PMD_SHIFT) - 1));
+ 
+ 	early_ioremap_setup();
+ 
+diff --git a/arch/x86/mm/kasan_init_64.c b/arch/x86/mm/kasan_init_64.c
+index 998b6010d6d3..f08155b418f1 100644
+--- a/arch/x86/mm/kasan_init_64.c
++++ b/arch/x86/mm/kasan_init_64.c
+@@ -196,7 +196,7 @@ static inline p4d_t *early_p4d_offset(pgd_t *pgd, unsigned long addr)
+ 		return (p4d_t *)pgd;
+ 
+ 	p4d = pgd_val(*pgd) & PTE_PFN_MASK;
+-	p4d += __START_KERNEL_map - phys_base;
++	p4d += KERNEL_MAP_BASE - phys_base;
+ 	return (p4d_t *)p4d + p4d_index(addr);
+ }
+ 
+@@ -419,7 +419,7 @@ void __init kasan_init(void)
+ 			      shadow_cea_per_cpu_begin, 0);
+ 
+ 	kasan_populate_early_shadow((void *)shadow_cea_end,
+-			kasan_mem_to_shadow((void *)__START_KERNEL_map));
++			kasan_mem_to_shadow((void *)KERNEL_MAP_BASE));
+ 
+ 	kasan_populate_shadow((unsigned long)kasan_mem_to_shadow(_stext),
+ 			      (unsigned long)kasan_mem_to_shadow(_end),
+diff --git a/arch/x86/mm/pat/set_memory.c b/arch/x86/mm/pat/set_memory.c
+index 12b7de5f0957..905e4c751115 100644
+--- a/arch/x86/mm/pat/set_memory.c
++++ b/arch/x86/mm/pat/set_memory.c
+@@ -1984,7 +1984,7 @@ static int cpa_process_alias(struct cpa_data *cpa)
+ 	if (!within(vaddr, (unsigned long)_text, _brk_end) &&
+ 	    __cpa_pfn_in_highmap(cpa->pfn)) {
+ 		unsigned long temp_cpa_vaddr = (cpa->pfn << PAGE_SHIFT) +
+-					       __START_KERNEL_map - phys_base;
++					       KERNEL_MAP_BASE - phys_base;
+ 		alias_cpa = *cpa;
+ 		alias_cpa.vaddr = &temp_cpa_vaddr;
+ 		alias_cpa.flags &= ~(CPA_PAGES_ARRAY | CPA_ARRAY);
+diff --git a/arch/x86/mm/pgtable.c b/arch/x86/mm/pgtable.c
+index 612df76ec540..dce02b69835b 100644
+--- a/arch/x86/mm/pgtable.c
++++ b/arch/x86/mm/pgtable.c
+@@ -542,6 +542,19 @@ pud_t pudp_invalidate(struct vm_area_struct *vma, unsigned long address,
+ }
+ #endif
+ 
++#ifdef CONFIG_X86_32
++/*
++ * Leave one empty page between vmalloc'ed areas and
++ * the start of the fixmap.
++ */
++#define __FIXADDR_TOP_BASE	0xfffff000
++#else
++#define __FIXADDR_TOP_BASE	(0xffffffffff600000UL - PAGE_SIZE)
++#endif
++
++unsigned long __FIXADDR_TOP __ro_after_init = __FIXADDR_TOP_BASE;
++EXPORT_SYMBOL(__FIXADDR_TOP);
++
+ /**
+  * reserve_top_address - Reserve a hole in the top of the kernel address space
+  * @reserve: Size of hole to reserve
+diff --git a/arch/x86/mm/pgtable_32.c b/arch/x86/mm/pgtable_32.c
+index c234634e26ba..2b9a00976fee 100644
+--- a/arch/x86/mm/pgtable_32.c
++++ b/arch/x86/mm/pgtable_32.c
+@@ -65,9 +65,6 @@ void set_pte_vaddr(unsigned long vaddr, pte_t pteval)
+ 	flush_tlb_one_kernel(vaddr);
+ }
+ 
+-unsigned long __FIXADDR_TOP = 0xfffff000;
+-EXPORT_SYMBOL(__FIXADDR_TOP);
+-
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+  * bytes. This can be used to increase (or decrease) the
+diff --git a/arch/x86/mm/physaddr.c b/arch/x86/mm/physaddr.c
+index fc3f3d3e2ef2..9cb6d898329c 100644
+--- a/arch/x86/mm/physaddr.c
++++ b/arch/x86/mm/physaddr.c
+@@ -14,15 +14,15 @@
+ #ifdef CONFIG_DEBUG_VIRTUAL
+ unsigned long __phys_addr(unsigned long x)
+ {
+-	unsigned long y = x - __START_KERNEL_map;
++	unsigned long y = x - KERNEL_MAP_BASE;
+ 
+-	/* use the carry flag to determine if x was < __START_KERNEL_map */
++	/* use the carry flag to determine if x was < KERNEL_MAP_BASE */
+ 	if (unlikely(x > y)) {
+ 		x = y + phys_base;
+ 
+ 		VIRTUAL_BUG_ON(y >= KERNEL_IMAGE_SIZE);
+ 	} else {
+-		x = y + (__START_KERNEL_map - PAGE_OFFSET);
++		x = y + (KERNEL_MAP_BASE - PAGE_OFFSET);
+ 
+ 		/* carry flag will be set if starting x was >= PAGE_OFFSET */
+ 		VIRTUAL_BUG_ON((x > y) || !phys_addr_valid(x));
+@@ -34,7 +34,7 @@ EXPORT_SYMBOL(__phys_addr);
+ 
+ unsigned long __phys_addr_symbol(unsigned long x)
+ {
+-	unsigned long y = x - __START_KERNEL_map;
++	unsigned long y = x - KERNEL_MAP_BASE;
+ 
+ 	/* only check upper bounds since lower bounds will trigger carry */
+ 	VIRTUAL_BUG_ON(y >= KERNEL_IMAGE_SIZE);
+@@ -46,16 +46,16 @@ EXPORT_SYMBOL(__phys_addr_symbol);
+ 
+ bool __virt_addr_valid(unsigned long x)
+ {
+-	unsigned long y = x - __START_KERNEL_map;
++	unsigned long y = x - KERNEL_MAP_BASE;
+ 
+-	/* use the carry flag to determine if x was < __START_KERNEL_map */
++	/* use the carry flag to determine if x was < KERNEL_MAP_BASE */
+ 	if (unlikely(x > y)) {
+ 		x = y + phys_base;
+ 
+ 		if (y >= KERNEL_IMAGE_SIZE)
+ 			return false;
+ 	} else {
+-		x = y + (__START_KERNEL_map - PAGE_OFFSET);
++		x = y + (KERNEL_MAP_BASE - PAGE_OFFSET);
+ 
+ 		/* carry flag will be set if starting x was >= PAGE_OFFSET */
+ 		if ((x > y) || !phys_addr_valid(x))
+diff --git a/arch/x86/net/bpf_jit_comp.c b/arch/x86/net/bpf_jit_comp.c
+index 39cf6974e11e..92ffc3a5a625 100644
+--- a/arch/x86/net/bpf_jit_comp.c
++++ b/arch/x86/net/bpf_jit_comp.c
+@@ -19,6 +19,7 @@
+ #include <asm/text-patching.h>
+ #include <asm/unwind.h>
+ #include <asm/cfi.h>
++#include <asm/vsyscall.h>
+ 
+ static bool all_callee_regs_used[4] = {true, true, true, true};
+ 
+@@ -2425,8 +2426,23 @@ st:			if (is_imm8(insn->off))
+ 				push_r9(&prog);
+ 				ip += 2;
+ 			}
+-			ip += x86_call_depth_emit_accounting(&prog, func, ip);
+-			if (emit_call(&prog, func, ip))
++
++			/*
++			 * If image is NULL, ip is in bottom address and func
++			 * is in kernel image address (top 2G), so the offset
++			 * is valid. However, PIE kernel image could be below
++			 * top 2G, then the offset would be out of range. Since
++			 * the length of PC-relative call(0xe8) is fixed, so it's
++			 * pointless to calculate the offset until the last pass.
++			 * Use 1 as the dummy offset if image is NULL.
++			 */
++			if (image) {
++				ip += x86_call_depth_emit_accounting(&prog, func, ip);
++				err = emit_call(&prog, func, ip);
++			} else {
++				err = emit_call(&prog, (void *)(X86_PATCH_SIZE + 1UL), 0);
++			}
++			if (err)
+ 				return -EINVAL;
+ 			if (priv_frame_ptr)
+ 				pop_r9(&prog);
+diff --git a/arch/x86/platform/efi/efi_thunk_64.S b/arch/x86/platform/efi/efi_thunk_64.S
+index c4b1144f99f6..0997363821e7 100644
+--- a/arch/x86/platform/efi/efi_thunk_64.S
++++ b/arch/x86/platform/efi/efi_thunk_64.S
+@@ -52,7 +52,11 @@ STACK_FRAME_NON_STANDARD __efi64_thunk
+ 	/*
+ 	 * Calculate the physical address of the kernel text.
+ 	 */
++#ifdef CONFIG_X86_PIE
++	movq	kernel_map_base(%rip), %rax
++#else
+ 	movq	$__START_KERNEL_map, %rax
++#endif
+ 	subq	phys_base(%rip), %rax
+ 
+ 	leaq	1f(%rip), %rbp
+diff --git a/arch/x86/power/hibernate_asm_64.S b/arch/x86/power/hibernate_asm_64.S
+index c73be0a02a6c..173df717275a 100644
+--- a/arch/x86/power/hibernate_asm_64.S
++++ b/arch/x86/power/hibernate_asm_64.S
+@@ -40,7 +40,7 @@ SYM_FUNC_START(restore_registers)
+ 	movq	%rax, %cr4;  # turn PGE back on
+ 
+ 	/* We don't restore %rax, it must be 0 anyway */
+-	movq	$saved_context, %rax
++	leaq	saved_context(%rip), %rax
+ 	movq	pt_regs_sp(%rax), %rsp
+ 	movq	pt_regs_bp(%rax), %rbp
+ 	movq	pt_regs_si(%rax), %rsi
+@@ -71,7 +71,7 @@ SYM_FUNC_START(restore_registers)
+ SYM_FUNC_END(restore_registers)
+ 
+ SYM_FUNC_START(swsusp_arch_suspend)
+-	movq	$saved_context, %rax
++	leaq	saved_context(%rip), %rax
+ 	movq	%rsp, pt_regs_sp(%rax)
+ 	movq	%rbp, pt_regs_bp(%rax)
+ 	movq	%rsi, pt_regs_si(%rax)
+diff --git a/arch/x86/realmode/rm/Makefile b/arch/x86/realmode/rm/Makefile
+index a0fb39abc5c8..70bf0a26da91 100644
+--- a/arch/x86/realmode/rm/Makefile
++++ b/arch/x86/realmode/rm/Makefile
+@@ -67,3 +67,4 @@ KBUILD_CFLAGS	:= $(REALMODE_CFLAGS) -D_SETUP -D_WAKEUP \
+ 		   -I$(srctree)/arch/x86/boot
+ KBUILD_AFLAGS	:= $(KBUILD_CFLAGS) -D__ASSEMBLY__
+ KBUILD_CFLAGS	+= -fno-asynchronous-unwind-tables
++KBUILD_CFLAGS_KERNEL :=
+diff --git a/arch/x86/xen/mmu_pv.c b/arch/x86/xen/mmu_pv.c
+index 2a4a8deaf612..36c88b7c2caf 100644
+--- a/arch/x86/xen/mmu_pv.c
++++ b/arch/x86/xen/mmu_pv.c
+@@ -59,6 +59,7 @@
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/fixmap.h>
++#include <asm/vsyscall.h>
+ #include <asm/mmu_context.h>
+ #include <asm/setup.h>
+ #include <asm/paravirt.h>
+@@ -644,6 +645,12 @@ static void xen_p4d_walk(struct mm_struct *mm, p4d_t *p4d,
+ 	xen_pud_walk(mm, pud, func, last, limit);
+ }
+ 
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++#define __KERNEL_MAP_TOP	(VSYSCALL_ADDR + PAGE_SIZE)
++#else
++#define __KERNEL_MAP_TOP	FIXADDR_TOP
++#endif
++
+ /*
+  * (Yet another) pagetable walker.  This one is intended for pinning a
+  * pagetable.  This means that it walks a pagetable and calls the
+@@ -651,7 +658,7 @@ static void xen_p4d_walk(struct mm_struct *mm, p4d_t *p4d,
+  * at every level.  It walks the entire pagetable, but it only bothers
+  * pinning pte pages which are below limit.  In the normal case this
+  * will be STACK_TOP_MAX, but at boot we need to pin up to
+- * FIXADDR_TOP.
++ * __KERNEL_MAP_TOP.
+  *
+  * We must skip the Xen hole in the middle of the address space, just after
+  * the big x86-64 virtual hole.
+@@ -666,7 +673,7 @@ static void __xen_pgd_walk(struct mm_struct *mm, pgd_t *pgd,
+ 
+ 	/* The limit is the last byte to be touched */
+ 	limit--;
+-	BUG_ON(limit >= FIXADDR_TOP);
++	BUG_ON(limit >= __KERNEL_MAP_TOP);
+ 
+ 	/*
+ 	 * 64-bit has a great big hole in the middle of the address
+@@ -856,7 +863,7 @@ static void __init xen_after_bootmem(void)
+ #ifdef CONFIG_X86_VSYSCALL_EMULATION
+ 	SetPagePinned(virt_to_page(level3_user_vsyscall));
+ #endif
+-	xen_pgd_walk(&init_mm, xen_mark_pinned, FIXADDR_TOP);
++	xen_pgd_walk(&init_mm, xen_mark_pinned, __KERNEL_MAP_TOP);
+ 
+ 	if (alloc_discontig_frames(MIN_CONTIG_ORDER))
+ 		BUG();
+@@ -2083,9 +2090,6 @@ static void xen_set_fixmap(unsigned idx, phys_addr_t phys, pgprot_t prot)
+ 
+ 	switch (idx) {
+ 	case FIX_BTMAP_END ... FIX_BTMAP_BEGIN:
+-#ifdef CONFIG_X86_VSYSCALL_EMULATION
+-	case VSYSCALL_PAGE:
+-#endif
+ 		/* All local page mappings */
+ 		pte = pfn_pte(phys, prot);
+ 		break;
+@@ -2121,14 +2125,21 @@ static void xen_set_fixmap(unsigned idx, phys_addr_t phys, pgprot_t prot)
+ 	vaddr = __fix_to_virt(idx);
+ 	if (HYPERVISOR_update_va_mapping(vaddr, pte, UVMF_INVLPG))
+ 		BUG();
++}
+ 
+ #ifdef CONFIG_X86_VSYSCALL_EMULATION
++static void xen_set_vsyscall_page(phys_addr_t phys, pgprot_t prot)
++{
++	pte_t pte = pfn_pte(phys >> PAGE_SHIFT, prot);
++
++	if (HYPERVISOR_update_va_mapping(VSYSCALL_ADDR, pte, UVMF_INVLPG))
++		BUG();
++
+ 	/* Replicate changes to map the vsyscall page into the user
+ 	   pagetable vsyscall mapping. */
+-	if (idx == VSYSCALL_PAGE)
+-		set_pte_vaddr_pud(level3_user_vsyscall, vaddr, pte);
+-#endif
++	set_pte_vaddr_pud(level3_user_vsyscall, VSYSCALL_ADDR, pte);
+ }
++#endif
+ 
+ static void xen_enter_lazy_mmu(void)
+ {
+@@ -2233,6 +2244,9 @@ static const typeof(pv_ops) xen_mmu_ops __initconst = {
+ 		},
+ 
+ 		.set_fixmap = xen_set_fixmap,
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++		.set_vsyscall_page = xen_set_vsyscall_page,
++#endif
+ 	},
+ };
+ 
+diff --git a/drivers/base/power/trace.c b/drivers/base/power/trace.c
+index cd6e559648b2..686a0276ccfc 100644
+--- a/drivers/base/power/trace.c
++++ b/drivers/base/power/trace.c
+@@ -167,7 +167,7 @@ EXPORT_SYMBOL(set_trace_device);
+ void generate_pm_trace(const void *tracedata, unsigned int user)
+ {
+ 	unsigned short lineno = *(unsigned short *)tracedata;
+-	const char *file = *(const char **)(tracedata + 2);
++	const char *file = offset_to_ptr((int *)(tracedata + 2));
+ 	unsigned int user_hash_value, file_hash_value;
+ 
+ 	if (!x86_platform.legacy.rtc)
+@@ -187,9 +187,9 @@ static int show_file_hash(unsigned int value)
+ 
+ 	match = 0;
+ 	for (tracedata = __tracedata_start ; tracedata < __tracedata_end ;
+-			tracedata += 2 + sizeof(unsigned long)) {
++			tracedata += 2 + sizeof(int)) {
+ 		unsigned short lineno = *(unsigned short *)tracedata;
+-		const char *file = *(const char **)(tracedata + 2);
++		const char *file = offset_to_ptr((int *)(tracedata + 2));
+ 		unsigned int hash = hash_string(lineno, file, FILEHASH);
+ 		if (hash != value)
+ 			continue;
+diff --git a/drivers/firmware/efi/libstub/x86-stub.c b/drivers/firmware/efi/libstub/x86-stub.c
+index 761121a77f9e..2fac7f257b10 100644
+--- a/drivers/firmware/efi/libstub/x86-stub.c
++++ b/drivers/firmware/efi/libstub/x86-stub.c
+@@ -782,6 +782,8 @@ static efi_status_t efi_decompress_kernel(unsigned long *kernel_entry,
+ 	if (status != EFI_SUCCESS)
+ 		return status;
+ 
++	boot_params_ptr->kaslr_va_shift = virt_addr - LOAD_PHYSICAL_ADDR;
++
+ 	entry = decompress_kernel((void *)addr, virt_addr, error);
+ 	if (entry == ULONG_MAX) {
+ 		efi_free(alloc_size, addr);
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 6640e06ef2f1..4225d74b4f03 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -356,6 +356,7 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ 	*(DATA_MAIN)							\
+ 	*(.data..decrypted)						\
+ 	*(.ref.data)							\
++	*(.data.rel*)							\
+ 	*(.data..shared_aligned) /* percpu related */			\
+ 	*(.data..unlikely)						\
+ 	__start_once = .;						\
+@@ -455,6 +456,13 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ #endif
+ #endif
+ 
++/*
++ * Allow architectures to put GOT in RO_DATA.
++ */
++#ifndef RO_GOT
++#define RO_GOT
++#endif
++
+ /*
+  * Read only Data
+  */
+@@ -486,6 +494,7 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ 		BOUNDED_SECTION_PRE_LABEL(.pci_fixup_suspend_late, _pci_fixups_suspend_late, __start, __end) \
+ 	}								\
+ 									\
++	RO_GOT								\
+ 	FW_LOADER_BUILT_IN_DATA						\
+ 	TRACEDATA							\
+ 									\
+diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
+index 4b0234e4b12f..e7d0965361f1 100644
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -352,7 +352,7 @@ static void write_src(void)
+ 	printf("#define ALGN .balign 4\n");
+ 	printf("#endif\n");
+ 
+-	printf("\t.section .rodata, \"a\"\n");
++	printf("\t.section .data.rel.ro, \"a\"\n");
+ 
+ 	output_label("kallsyms_num_syms");
+ 	printf("\t.long\t%u\n", table_cnt);
+diff --git a/tools/objtool/arch/loongarch/decode.c b/tools/objtool/arch/loongarch/decode.c
+index 2e555c4060c5..a8c6892da475 100644
+--- a/tools/objtool/arch/loongarch/decode.c
++++ b/tools/objtool/arch/loongarch/decode.c
+@@ -364,6 +364,11 @@ const char *arch_nop_insn(int len)
+ 	return (const char *)&nop;
+ }
+ 
++const char *arch_ftrace_nop_insn(int len)
++{
++	return arch_nop_insn(len);
++}
++
+ const char *arch_ret_insn(int len)
+ {
+ 	static u32 ret;
+diff --git a/tools/objtool/arch/powerpc/decode.c b/tools/objtool/arch/powerpc/decode.c
+index c851c51d4bd3..d277b800bb43 100644
+--- a/tools/objtool/arch/powerpc/decode.c
++++ b/tools/objtool/arch/powerpc/decode.c
+@@ -34,6 +34,11 @@ const char *arch_nop_insn(int len)
+ 	exit(-1);
+ }
+ 
++const char *arch_ftrace_nop_insn(int len)
++{
++	return arch_nop_insn(len);
++}
++
+ const char *arch_ret_insn(int len)
+ {
+ 	exit(-1);
+diff --git a/tools/objtool/arch/x86/decode.c b/tools/objtool/arch/x86/decode.c
+index fdaddc636e97..0ac52b5b09ac 100644
+--- a/tools/objtool/arch/x86/decode.c
++++ b/tools/objtool/arch/x86/decode.c
+@@ -779,6 +779,22 @@ const char *arch_nop_insn(int len)
+ 	return nops[len-1];
+ }
+ 
++const char *arch_ftrace_nop_insn(int len)
++{
++	/*
++	 * GCC versions before 14 generate a 6-byte GOT indirect call for
++	 * ftrace, so use a 5-byte nop and 1-byte nop to keep the ftrace
++	 * hooking algorithm working correct.
++	 */
++	static const char got_nops[6] = {
++		BYTES_NOP5, BYTES_NOP1,
++	};
++
++	if (len == 6)
++		return got_nops;
++	return arch_nop_insn(len);
++}
++
+ #define BYTE_RET	0xC3
+ 
+ const char *arch_ret_insn(int len)
+diff --git a/tools/objtool/check.c b/tools/objtool/check.c
+index 592352504dc3..2c7140b8bf2b 100644
+--- a/tools/objtool/check.c
++++ b/tools/objtool/check.c
+@@ -1348,7 +1348,7 @@ static int annotate_call_site(struct objtool_file *file,
+ 
+ 			if (elf_write_insn(file->elf, insn->sec,
+ 					   insn->offset, insn->len,
+-					   arch_nop_insn(insn->len))) {
++					   arch_ftrace_nop_insn(insn->len))) {
+ 				return -1;
+ 			}
+ 
+@@ -1653,11 +1653,39 @@ static int add_call_destinations(struct objtool_file *file)
+ 
+ 	for_each_insn(file, insn) {
+ 		struct symbol *func = insn_func(insn);
+-		if (insn->type != INSN_CALL)
++		if (insn->type != INSN_CALL &&
++		    insn->type != INSN_CALL_DYNAMIC)
+ 			continue;
+ 
+ 		reloc = insn_reloc(file, insn);
+-		if (!reloc) {
++		if (insn->type == INSN_CALL_DYNAMIC) {
++			if (!reloc)
++				continue;
++
++			/*
++			 * GCC 13 and older on x86 will always emit the call to
++			 * __fentry__ using a relaxable GOT-based symbol
++			 * reference when operating in PIC mode, i.e.,
++			 *
++			 *   call   *0x0(%rip)
++			 *             R_X86_64_GOTPCRELX  __fentry__-0x4
++			 *
++			 * where it is left up to the linker to relax this into
++			 *
++			 *   call   __fentry__
++			 *   nop
++			 *
++			 * if __fentry__ turns out to be DSO local, which is
++			 * always the case for vmlinux. Given that this
++			 * relaxation is mandatory per the x86_64 psABI, these
++			 * calls can simply be treated as direct calls.
++			 */
++			if (arch_ftrace_match(reloc->sym->name)) {
++				insn->type = INSN_CALL;
++				add_call_dest(file, insn, reloc->sym, false);
++			}
++
++		} else if (!reloc) {
+ 			dest_off = arch_jump_destination(insn);
+ 			dest = find_call_destination(insn->sec, dest_off);
+ 
+@@ -2513,9 +2541,9 @@ static void mark_rodata(struct objtool_file *file)
+ 	 * Search for the following rodata sections, each of which can
+ 	 * potentially contain jump tables:
+ 	 *
+-	 * - .rodata: can contain GCC switch tables
+-	 * - .rodata.<func>: same, if -fdata-sections is being used
+-	 * - .data.rel.ro.c_jump_table: contains C annotated jump tables
++	 * - .rodata .data.rel.ro		: can contain GCC switch tables
++	 * - .rodata.<func> .data.rel.ro.<func>	: same, if -fdata-sections is being used
++	 * - .data.rel.ro.c_jump_table		: contains C annotated jump tables
+ 	 *
+ 	 * .rodata.str1.* sections are ignored; they don't contain jump tables.
+ 	 */
+diff --git a/tools/objtool/elf.c b/tools/objtool/elf.c
+index 9cb51fcde798..97c2e5cf377e 100644
+--- a/tools/objtool/elf.c
++++ b/tools/objtool/elf.c
+@@ -1175,7 +1175,7 @@ struct section *elf_create_section(struct elf *elf, const char *name,
+ 	sec->sh.sh_entsize = entsize;
+ 	sec->sh.sh_type = SHT_PROGBITS;
+ 	sec->sh.sh_addralign = 1;
+-	sec->sh.sh_flags = SHF_ALLOC;
++	sec->sh.sh_flags = SHF_ALLOC | SHF_WRITE;
+ 
+ 	/* Add section name to .shstrtab (or .strtab for Clang) */
+ 	shstrtab = find_section_by_name(elf, ".shstrtab");
+diff --git a/tools/objtool/include/objtool/arch.h b/tools/objtool/include/objtool/arch.h
+index be33c7b43180..03474443d3bb 100644
+--- a/tools/objtool/include/objtool/arch.h
++++ b/tools/objtool/include/objtool/arch.h
+@@ -86,6 +86,7 @@ unsigned long arch_jump_destination(struct instruction *insn);
+ unsigned long arch_dest_reloc_offset(int addend);
+ 
+ const char *arch_nop_insn(int len);
++const char *arch_ftrace_nop_insn(int len);
+ const char *arch_ret_insn(int len);
+ 
+ int arch_decode_hint_reg(u8 sp_reg, int *base);
+-- 
+2.43.7
+

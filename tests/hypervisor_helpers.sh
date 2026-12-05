@@ -32,6 +32,7 @@ ALL_HYPERVISORS=(
 	"dragonball"
 	"qemu"
 	"qemu-runtime-rs"
+	"qemu-pvm-runtime-rs"
 	"qemu-nvidia-cpu"
 	"qemu-nvidia-cpu-runtime-rs"
 	"qemu-nvidia-gpu"
@@ -98,6 +99,16 @@ function is_supported_hypervisor() {
 	# shellcheck disable=SC2076 # intentionally use literal string matching
 	[[ " ${ALL_HYPERVISORS[*]} " =~ " ${hypervisor} " ]] && return 0
 	return 1
+}
+
+function is_pvm_hypervisor() {
+	[[ "${1:-${KATA_HYPERVISOR}}" == "qemu-pvm-runtime-rs" ]]
+}
+
+# PVM uses the standard QEMU Rust runtime with different boot assets.
+function is_qemu_runtime_rs_hypervisor() {
+	local hypervisor="${1:-${KATA_HYPERVISOR}}"
+	[[ "${hypervisor}" == "qemu-runtime-rs" ]] || is_pvm_hypervisor "${hypervisor}"
 }
 
 # Common check for confidential hardware (TEE) runtime class.
