@@ -1,0 +1,64 @@
+{
+  "cases": [
+    {
+      "description": "short hostname is rejected when the spec asks for the FQDN",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy"
+        }
+      ]
+    },
+    {
+      "description": "FQDN of another pod",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "attacker.db.default.svc.cluster.local"
+        }
+      ]
+    },
+    {
+      "description": "labels between the pod name and the subdomain",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy.evil.db.default.svc.cluster.local"
+        }
+      ]
+    },
+    {
+      "description": "another subdomain",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy.web.default.svc.cluster.local"
+        }
+      ]
+    },
+    {
+      "description": "FQDN of the pod",
+      "base": "create-sandbox",
+      "allowed": true,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy.db.default.svc.cluster.local"
+        }
+      ]
+    }
+  ]
+}

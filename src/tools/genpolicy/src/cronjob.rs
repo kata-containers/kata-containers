@@ -78,10 +78,18 @@ impl yaml::K8sResource for CronJob {
     fn get_sandbox_name(&self) -> Option<String> {
         // CronJob name - time[min]
         // https://github.com/kubernetes/kubernetes/blob/b35c5c0a301d326fdfa353943fca077778544ac6/pkg/controller/cronjob/cronjob_controllerv2.go#L672
-        let cronjob_name = yaml::name_regex_from_meta(&self.metadata);
-        let job_name = cronjob_name.map(|prefix| format!("{prefix}-[0-9]+"));
         // Pod name now derives from the generated job name.
-        job_name.map(job::pod_name_regex)
+        if self.spec.jobTemplate.spec.is_indexed() {
+            yaml::indexed_job_pod_name_regex(
+                &self.metadata,
+                &[yaml::NamePart::Literal("-"), yaml::NAME_NUMBER],
+            )
+        } else {
+            yaml::owned_pod_name_regex(
+                &self.metadata,
+                &[yaml::NAME_NUMBER, yaml::NamePart::Literal("-")],
+            )
+        }
     }
 
     fn get_namespace(&self) -> Option<String> {
@@ -119,6 +127,21 @@ impl yaml::K8sResource for CronJob {
 
     fn get_containers(&self) -> &Vec<pod::Container> {
         &self.spec.jobTemplate.spec.template.spec.containers
+    }
+
+    fn get_pod_spec(&self) -> &pod::PodSpec {
+        &self.spec.jobTemplate.spec.template.spec
+    }
+
+    fn get_sandbox_hostname(&self, any_name: &str) -> String {
+        let job_name =
+            yaml::name_regex_from_meta(&self.metadata).map(|prefix| format!("{prefix}-[0-9]+"));
+        self.spec.jobTemplate.spec.sandbox_hostname(
+            job_name,
+            self.get_sandbox_name(),
+            self.get_namespace().as_deref(),
+            any_name,
+        )
     }
 
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {

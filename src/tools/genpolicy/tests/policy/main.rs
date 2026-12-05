@@ -510,6 +510,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_sandbox_hostname() {
+        let dir = "createsandbox";
+        runtests_variant(
+            dir,
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([
+                    {"op": "add", "path": "/spec/hostname", "value": "web"}
+                ])),
+                cases: "testcases-hostname-spec.json",
+                ..Default::default()
+            },
+        )
+        .await;
+        for cases in [
+            "testcases-hostname-fqdn.json",
+            "testcases-hostname-fqdn-no-cluster-domain.json",
+        ] {
+            runtests_variant(
+                dir,
+                &Variant {
+                    pod_patch: json_patch(serde_json::json!([
+                        {"op": "add", "path": "/spec/subdomain", "value": "db"},
+                        {"op": "add", "path": "/spec/setHostnameAsFQDN", "value": true}
+                    ])),
+                    cases,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn test_state_create_container() {
         runtests("state/createcontainer").await;
     }
