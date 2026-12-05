@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::net::Ipv4Addr;
+use std::{fs, net::Ipv4Addr};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use tokio::process::Command;
 
 const IPV4_LOOPBACK: &str = "127.0.0.1/32";
+const IPV4_LOOPBACK_CIDR: &str = "127.0.0.0/8";
 const KATA_OUTPUT_CHAIN: &str = "KATA_PORTFW_OUTPUT";
 const KATA_POSTROUTING_CHAIN: &str = "KATA_PORTFW_POSTRT";
 const XTABLES_LOCK_WAIT_SECONDS: &str = "5";
@@ -34,6 +35,26 @@ async fn configure_ipv4(tap_name: &str, pod_ip: Ipv4Addr, tap_ip: Ipv4Addr) -> R
     let pod_cidr = format!("{pod_ip}/32");
     let tap_ip = tap_ip.to_string();
     let pod_ip = pod_ip.to_string();
+
+    // Drop packets addressed to loopback on arrival, before reverse NAT for
+    // port-forward replies or Ambient's DNS DNAT can set a loopback destination.
+    run_iptables(
+        iptables,
+        &[
+            "-t",
+            "raw",
+            "-I",
+            "PREROUTING",
+            "-i",
+            tap_name,
+            "-d",
+            IPV4_LOOPBACK_CIDR,
+            "-j",
+            "DROP",
+        ],
+    )
+    .await
+    .context("guard loopback ingress from tap")?;
 
     run_iptables(iptables, &["-t", "nat", "-N", KATA_POSTROUTING_CHAIN]).await?;
     run_iptables(iptables, &["-t", "nat", "-N", KATA_OUTPUT_CHAIN]).await?;
@@ -103,7 +124,22 @@ async fn configure_ipv4(tap_name: &str, pod_ip: Ipv4Addr, tap_ip: Ipv4Addr) -> R
         iptables,
         &["-t", "nat", "-A", "OUTPUT", "-j", KATA_OUTPUT_CHAIN],
     )
-    .await
+    .await?;
+
+    if let Err(err) = fs::write(
+        format!("/proc/sys/net/ipv4/conf/{tap_name}/route_localnet"),
+        "1",
+    ) {
+        run_iptables(
+            iptables,
+            &["-t", "nat", "-D", "OUTPUT", "-j", KATA_OUTPUT_CHAIN],
+        )
+        .await
+        .with_context(|| format!("enable route localnet: {err}; remove port-forward DNAT jump"))?;
+        return Err(err).context("enable route localnet");
+    }
+
+    Ok(())
 }
 
 async fn run_iptables(binary: &str, args: &[&str]) -> Result<()> {
