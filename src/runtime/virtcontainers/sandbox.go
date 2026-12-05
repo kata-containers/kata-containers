@@ -2628,12 +2628,20 @@ func (s *Sandbox) checkVsockFSSnapshot() error {
 	return nil
 }
 
-// PauseVM pauses the sandbox VM for a hypervisor snapshot.
+// PauseVM pauses the sandbox VM for a hypervisor snapshot. The monitor is told
+// about the pause so that it does not take an unanswered agent Check - the
+// guest cannot answer while it is paused - for a dead agent.
 func (s *Sandbox) PauseVM(ctx context.Context) error {
 	if err := s.checkVsockFSSnapshot(); err != nil {
 		return err
 	}
-	return s.hypervisor.PauseVM(ctx)
+	if err := s.hypervisor.PauseVM(ctx); err != nil {
+		return err
+	}
+	if s.monitor != nil {
+		s.monitor.pause()
+	}
+	return nil
 }
 
 func (s *Sandbox) ensureCheckpointSnapshotPaths() {
@@ -2668,9 +2676,16 @@ func (s *Sandbox) SaveVM() error {
 	return s.hypervisor.SaveVM()
 }
 
-// ResumeVM resumes the sandbox VM after a hypervisor snapshot.
+// ResumeVM resumes the sandbox VM after a hypervisor snapshot. The monitor is
+// told the pause is over whether or not the resume worked: a VM that could not
+// be resumed is not a healthy sandbox either, and the monitor must go back to
+// judging the agent instead of staying silent forever.
 func (s *Sandbox) ResumeVM(ctx context.Context) error {
-	return s.hypervisor.ResumeVM(ctx)
+	err := s.hypervisor.ResumeVM(ctx)
+	if s.monitor != nil {
+		s.monitor.resume()
+	}
+	return err
 }
 
 // createContainers registers all containers, create the

@@ -32,6 +32,18 @@ type monitor struct {
 	checkInterval time.Duration
 
 	running bool
+
+	// pauseCount > 0 while the sandbox VM is paused for a checkpoint and
+	// pauseGeneration counts the pause windows seen so far. A pause window is
+	// the stretch between a successful VM pause and its resume, during which
+	// the agent cannot answer: an agent Check failure there says nothing about
+	// the agent's health and must not become a death verdict.
+	pauseCount      int
+	pauseGeneration uint64
+
+	// ctx is the context the periodic loop was started with; checks issued
+	// outside that loop use it too.
+	ctx context.Context
 }
 
 func newMonitor(s *Sandbox) *monitor {
@@ -45,6 +57,67 @@ func newMonitor(s *Sandbox) *monitor {
 	}
 }
 
+// pause tells the monitor that the sandbox VM is paused and will not answer
+// until the matching resume. Checks go on; only their verdict on the agent is
+// withheld. Pause calls nest and are balanced by resume calls.
+func (m *monitor) pause() {
+	m.Lock()
+	defer m.Unlock()
+
+	m.pauseCount++
+	m.pauseGeneration++
+}
+
+// resume tells the monitor that the sandbox VM answers again. Once no pause is
+// left the monitor checks right away instead of waiting for the next tick: the
+// periodic loop may be parked in a Check issued during the pause window for as
+// long as that Check's timeout, and a real failure should not have to wait.
+//
+// That check runs in its own goroutine and is deliberately not part of the
+// WaitGroup stop() waits for: stop() is called while the sandbox is being torn
+// down and must not block on an agent that cannot answer. notify() checks
+// m.running under the lock, so a late verdict from it is dropped.
+func (m *monitor) resume() {
+	m.Lock()
+	if m.pauseCount > 0 {
+		m.pauseCount--
+	}
+	closed := m.pauseCount == 0
+	running := m.running
+	m.Unlock()
+
+	if closed && running {
+		go m.watchSandbox()
+	}
+}
+
+// pauseStateAtIssue records the generation even while the VM is running. A
+// newer generation at failure means a pause began while the Check was in flight,
+// including when that pause has already ended.
+func (m *monitor) pauseStateAtIssue() (generation uint64, paused bool) {
+	m.Lock()
+	defer m.Unlock()
+
+	return m.pauseGeneration, m.pauseCount > 0
+}
+
+// A failed Check is not a health verdict if it was issued inside a pause
+// window or if a pause began before the failure was handled. In particular, a
+// Check may span the whole window and fail after a fresh Check has succeeded.
+func (m *monitor) agentFailureOverlappedPause(generation uint64, pausedAtIssue bool) bool {
+	m.Lock()
+	defer m.Unlock()
+
+	return pausedAtIssue || generation != m.pauseGeneration
+}
+
+// watchSandbox checks the hypervisor and the agent once, outside the periodic
+// loop, so that it is not held up by a Check that loop is parked in.
+func (m *monitor) watchSandbox() {
+	m.watchHypervisor(m.ctx)
+	m.watchAgent(m.ctx)
+}
+
 func (m *monitor) newWatcher(ctx context.Context) (chan error, error) {
 	m.Lock()
 	defer m.Unlock()
@@ -54,6 +127,7 @@ func (m *monitor) newWatcher(ctx context.Context) (chan error, error) {
 
 	if !m.running {
 		m.running = true
+		m.ctx = ctx
 		m.wg.Add(1)
 
 		// create and start agent watcher
@@ -140,11 +214,18 @@ func (m *monitor) stop() {
 }
 
 func (m *monitor) watchAgent(ctx context.Context) {
+	generation, paused := m.pauseStateAtIssue()
 	err := m.sandbox.agent.check(ctx)
-	if err != nil {
-		// TODO: define and export error types
-		m.notify(ctx, errors.Wrapf(err, "failed to ping agent"))
+	if err == nil {
+		return
 	}
+	if m.agentFailureOverlappedPause(generation, paused) {
+		// A fresh Check after resume, not this stale result, judges health.
+		monitorLog.WithError(err).Debug("failed agent check overlapped a pause window, not a death verdict")
+		return
+	}
+	// TODO: define and export error types
+	m.notify(ctx, errors.Wrapf(err, "failed to ping agent"))
 }
 
 func (m *monitor) watchHypervisor(ctx context.Context) error {
