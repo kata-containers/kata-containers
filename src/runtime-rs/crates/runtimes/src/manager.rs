@@ -768,7 +768,7 @@ impl RuntimeHandlerManager {
             let created = instance
                 .container_manager
                 .create_container(container_config, spec)
-                .instrument(root_span)
+                .instrument(root_span.clone())
                 .await;
             // Creating a container changes what the sandbox owns on the host,
             // whether the create succeeded or not, and recovery only cleans up
@@ -784,15 +784,27 @@ impl RuntimeHandlerManager {
             let process_id =
                 ContainerProcess::new(&container_id, "").context("create container process")?;
             let pid = shim_pid.pid;
-            tokio::spawn(async move {
-                let result = instance
-                    .sandbox
-                    .wait_process(container_manager, process_id, pid)
-                    .await;
-                if let Err(e) = result {
-                    error!(sl!(), "sandbox wait process error: {:?}", e);
+            // The first CreateContainer turns tracing on after its own span
+            // was made, so that span is empty; link to the root instead.
+            let current = Span::current();
+            let cause = if current.is_none() {
+                &root_span
+            } else {
+                &current
+            };
+            let wait_span = sandbox_wait_span(cause, &process_id);
+            tokio::spawn(
+                async move {
+                    let result = instance
+                        .sandbox
+                        .wait_process(container_manager, process_id, pid)
+                        .await;
+                    if let Err(e) = result {
+                        error!(sl!(), "sandbox wait process error: {:?}", e);
+                    }
                 }
-            });
+                .instrument(wait_span),
+            );
 
             let msg_sender = self.inner.read().await.msg_sender.clone();
             let event = TaskCreate {
@@ -981,12 +993,16 @@ impl RuntimeHandlerManager {
                 // container it queues behind the first waiter's teardown and
                 // then fails to find the deleted container.
                 if process_type == ProcessType::Exec {
-                    tokio::spawn(async move {
-                        let result = sandbox.wait_process(cm, process_id, pid).await;
-                        if let Err(e) = result {
-                            error!(sl!(), "sandbox wait process error: {:?}", e);
+                    let wait_span = sandbox_wait_span(&Span::current(), &process_id);
+                    tokio::spawn(
+                        async move {
+                            let result = sandbox.wait_process(cm, process_id, pid).await;
+                            if let Err(e) = result {
+                                error!(sl!(), "sandbox wait process error: {:?}", e);
+                            }
                         }
-                    });
+                        .instrument(wait_span),
+                    );
                 }
 
                 if process_type == ProcessType::Container {
@@ -1345,6 +1361,22 @@ async fn cleanup_bootstrap(sid: &str, state: &SandboxState, toml_config: TomlCon
         }
         _ => Ok(()),
     }
+}
+
+fn sandbox_wait_span(cause: &Span, process: &ContainerProcess) -> Span {
+    if cause.is_none() {
+        return Span::none();
+    }
+    // The wait outlives the request that spawns it, so it follows from the
+    // request rather than keeping it open as a parent.
+    let span = tracing::info_span!(
+        parent: None,
+        "sandbox.wait_process",
+        container_id = %process.container_id(),
+        exec_id = %process.exec_id(),
+    );
+    span.follows_from(cause);
+    span
 }
 
 /// Runtime directory configure_non_root_hypervisor() gave the VMM user of a
