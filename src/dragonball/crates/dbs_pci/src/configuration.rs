@@ -1170,11 +1170,12 @@ impl PciConfiguration {
                                 "DETECT BAR REPROG: current 0x{:x}, new 0x{:x}",
                                 self.registers[reg_idx], value
                             );
+                            let old_base = u64::from(self.bar_addr(bar_idx));
                             self.bars[bar_idx].addr = value;
                             return Some(BarProgrammingParams {
                                 bar_idx,
                                 bar_type,
-                                old_base: u64::from(self.bar_addr(bar_idx)),
+                                old_base,
                                 new_base: u64::from(value & mask),
                                 len: u64::from(self.bar_size(bar_idx)),
                             });
@@ -1355,6 +1356,10 @@ pub(crate) mod tests {
 
     pub(crate) fn create_new_config(bus: &Arc<PciBus>) -> PciConfiguration {
         let mut resources = DeviceResources::new();
+        resources.append(Resource::PioAddressRange {
+            base: 0,
+            size: 0x1000,
+        });
         resources.append(Resource::MmioAddressRange {
             base: 0x0u64,
             size: 0x10_0000_0000,
@@ -1860,6 +1865,95 @@ pub(crate) mod tests {
 
         assert!(config.write_u32(0x20, 0xffff_ffff));
         assert_eq!(config.registers[12], 0x0);
+    }
+
+    #[test]
+    fn test_reprogram_32bit_bar() {
+        for bar_type in [
+            PciBarRegionType::Memory32BitRegion,
+            PciBarRegionType::IoRegion,
+        ] {
+            let bus = Arc::new(PciBus::new(0));
+            let mut config = create_new_config(&bus);
+            let bar = PciBarConfiguration {
+                bar_idx: 0,
+                bar_type,
+                prefetchable: PciBarPrefetchable::NotPrefetchable,
+                addr: 0x100,
+                size: 0x100,
+            };
+            config.add_device_bar(&bar).unwrap();
+
+            // Reuse 0x200 after moving away and after disabling the BAR to verify resource release.
+            for (old_base, new_base) in [
+                (0x100, 0x200),
+                (0x200, 0x300),
+                (0x300, 0x200),
+                (0x200, 0),
+                (0, 0x200),
+            ] {
+                assert!(config.write_u32(0x10, new_base as u32));
+                assert_eq!(
+                    config.get_bar_programming_params(),
+                    Some(BarProgrammingParams {
+                        bar_idx: 0,
+                        bar_type,
+                        old_base,
+                        new_base,
+                        len: bar.size,
+                    })
+                );
+                assert_eq!(config.get_device_bar_addr(0), new_base);
+                assert_eq!(config.bar_allocated(0), new_base != 0);
+
+                // Rewriting the same address must not trigger another reprogramming event.
+                assert!(config.write_u32(0x10, new_base as u32));
+                assert_eq!(config.get_bar_programming_params(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_reprogram_32bit_bar_allocated_by_device() {
+        for bar_type in [
+            PciBarRegionType::Memory32BitRegion,
+            PciBarRegionType::IoRegion,
+        ] {
+            let bus = Arc::new(PciBus::new(0));
+            let mut config = create_new_config(&bus);
+            let bar = PciBarConfiguration {
+                bar_idx: 0,
+                bar_type,
+                prefetchable: PciBarPrefetchable::NotPrefetchable,
+                addr: 0x100,
+                size: 0x100,
+            };
+
+            // Like the VFIO device, allocate the initial BAR range from the bus before adding it.
+            let range = (bar.addr, bar.addr + bar.size - 1);
+            let constraint = match bar_type {
+                PciBarRegionType::IoRegion => ResourceConstraint::pio_with_constraints(
+                    bar.size as u16,
+                    Some((range.0 as u16, range.1 as u16)),
+                    1,
+                ),
+                _ => ResourceConstraint::mmio_with_constraints(bar.size, Some(range), 1),
+            };
+            bus.allocate_resources(&[constraint]).unwrap();
+            config.add_device_bar(&bar).unwrap();
+
+            // Each move must free the range the BAR leaves. Freeing any other range corrupts the
+            // bus allocator, and the last move reuses 0x200 to check that it was freed.
+            for new_base in [0x200, 0x300, 0x200] {
+                assert!(config.write_u32(0x10, new_base as u32));
+                assert_eq!(
+                    config.get_bar_programming_params().map(|p| p.new_base),
+                    Some(new_base)
+                );
+                assert_eq!(config.get_device_bar_addr(0), new_base);
+                assert!(config.bar_allocated(0));
+            }
+        }
     }
 
     #[test]
