@@ -222,11 +222,10 @@ pub fn clear_cloexec(rawfd: RawFd) -> Result<()> {
     Ok(())
 }
 
-pub fn enter_netns(netns_path: &str) -> Result<()> {
+pub fn enter_netns(netns_path: &str) -> io::Result<()> {
     if !netns_path.is_empty() {
-        let netns =
-            File::open(netns_path).context(anyhow!("open netns path {:?} failed.", netns_path))?;
-        setns(&netns, CloneFlags::CLONE_NEWNET).context("set netns failed")?;
+        let netns = File::open(netns_path)?;
+        setns(&netns, CloneFlags::CLONE_NEWNET).map_err(io::Error::from)?;
     }
 
     Ok(())

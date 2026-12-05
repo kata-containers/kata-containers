@@ -582,7 +582,7 @@ impl QemuInner {
         // Move the QEMU child into its network namespace and set credentials.
         unsafe {
             let _pre_exec = command.pre_exec(move || {
-                let _ = enter_netns(&netns);
+                enter_netns(&netns)?;
                 if let Some(user) = &user {
                     if let Some(limit) = memlock_limit {
                         set_memlock_rlimit(limit)
@@ -1697,6 +1697,37 @@ mod tests {
     use crate::qemu::Qemu;
     use crate::Hypervisor;
     use rstest::rstest;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn qemu_rejects_invalid_network_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let netns = dir.path().join("netns");
+        std::fs::write(&netns, b"").unwrap();
+        let (exit_tx, _exit_rx) = mpsc::channel(1);
+        let mut qemu = QemuInner::new(exit_tx);
+        // Keep the runtime directory inside the test's temporary directory.
+        qemu.id = dir.path().to_str().unwrap().to_owned();
+        qemu.config.path = "/bin/true".to_owned();
+        qemu.config.boot_info.initrd = "/dev/null".to_owned();
+        qemu.config.cpu_info.default_vcpus = 1.0;
+        qemu.config.cpu_info.default_maxvcpus = 1;
+        qemu.config.memory_info.default_memory = 128;
+        qemu.netns = Some(netns.to_str().unwrap().to_owned());
+        let qmp_socket = get_qmp_socket_path(&qemu.id);
+        let _ = std::fs::remove_file(&qmp_socket);
+
+        let result = qemu.start_vm(0).await;
+        let _ = std::fs::remove_file(qmp_socket);
+        let error = result.unwrap_err();
+        assert!(qemu.qemu_process.lock().await.is_none());
+        assert!(qemu.qemu_pidfd.is_none());
+        let errno = error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error();
+        assert!(matches!(errno, Some(libc::EINVAL) | Some(libc::EPERM)));
+    }
 
     #[tokio::test]
     async fn a_qemu_that_exits_before_qmp_is_ready_is_reported_at_once() {
