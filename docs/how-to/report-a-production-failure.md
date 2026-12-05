@@ -39,11 +39,14 @@ the failure. Enabling debug or reproducing a problem on production may require
 a separately planned, safe operation and must not be necessary merely to
 complete this checklist.
 
-For each log or claim, identify its origin:
+For a claim about an actual execution or operational capture, identify its
+origin:
 
 - **Reproduced**: the steps were executed and demonstrated the failure.
 - **Observed**: the event was captured during operation; no reproduction is
   claimed.
+
+Keep source-only analysis distinct from these execution and capture results.
 
 For each relevant capture, provide the collection procedure, component or
 source, and a bounded time interval. Refer to the [Developer

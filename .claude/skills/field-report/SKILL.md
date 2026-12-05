@@ -15,10 +15,13 @@ Name the original event (for example, a host reboot, container manager restart,
 sandbox recreation or crash) separately from any subsequent reproduction.
 Record the exact versions, configuration changes and code changes involved.
 
-For each material claim, label its evidence as one of:
+For a claim about an actual execution or operational capture, label the
+evidence as one of:
 
 - **Reproduced**: executed and demonstrated the failure.
 - **Observed**: captured during operation.
+
+Keep source-only analysis distinct from these execution and capture results.
 
 Preserve original evidence before a disruptive reproduction. Keep incident
 captures and later reproduction separate; do not discard useful observations
