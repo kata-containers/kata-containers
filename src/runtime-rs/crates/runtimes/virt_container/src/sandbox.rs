@@ -26,30 +26,24 @@ use common::{
 };
 
 use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use hypervisor::ch::CloudHypervisor;
 use hypervisor::device::topology::PCIePort;
 use hypervisor::device::util::{get_host_path, DEVICE_TYPE_CHAR};
+#[cfg(feature = "remote")]
 use hypervisor::remote::Remote;
 use hypervisor::VmmNotSpawned;
 use hypervisor::VsockConfig;
+#[cfg(feature = "remote")]
 use hypervisor::HYPERVISOR_REMOTE;
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(has_firecracker)]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
 use hypervisor::{is_vfio_ap_device, BlockConfigModern, Hypervisor, VfioDeviceBase};
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
+#[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use hypervisor::{
     utils::{
@@ -67,10 +61,7 @@ use kata_sys_util::protection::{available_guest_protection, GuestProtection};
 use kata_sys_util::spec::load_oci_spec;
 use kata_types::capabilities::CapabilityBits;
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
 use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
 use kata_types::config::{hypervisor::Factory, TomlConfig};
@@ -2422,24 +2413,17 @@ impl Persist for VirtSandbox {
             bootstrap: false,
             keep_abnormal: Some(keep_abnormal),
             hypervisor: match hypervisor_state.hypervisor_type.as_str() {
-                #[cfg(all(
-                    feature = "dragonball",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(has_dragonball)]
                 HYPERVISOR_DRAGONBALL => Ok(Some(hypervisor_state)),
-                #[cfg(all(
-                    feature = "cloud-hypervisor",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(has_cloud_hypervisor)]
                 HYPERVISOR_NAME_CH => Ok(Some(hypervisor_state)),
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                #[cfg(has_firecracker)]
                 HYPERVISOR_FIRECRACKER => Ok(Some(hypervisor_state)),
+                #[cfg(feature = "qemu")]
                 HYPERVISOR_QEMU => Ok(Some(hypervisor_state)),
+                #[cfg(feature = "remote")]
                 HYPERVISOR_REMOTE => Ok(Some(hypervisor_state)),
-                #[cfg(all(
-                    feature = "openvmm",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(has_openvmm)]
                 HYPERVISOR_NAME_OPENVMM => Ok(Some(hypervisor_state)),
                 _ => Err(anyhow!(
                     "Unsupported hypervisor {}",
@@ -2460,41 +2444,34 @@ impl Persist for VirtSandbox {
         let mut h = sandbox_state.hypervisor.unwrap_or_default();
         h.id = restored_hypervisor_id(&sandbox_args.sid, &h.id)?;
         let hypervisor = match h.hypervisor_type.as_str() {
-            #[cfg(all(
-                feature = "dragonball",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_dragonball)]
             HYPERVISOR_DRAGONBALL => {
                 let hypervisor = Arc::new(Dragonball::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(all(
-                feature = "cloud-hypervisor",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_cloud_hypervisor)]
             HYPERVISOR_NAME_CH => {
                 let hypervisor =
                     Arc::new(CloudHypervisor::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(has_firecracker)]
             HYPERVISOR_FIRECRACKER => {
                 let hypervisor =
                     Arc::new(Firecracker::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
+            #[cfg(feature = "qemu")]
             HYPERVISOR_QEMU => {
                 let hypervisor = Arc::new(Qemu::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
+            #[cfg(feature = "remote")]
             HYPERVISOR_REMOTE => {
                 let hypervisor = Arc::new(Remote::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)
             }
-            #[cfg(all(
-                feature = "openvmm",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(has_openvmm)]
             HYPERVISOR_NAME_OPENVMM => {
                 let hypervisor = Arc::new(OpenVmm::restore((), h).await?) as Arc<dyn Hypervisor>;
                 Ok(hypervisor)

@@ -113,20 +113,20 @@ dbs-snapshot = { path = "src/dragonball/crates/dbs_snapshot" }
 dbs-upcall = { path = "src/dragonball/crates/dbs_upcall" }
 dbs-utils = { path = "src/dragonball/crates/dbs_utils" }
 dbs-virtio-devices = { path = "src/dragonball/crates/dbs_virtio_devices" }
-dragonball = { path = "src/dragonball" }
+dragonball = { default-features = false, path = "src/dragonball" }
 
 # Local dependencies from runtime-rs
 agent = { path = "src/runtime-rs/crates/agent" }
 ch-config = { path = "src/runtime-rs/crates/hypervisor/ch-config" }
 common = { path = "src/runtime-rs/crates/runtimes/common" }
-hypervisor = { path = "src/runtime-rs/crates/hypervisor" }
+hypervisor = { default-features = false, path = "src/runtime-rs/crates/hypervisor" }
 linux_container = { path = "src/runtime-rs/crates/runtimes/linux_container" }
 persist = { path = "src/runtime-rs/crates/persist" }
 resource = { path = "src/runtime-rs/crates/resource" }
-runtimes = { path = "src/runtime-rs/crates/runtimes" }
-service = { path = "src/runtime-rs/crates/service" }
+runtimes = { default-features = false, path = "src/runtime-rs/crates/runtimes" }
+service = { default-features = false, path = "src/runtime-rs/crates/service" }
 tests_utils = { path = "src/runtime-rs/tests/utils" }
-virt_container = { path = "src/runtime-rs/crates/runtimes/virt_container" }
+virt_container = { default-features = false, path = "src/runtime-rs/crates/runtimes/virt_container" }
 wasm_container = { path = "src/runtime-rs/crates/runtimes/wasm_container" }
 
 # Local dependencies from `src/lib`
@@ -162,6 +162,7 @@ bytes = "1.0"
 capctl = "0.2.0"
 caps = "0.5.3"
 cfg-if = "1.0.0"
+cfg_aliases = "0.2.1"
 cgroups = { features = ["oci"], package = "cgroups-rs", version = "0.5.1" }
 clap = { features = ["derive"], version = "4.5.40" }
 const_format = "0.2.30"

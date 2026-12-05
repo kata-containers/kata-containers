@@ -31,7 +31,7 @@ uuid = { features = ["v4"], version = "1" }
 # Local dependencies
 agent = { workspace = true }
 common = { workspace = true }
-hypervisor = { features = ["cloud-hypervisor"], workspace = true }
+hypervisor = { workspace = true }
 kata-sys-util = { workspace = true }
 kata-types = { workspace = true }
 logging = { workspace = true }
@@ -40,15 +40,22 @@ pod-resources-rs = { workspace = true }
 resource = { workspace = true }
 runtime-spec = { workspace = true }
 
+[build-dependencies]
+cfg_aliases = { workspace = true }
+
 [dev-dependencies]
+hypervisor = { features = ["qemu"], workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
-default = ["cloud-hypervisor"]
+default = ["cloud-hypervisor", "firecracker", "qemu", "remote"]
 
 # Enable the Cloud Hypervisor driver
 cloud-hypervisor = ["hypervisor/cloud-hypervisor"]
+firecracker = ["hypervisor/firecracker"]
+qemu = ["hypervisor/qemu"]
+remote = ["hypervisor/remote"]
 
 # Enable the build-in VMM Dragtonball
 dragonball = ["hypervisor/dragonball"]

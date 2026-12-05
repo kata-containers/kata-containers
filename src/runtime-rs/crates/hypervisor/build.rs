@@ -14,7 +14,9 @@
 //! (`make update-proto`) and pinned via `versions.yaml`; this script only
 //! compiles the committed proto, so builds remain hermetic and offline-capable.
 
+#[cfg(feature = "openvmm")]
 use std::fs::{File, OpenOptions};
+#[cfg(feature = "openvmm")]
 use std::io::{Error, ErrorKind, Read, Write};
 
 /// Replace every occurrence of `from` with `to` in the file at `path`.
@@ -22,6 +24,7 @@ use std::io::{Error, ErrorKind, Read, Write};
 /// Returns an error if `from` does not appear in the file, so a patch that has
 /// silently become a no-op (e.g. the generated output changed shape) fails the
 /// build instead of passing unnoticed.
+#[cfg(feature = "openvmm")]
 fn replace_in_file(path: &str, from: &str, to: &str) -> std::io::Result<()> {
     let mut contents = String::new();
     File::open(path)?.read_to_string(&mut contents)?;
@@ -44,13 +47,22 @@ fn replace_in_file(path: &str, from: &str, to: &str) -> std::io::Result<()> {
 }
 
 fn main() {
-    // The generated bindings are only needed for the OpenVMM backend, whose
-    // module also requires `target_arch = "x86_64"`. When the feature is off,
-    // the gitignored output is never referenced, so skip codegen entirely.
-    if std::env::var("CARGO_FEATURE_OPENVMM").is_err() {
-        return;
+    println!("cargo:rerun-if-changed=build.rs");
+    cfg_aliases::cfg_aliases! {
+        backend_arch: { any(target_arch = "x86_64", target_arch = "aarch64") },
+        has_cloud_hypervisor: { all(feature = "cloud-hypervisor", backend_arch) },
+        has_dragonball: { all(feature = "dragonball", backend_arch) },
+        has_firecracker: { all(feature = "firecracker", backend_arch) },
+        has_openvmm: { all(feature = "openvmm", backend_arch) },
+        has_image_rootfs_kernel_params: { any(feature = "qemu", has_dragonball, has_cloud_hypervisor) },
     }
 
+    #[cfg(feature = "openvmm")]
+    generate_openvmm_bindings();
+}
+
+#[cfg(feature = "openvmm")]
+fn generate_openvmm_bindings() {
     use ttrpc_codegen::{Codegen, Customize, ProtobufCustomize};
 
     let protos = ["src/openvmm/protos/vmservice.proto"];
@@ -59,8 +71,7 @@ fn main() {
         "src/openvmm/protos/google/protobuf/struct.proto",
     ];
 
-    // Only regenerate when a vendored proto input (or this script) changes.
-    println!("cargo:rerun-if-changed=build.rs");
+    // Also regenerate when a vendored proto input changes.
     for proto in protos.iter().chain(&proto_dependencies) {
         println!("cargo:rerun-if-changed={proto}");
     }
