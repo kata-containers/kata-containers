@@ -6,7 +6,7 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use hypervisor::{device::driver, Hypervisor};
-use kata_sys_util::netns::{is_pinned_netns, is_proc_pid_netns, NetnsGuard};
+use kata_sys_util::netns::{is_host_netns, is_pinned_netns, is_proc_pid_netns, NetnsGuard};
 use scopeguard::defer;
 use std::path::Path;
 
@@ -59,6 +59,27 @@ pub async fn remove_kata_links(netns_path: &str) -> Result<()> {
     // file that cannot be entered.
     if !is_pinned_netns(Path::new(netns_path)) {
         return Ok(());
+    }
+    // Never enter or sweep the host network namespace (e.g. if a crash left a
+    // host netns path in bootstrap state or a pin before verification).
+    match is_host_netns(Path::new(netns_path)) {
+        Ok(true) => {
+            warn!(
+                sl!(),
+                "the recorded netns {netns_path} is the host network namespace; not swept"
+            );
+            return Ok(());
+        }
+        Ok(false) => {}
+        // The owner can unmount or remove the namespace after the initial
+        // check. Its links are gone too; never fall back to sweeping an
+        // unverified path.
+        Err(_) if !is_pinned_netns(Path::new(netns_path)) => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("check whether netns {netns_path} is the host netns before sweep")
+            });
+        }
     }
     let Some(_netns_guard) = enter_cleanup_netns(netns_path)? else {
         return Ok(());
@@ -175,6 +196,23 @@ mod tests {
         assert!(enter_cleanup_netns(path.to_str().unwrap())
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_host_netns_is_not_swept() {
+        test_utils::skip_if_not_root!();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-netns-pin");
+        kata_sys_util::netns::pin_netns(Path::new("/proc/self/ns/net"), &path).unwrap();
+        assert!(is_pinned_netns(&path));
+
+        let path_str = path.to_str().unwrap().to_string();
+        remove_kata_links(&path_str).await.unwrap();
+        let network = RestoredNetwork::new(vec![], Some(path_str));
+        network.remove(&Qemu::new()).await.unwrap();
+
+        kata_sys_util::netns::remove_netns(&path).unwrap();
     }
 
     #[tokio::test]

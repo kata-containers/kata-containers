@@ -62,7 +62,9 @@ use hypervisor::{
 use hypervisor::{BlockDeviceAio, PortDeviceConfig};
 use hypervisor::{ProtectionDeviceConfig, SevSnpConfig, TdxConfig};
 use kata_sys_util::hooks::HookStates;
-use kata_sys_util::netns::{is_pinned_netns, is_proc_pid_netns, pin_netns, remove_netns};
+use kata_sys_util::netns::{
+    is_host_netns, is_pinned_netns, is_proc_pid_netns, pin_netns, remove_netns,
+};
 use kata_sys_util::protection::{available_guest_protection, GuestProtection};
 use kata_sys_util::spec::load_oci_spec;
 use kata_types::capabilities::CapabilityBits;
@@ -363,17 +365,63 @@ fn netns_pin_path(sid: &str) -> PathBuf {
         .join("netns-pin")
 }
 
+/// Verify a freshly pinned network namespace does not point at the host
+/// network namespace. Releases the pin immediately if it matches the host
+/// namespace or cannot be verified, closing the TOCTOU window where a
+/// `/proc/<pid>/ns/net` PID was reused by a host-netns process right before
+/// `pin_netns()` bind-mounted it.
+fn verify_pinned_netns_not_host(pin: &Path, source: &str) -> Result<()> {
+    match is_host_netns(pin) {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            if let Err(err) = remove_netns(pin) {
+                warn!(
+                    sl!(),
+                    "failed to release rejected host netns pin {}: {:#}",
+                    pin.display(),
+                    err
+                );
+            }
+            Err(anyhow!(
+                "Host networking requested ({source}), not supported by runtime"
+            ))
+        }
+        Err(err) => {
+            if let Err(rm_err) = remove_netns(pin) {
+                warn!(
+                    sl!(),
+                    "failed to release unverified netns pin {}: {:#}",
+                    pin.display(),
+                    rm_err
+                );
+            }
+            Err(err).with_context(|| format!("verify pinned netns {} for {source}", pin.display()))
+        }
+    }
+}
+
 /// The namespace path a network records. A /proc/<pid>/ns/net reference
 /// dies with its process and recovery refuses to enter it, so pin it under
 /// the sandbox's state directory; every other path is recorded as handed
 /// over. A namespace that cannot be pinned gets no network rather than an
-/// unrecoverable one, so this fails instead of falling back.
+/// unrecoverable one, so this fails instead of falling back. Rejects a
+/// `/proc/<pid>/ns/net` that resolves to the host network namespace both
+/// before and after pinning so a reused PID can never leave a host pin
+/// behind for teardown to sweep.
 fn recordable_netns_path(sid: &str, netns_path: &str) -> Result<String> {
     if !is_proc_pid_netns(netns_path) {
         return Ok(netns_path.to_owned());
     }
+    if is_host_netns(Path::new(netns_path))
+        .with_context(|| format!("check whether netns {netns_path} is the host netns"))?
+    {
+        return Err(anyhow!(
+            "Host networking requested ({netns_path}), not supported by runtime"
+        ));
+    }
     let pin = netns_pin_path(sid);
     pin_netns(Path::new(netns_path), &pin).with_context(|| format!("pin {netns_path}"))?;
+    verify_pinned_netns_not_host(&pin, netns_path)?;
     Ok(pin.to_string_lossy().into_owned())
 }
 
@@ -1462,6 +1510,9 @@ impl VirtSandbox {
         // namespace before it creates a network from this config, so the
         // recorded path outlives the VMM.
         let netns_path = format!("/proc/{}/ns/net", vmm_pid);
+        if !should_rescan_netns(&netns_path) {
+            return None;
+        }
 
         let queues = self
             .hypervisor
@@ -1475,6 +1526,32 @@ impl VirtSandbox {
             queues,
             network_created: false,
         })
+    }
+}
+
+/// Returns `true` only when `netns_path` is verified to be distinct from the
+/// host (shim) network namespace. Fails closed when the VMM shares the host
+/// network namespace (e.g. `--net-host` / `hostNetwork`) or when the namespace
+/// cannot be inspected, so `rescan_network()` never scans or reconfigures host
+/// network interfaces.
+fn should_rescan_netns(netns_path: &str) -> bool {
+    match is_host_netns(Path::new(netns_path)) {
+        Ok(true) => {
+            warn!(
+                sl!(),
+                "netns_rescan_config: skipping rescan because {} is the host network namespace",
+                netns_path
+            );
+            false
+        }
+        Ok(false) => true,
+        Err(e) => {
+            warn!(
+                sl!(),
+                "netns_rescan_config: cannot verify netns {}: {:?}; skipping rescan", netns_path, e
+            );
+            false
+        }
     }
 }
 
@@ -2565,20 +2642,99 @@ mod netns_pin_tests {
     #[test]
     fn a_proc_reference_is_recorded_through_a_pin() {
         if !nix::unistd::geteuid().is_root() {
-            // Pinning takes a bind mount.
+            // Pinning takes a bind mount and unshare(CLONE_NEWNET).
             return;
         }
         let sid = format!("netns-pin-test-{}", std::process::id());
         let pin = netns_pin_path(&sid);
         std::fs::create_dir_all(pin.parent().unwrap()).unwrap();
 
-        let recorded =
-            recordable_netns_path(&sid, &format!("/proc/{}/ns/net", std::process::id())).unwrap();
+        let (path_tx, path_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let proc_tid_netns = format!("/proc/{}/ns/net", nix::unistd::gettid());
+            path_tx.send(proc_tid_netns).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let proc_netns = path_rx.recv().unwrap();
+        let res = recordable_netns_path(&sid, &proc_netns);
+        drop(done_tx);
+        handle.join().unwrap();
+
+        let recorded = res.unwrap();
         assert_eq!(recorded, pin.to_string_lossy());
         assert!(is_pinned_netns(&pin));
+        assert!(!is_host_netns(&pin).unwrap());
 
         remove_netns(&pin).unwrap();
         std::fs::remove_dir(pin.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_proc_reference_to_host_netns_is_rejected_without_pinning() {
+        let sid = format!("netns-pin-host-reject-{}", std::process::id());
+        let pin = netns_pin_path(&sid);
+        let host_proc_netns = format!("/proc/{}/ns/net", std::process::id());
+
+        let err = recordable_netns_path(&sid, &host_proc_netns).unwrap_err();
+        assert!(
+            err.to_string().contains("Host networking requested"),
+            "unexpected error: {:#}",
+            err
+        );
+        assert!(!is_pinned_netns(&pin));
+        assert!(!pin.exists());
+    }
+
+    #[test]
+    fn verify_pinned_netns_not_host_releases_host_pin() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("netns-pin");
+        pin_netns(Path::new("/proc/self/ns/net"), &pin).unwrap();
+        assert!(is_pinned_netns(&pin));
+
+        let err = verify_pinned_netns_not_host(&pin, "/proc/1/ns/net").unwrap_err();
+        assert!(
+            err.to_string().contains("Host networking requested"),
+            "unexpected error: {:#}",
+            err
+        );
+        assert!(!is_pinned_netns(&pin));
+        assert!(!pin.exists());
+    }
+
+    #[test]
+    fn should_rescan_netns_rejects_host_and_missing_paths() {
+        assert!(!should_rescan_netns("/proc/self/ns/net"));
+        assert!(!should_rescan_netns(&format!(
+            "/proc/{}/ns/net",
+            std::process::id()
+        )));
+        assert!(!should_rescan_netns("/proc/0/ns/net"));
+    }
+
+    #[test]
+    fn should_rescan_netns_allows_isolated_namespace() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let allowed = std::thread::spawn(|| {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let thread_netns = format!(
+                "/proc/{}/task/{}/ns/net",
+                nix::unistd::getpid(),
+                nix::unistd::gettid()
+            );
+            should_rescan_netns(&thread_netns)
+        })
+        .join()
+        .unwrap();
+        assert!(allowed);
     }
 }
 
