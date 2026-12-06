@@ -1203,7 +1203,7 @@ impl PciConfiguration {
                             let bar_type = PciBarRegionType::Memory64BitRegion;
 
                             self.bars[bar_idx].addr = value;
-                            self.bars[bar_idx - 1].addr = self.registers[reg_idx - 1];
+                            self.bars[bar_idx - 1].addr = self.registers[reg_idx - 1] & mask2;
 
                             return Some(BarProgrammingParams {
                                 bar_idx: bar_idx - 1,
@@ -1952,6 +1952,60 @@ pub(crate) mod tests {
                 );
                 assert_eq!(config.get_device_bar_addr(0), new_base);
                 assert!(config.bar_allocated(0));
+            }
+        }
+    }
+
+    #[test]
+    fn test_reprogram_64bit_bar() {
+        for prefetchable in [
+            PciBarPrefetchable::NotPrefetchable,
+            PciBarPrefetchable::Prefetchable,
+        ] {
+            let bus = Arc::new(PciBus::new(0));
+            let mut config = create_new_config(&bus);
+            let bar = PciBarConfiguration {
+                bar_idx: 0,
+                bar_type: PciBarRegionType::Memory64BitRegion,
+                prefetchable,
+                addr: 0x1_0000_1000,
+                size: 0x1000,
+            };
+            config.add_device_bar(&bar).unwrap();
+
+            // Reuse an address after moving away and after disabling the BAR.
+            for (old_base, new_base) in [
+                (0x1_0000_1000, 0x1_0000_2000),
+                (0x1_0000_2000, 0x1_0000_3000),
+                (0x1_0000_3000, 0x1_0000_2000),
+                (0x1_0000_2000, 0),
+                (0, 0x1_0000_2000),
+            ] {
+                assert!(config.write_u32(0x10, new_base as u32));
+                assert!(config.write_u32(0x14, (new_base >> 32) as u32));
+                assert_eq!(
+                    config.get_bar_programming_params(),
+                    Some(BarProgrammingParams {
+                        bar_idx: 0,
+                        bar_type: PciBarRegionType::Memory64BitRegion,
+                        old_base,
+                        new_base,
+                        len: bar.size,
+                    }),
+                    "{:?}",
+                    prefetchable
+                );
+                assert_eq!(
+                    config.get_device_bar_addr(0),
+                    new_base,
+                    "{:?}",
+                    prefetchable
+                );
+                assert_eq!(config.bar_allocated(0), new_base != 0);
+
+                assert!(config.write_u32(0x10, new_base as u32));
+                assert!(config.write_u32(0x14, (new_base >> 32) as u32));
+                assert_eq!(config.get_bar_programming_params(), None);
             }
         }
     }
