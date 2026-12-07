@@ -437,7 +437,29 @@ somebody asks for them:
   reproduce, then collect the output of `kata-collect-data.sh`, which gathers
   the configuration and the runtime, agent and hypervisor logs in one go.
 
-Hand those to the user and let them write the report, following the bug
+For production failures, also use
+[`docs/how-to/report-a-production-failure.md`](docs/how-to/report-a-production-failure.md).
+It helps distinguish incident evidence from a later reproduction and identify
+the precise container manager, shim, guest agent or hypervisor operation that
+failed. Use the [runtime comparison map](#how-to-look) for Go and Rust
+runtime counterparts, and consult the [project overview](#project-overview)
+for other components, including the guest agent. Do not reproduce disruptively
+merely to satisfy the checklist.
+
+When a deeper investigation is needed, read the troubleshooting guide's
+[debug console instructions](docs/Developer-Guide.md#set-up-a-debug-console)
+and [`docs/Debug-shim-guide.md`](docs/Debug-shim-guide.md) for runtime
+debugging. These require additional runtime setup, and the latter currently
+covers the Go shim with Delve; check applicability to `runtime-rs` rather than
+assuming it. Use the [project glossary](Glossary.md) for terminology
+rather than inventing names for existing components.
+
+If the evidence suggests an isolation breach or other security vulnerability,
+ask the user to follow [SECURITY.md](SECURITY.md#how-to-report), not to open a
+public GitHub issue or pull request for it.
+
+Otherwise, hand these materials to the user and let them write the report,
+following the bug
 [template](https://github.com/kata-containers/.github/blob/main/.github/ISSUE_TEMPLATE/bug_report.md).
 
 ## Pull requests
@@ -460,5 +482,7 @@ Hand those to the user and let them write the report, following the bug
 - [`docs/migrating-config-go-runtime-to-runtime-rs.md`](docs/migrating-config-go-runtime-to-runtime-rs.md) — how the two runtimes differ
 - [`docs/how-to/how-to-set-sandbox-config-kata.md`](docs/how-to/how-to-set-sandbox-config-kata.md) — the annotation reference
 - [`docs/Documentation-Requirements.md`](docs/Documentation-Requirements.md) — documentation style rules
+- [`docs/doc-contributing.md`](docs/doc-contributing.md) — documentation site, navigation and local preview
+- [`Glossary.md`](Glossary.md) — the project terminology reference
 - [`tests/README.md`](tests/README.md) — the test suites and how to run them
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — the project-wide process, patch format and review flow
