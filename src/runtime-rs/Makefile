@@ -1098,7 +1098,16 @@ clean-generated-files:
 	@rm -f $(GENERATED_FILES)
 
 ##TARGET check: run test
-check: $(GENERATED_FILES) standard_rust_check
+check: $(GENERATED_FILES) standard_rust_check check-backend-features
+
+##TARGET check-backend-features: Verify backend graphs and compile the Dragonball-only runtime
+check-backend-features: $(GENERATED_FILES)
+	bash tests/check-backend-features.sh $(TRIPLE)
+ifneq ($(filter $(ARCH),$(ARCH_SUPPORT_DB)),)
+	cargo check --locked -p runtime-rs --target $(TRIPLE) --no-default-features --features dragonball
+endif
+
+.PHONY: check-backend-features
 
 ##TARGET run: build and run agent
 run:

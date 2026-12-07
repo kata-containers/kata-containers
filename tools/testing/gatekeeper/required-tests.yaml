@@ -119,6 +119,13 @@ mapping:
     # Checks that static checks are passing
     names:
       - Cargo Deny Check / cargo-deny (bans licenses sources)
+      # static-checks.yaml: each backend must build and pass virtual-runtime tests.
+      - Static checks / runtime-rs-backend (cloud-hypervisor)
+      - Static checks / runtime-rs-backend (dragonball)
+      - Static checks / runtime-rs-backend (firecracker)
+      - Static checks / runtime-rs-backend (openvmm)
+      - Static checks / runtime-rs-backend (qemu)
+      - Static checks / runtime-rs-backend (remote)
       # static-checks.yaml (build-checks.yaml)
       - Static checks / build-checks / check (make check, agent-ctl, src/tools/agent-ctl, rust, protobuf-compiler, clang, ubuntu-24.04)
       - Static checks / build-checks / check (make check, agent, src/agent, rust, libdevmapper, libseccomp, protobuf-compiler, clang, ub...

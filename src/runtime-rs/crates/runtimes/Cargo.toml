@@ -66,11 +66,14 @@ virt_container = { optional = true, workspace = true }
 wasm_container = { optional = true, workspace = true }
 
 [features]
-default = ["virt"]
+default = ["cloud-hypervisor", "firecracker", "qemu", "remote", "virt"]
 linux = ["linux_container"]
 virt = ["virt_container"]
 wasm = ["wasm_container"]
 
 cloud-hypervisor = ["virt_container/cloud-hypervisor"]
 dragonball = ["virt_container/dragonball"]
+firecracker = ["virt_container/firecracker"]
 openvmm = ["virt_container/openvmm"]
+qemu = ["virt_container/qemu"]
+remote = ["virt_container/remote"]

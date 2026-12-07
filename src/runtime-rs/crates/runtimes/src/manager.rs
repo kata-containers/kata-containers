@@ -1893,13 +1893,7 @@ mod tests {
     fn test_load_config_in_fresh_process() {
         let tmpdir = tempfile::tempdir().unwrap();
         let path = tmpdir.path().join("configuration.toml");
-        std::fs::write(
-            &path,
-            "[hypervisor.qemu]\npath = \"/bin/sh\"\nkernel = \"/bin/sh\"\nimage = \"/bin/sh\"\n\
-             [agent.kata]\n[runtime]\nname = \"virt_container\"\nhypervisor_name = \"qemu\"\n\
-             agent_name = \"kata\"\n",
-        )
-        .unwrap();
+        write_qemu_config(&path, "/bin/sh");
         let options = protocols::runtimeoptions::Options {
             config_path: path.to_string_lossy().to_string(),
             ..Default::default()
@@ -1912,6 +1906,8 @@ mod tests {
     }
 
     fn write_qemu_config(path: &Path, hypervisor_path: &str) {
+        // These fixtures exercise configuration loading, not the QEMU driver.
+        kata_types::config::QemuConfig::new().register();
         std::fs::write(
             path,
             format!(
