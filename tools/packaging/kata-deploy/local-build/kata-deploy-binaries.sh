@@ -1729,12 +1729,16 @@ install_shim_v2_rust() {
 	runtime_rs_last_commit="$(get_last_modification "${repo_root_dir}/src/runtime-rs")"
 	local protocols_last_commit
 	protocols_last_commit="$(get_last_modification "${repo_root_dir}/src/libs/protocols")"
+	local cargo_revision
+	cargo_revision=$(merge_two_hashes \
+		"$(get_last_modification "${repo_root_dir}/Cargo.toml")" \
+		"$(get_last_modification "${repo_root_dir}/Cargo.lock")")
 	local GO_VERSION
 	GO_VERSION="$(get_from_kata_deps ".languages.golang.meta.newest-version")"
 	local RUST_VERSION
 	RUST_VERSION="$(get_from_kata_deps ".languages.rust.meta.newest-version")"
 
-	latest_artefact="$(get_kata_version)-${runtime_rs_last_commit}-${protocols_last_commit}-${RUST_VERSION}"
+	latest_artefact="$(get_kata_version)-${runtime_rs_last_commit}-${protocols_last_commit}-${cargo_revision}-${RUST_VERSION}"
 	latest_builder_image="$(get_shim_v2_image_name)"
 
 	install_cached_tarball_component \
