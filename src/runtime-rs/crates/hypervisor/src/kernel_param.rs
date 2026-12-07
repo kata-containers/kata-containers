@@ -8,11 +8,13 @@
 use anyhow::Context;
 use anyhow::{anyhow, Result};
 
+use crate::param::KERNEL_KV_DELIMITER;
 use crate::{
-    VM_ROOTFS_DRIVER_BLK, VM_ROOTFS_DRIVER_BLK_CCW, VM_ROOTFS_DRIVER_MMIO, VM_ROOTFS_DRIVER_PMEM,
-    VM_ROOTFS_ROOT_BLK, VM_ROOTFS_ROOT_PMEM,
+    Param, VM_ROOTFS_DRIVER_BLK, VM_ROOTFS_DRIVER_BLK_CCW, VM_ROOTFS_DRIVER_MMIO,
+    VM_ROOTFS_DRIVER_PMEM, VM_ROOTFS_ROOT_BLK, VM_ROOTFS_ROOT_PMEM,
 };
 use kata_types::config::hypervisor::{parse_kernel_verity_params, VERITY_BLOCK_SIZE_BYTES};
+#[cfg(has_kernel_params)]
 use kata_types::config::LOG_VPORT_OPTION;
 use kata_types::fs::{
     VM_ROOTFS_FILESYSTEM_EROFS, VM_ROOTFS_FILESYSTEM_EXT4, VM_ROOTFS_FILESYSTEM_XFS,
@@ -20,9 +22,9 @@ use kata_types::fs::{
 
 // Port where the agent will send the logs. Logs are sent through the vsock in cases
 // where the hypervisor has no console.sock, i.e dragonball
+#[cfg(has_kernel_params)]
 const VSOCK_LOGS_PORT: &str = "1025";
 
-const KERNEL_KV_DELIMITER: &str = "=";
 const KERNEL_PARAM_DELIMITER: char = ' ';
 
 // Split kernel params on spaces, but keep quoted substrings intact.
@@ -93,33 +95,6 @@ fn kernel_verity_root_flags(rootfs_type: &str) -> Result<String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Param {
-    pub key: String,
-    pub value: String,
-}
-
-impl Param {
-    pub fn new(key: &str, value: &str) -> Self {
-        Param {
-            key: key.to_owned(),
-            value: value.to_owned(),
-        }
-    }
-
-    pub fn to_string(&self) -> Result<String> {
-        if self.key.is_empty() && self.value.is_empty() {
-            Err(anyhow!("Empty key and value"))
-        } else if self.key.is_empty() {
-            Err(anyhow!("Empty key"))
-        } else if self.value.is_empty() {
-            Ok(self.key.to_string())
-        } else {
-            Ok(format!("{}{}{}", self.key, KERNEL_KV_DELIMITER, self.value))
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub(crate) struct KernelParams {
     params: Vec<Param>,
@@ -185,6 +160,7 @@ impl KernelParams {
         Ok(params)
     }
 
+    #[cfg(has_kernel_params)]
     pub(crate) fn new(debug: bool) -> Self {
         // default kernel params
         let mut params = vec![
@@ -330,6 +306,7 @@ impl KernelParams {
         Ok(params)
     }
 
+    #[cfg(has_kernel_params)]
     pub(crate) fn append(&mut self, params: &mut KernelParams) {
         self.params.append(&mut params.params);
     }

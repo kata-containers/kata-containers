@@ -55,6 +55,7 @@ fn main() {
         has_firecracker: { all(feature = "firecracker", backend_arch) },
         has_openvmm: { all(feature = "openvmm", backend_arch) },
         has_image_rootfs_kernel_params: { any(feature = "qemu", has_dragonball, has_cloud_hypervisor) },
+        has_kernel_params: { any(has_image_rootfs_kernel_params, has_firecracker, has_openvmm) },
     }
 
     #[cfg(feature = "openvmm")]
