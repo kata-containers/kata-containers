@@ -118,8 +118,6 @@ ifneq ($(filter-out qemu remote,$(SELECTED_BACKENDS)),)
     $(error Only qemu and remote backend builds are supported on $(ARCH))
 endif
 endif
-    override USE_BUILTIN_DB := $(if $(filter dragonball,$(SELECTED_BACKENDS)),true,false)
-    override USE_OPENVMM := $(if $(filter openvmm,$(SELECTED_BACKENDS)),true,false)
     SELECTED_HYPERVISORS := $(patsubst cloud-hypervisor,$(HYPERVISOR_CLH),$(patsubst openvmm,$(HYPERVISOR_OPENVMM),$(SELECTED_BACKENDS)))
     HYPERVISOR ?= $(firstword $(SELECTED_HYPERVISORS))
 ifeq ($(filter $(HYPERVISOR),$(SELECTED_HYPERVISORS)),)
@@ -311,8 +309,9 @@ MONITOR_DIR = $(CLI_DIR)/kata-monitor
 SOURCES := $(shell find . 2>&1 | grep -E '.*\.(c|h|go)$$')
 VERSION := ${shell cat ./VERSION}
 
-# List of configuration files to build and install
+# Configuration generation rules and the subset to install.
 CONFIGS =
+INSTALL_CONFIGS = $(CONFIGS)
 CONFIG_PATHS =
 SYSCONFIG_PATHS =
 # List of hypervisors known for the current architecture
@@ -685,7 +684,7 @@ ifneq (,$(REMOTE))
     DEFSANDBOXCGROUPONLY_REMOTE := true
 endif
 
-ifeq ($(USE_OPENVMM),true)
+ifneq ($(filter true,$(USE_OPENVMM))$(filter openvmm,$(SELECTED_BACKENDS)),)
     KNOWN_HYPERVISORS += $(HYPERVISOR_OPENVMM)
     CONFIG_FILE_OPENVMM = configuration-openvmm-azure-runtime-rs.toml
     CONFIG_OPENVMM = config/$(CONFIG_FILE_OPENVMM)
@@ -741,13 +740,13 @@ ifneq ($(strip $(RUNTIME_RS_BACKENDS)),)
     BACKEND_CONFIGS_openvmm := $(CONFIG_OPENVMM)
     BACKEND_CONFIGS_qemu := $(filter config/configuration-qemu%,$(CONFIGS))
     BACKEND_CONFIGS_remote := $(CONFIG_REMOTE)
-    CONFIGS := $(sort $(foreach backend,$(SELECTED_BACKENDS),$(BACKEND_CONFIGS_$(backend))))
+    INSTALL_CONFIGS := $(sort $(foreach backend,$(SELECTED_BACKENDS),$(BACKEND_CONFIGS_$(backend))))
     KNOWN_HYPERVISORS := $(filter $(SELECTED_HYPERVISORS),$(KNOWN_HYPERVISORS))
 ifneq ($(filter-out $(KNOWN_HYPERVISORS),$(SELECTED_HYPERVISORS)),)
     $(error No configuration available for $(filter-out $(KNOWN_HYPERVISORS),$(SELECTED_HYPERVISORS)) on $(ARCH))
 endif
-    CONFIG_PATHS := $(addprefix $(CONFDIR)/,$(notdir $(CONFIGS)))
-    SYSCONFIG_PATHS := $(addprefix $(SYSCONFDIR)/,$(notdir $(CONFIGS)))
+    CONFIG_PATHS := $(addprefix $(CONFDIR)/,$(notdir $(INSTALL_CONFIGS)))
+    SYSCONFIG_PATHS := $(addprefix $(SYSCONFDIR)/,$(notdir $(INSTALL_CONFIGS)))
 endif
 # list of variables the user may wish to override
 USER_VARS += ARCH
@@ -1202,9 +1201,9 @@ show-summary: show-header
 	@printf "\tbinaries to install :\n"
 	@printf \
           "$(foreach b,$(sort $(SHIMV2)),$(shell printf "\\t - $(shell readlink -m $(DESTDIR)/$(BINDIR)/$(b))\\\n"))"
-	@printf "\tconfigs to install (CONFIGS) :\n"
+	@printf "\tconfigs to install (INSTALL_CONFIGS) :\n"
 	@printf \
-	  "$(foreach c,$(sort $(CONFIGS)),$(shell printf "\\t - $(c)\\\n"))"
+	  "$(foreach c,$(sort $(INSTALL_CONFIGS)),$(shell printf "\\t - $(c)\\\n"))"
 	@printf "\tinstall paths (CONFIG_PATHS) :\n"
 	@printf \
 	  "$(foreach c,$(sort $(CONFIG_PATHS)),$(shell printf "\\t - $(c)\\\n"))"
@@ -1261,12 +1260,14 @@ codecov-html: check_tarpaulin
 install-runtime: runtime
 	install -D $(TARGET_PATH) $(DESTDIR)$(BINDIR)/$(notdir $(TARGET_PATH))
 
-install-configs: $(CONFIGS)
-	$(foreach f,$(CONFIGS),$(call INSTALL_FILE,$f,$(dir $(CONFIG_PATH)))) \
+install-configs: $(INSTALL_CONFIGS)
+	$(foreach f,$(INSTALL_CONFIGS),$(call INSTALL_FILE,$f,$(dir $(CONFIG_PATH)))) \
 	ln -sf $(DEFAULT_HYPERVISOR_CONFIG) $(DESTDIR)/$(CONFIG_PATH)
 ifeq ($(ARCH),powerpc64le)
+ifneq ($(filter $(CONFIG_QEMU),$(INSTALL_CONFIGS)),)
 	sed -i 's|^image = .*|initrd = "$(PREFIX)/share/kata-containers/kata-containers-initrd.img"|' \
 		$(DESTDIR)$(CONFIG_PATH_QEMU)
+endif
 endif
 
 .PHONY: \

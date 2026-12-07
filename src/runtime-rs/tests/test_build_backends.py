@@ -119,6 +119,30 @@ class BackendBuildTests(unittest.TestCase):
         self.assertTrue(set(CONFIGS.values()).issubset(names))
         self.assertEqual(os.readlink(self.installed() / "configuration.toml"), CONFIGS["qemu"])
 
+    def test_explicit_config_generation_with_backend_selection(self):
+        backends = ("cloud-hypervisor", "openvmm")
+        configs = [f"config/{CONFIGS[backend]}" for backend in backends]
+        self.make("RUNTIME_RS_BACKENDS=dragonball", *configs)
+        self.make("RUNTIME_RS_BACKENDS=dragonball", "install-configs")
+        for backend, config in zip(backends, configs):
+            self.assertTrue((self.runtime / config).is_file())
+            self.assertFalse((self.installed() / CONFIGS[backend]).exists())
+
+    def test_powerpc_qemu_rewrite_follows_install_selection(self):
+        self.make("ARCH=powerpc64le", "RUNTIME_RS_BACKENDS=remote", "install-configs")
+        qemu = self.installed() / CONFIGS["qemu"]
+        self.assertFalse(qemu.exists())
+        self.assertTrue((self.installed() / "configuration.toml").is_file())
+
+        for backends in ("qemu", "remote,qemu"):
+            with self.subTest(backends=backends):
+                shutil.rmtree(self.root / "install")
+                self.make("ARCH=powerpc64le", f"RUNTIME_RS_BACKENDS={backends}", "install-configs")
+                self.assertIn(
+                    'initrd = "/opt/kata/share/kata-containers/kata-containers-initrd.img"',
+                    qemu.read_text().splitlines(),
+                )
+
     def test_switching_features_reinvokes_cargo(self):
         self.make("runtime")
         self.make("RUNTIME_RS_BACKENDS=dragonball", "runtime")
