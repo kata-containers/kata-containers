@@ -641,8 +641,11 @@ get_latest_nvidia_ctk_version() {
 	get_from_kata_deps ".externals.nvidia.ctk.version"
 }
 
-get_latest_nvidia_nvrc_version() {
-	get_from_kata_deps ".externals.nvrc.version"
+get_nvidia_nvrc_cache_key() {
+	local version url
+	version=$(get_from_kata_deps ".externals.nvrc.version")
+	url=$(get_from_kata_deps ".externals.nvrc.url")
+	echo "${version}-$(printf '%s' "${url}" | sha256sum | cut -c1-9)"
 }
 
 get_latest_upx_version() {
@@ -738,7 +741,7 @@ install_image() {
 			latest_artefact+="-$(get_nvidia_driver_cache_key)"
 			latest_artefact+="-$(get_latest_nvidia_ctk_version)"
 			latest_artefact+="-$(get_latest_nvidia_dcgm_version)"
-			latest_artefact+="-$(get_latest_nvidia_nvrc_version)"
+			latest_artefact+="-$(get_nvidia_nvrc_cache_key)"
 			latest_artefact+="-$(get_latest_upx_version)"
 			latest_artefact+="-$(get_latest_nvidia_nvat_version)"
 			latest_artefact+="-$(get_latest_nvidia_repo_version)"
@@ -759,7 +762,7 @@ install_image() {
 		latest_artefact+="-$(get_nvidia_driver_cache_key)"
 		latest_artefact+="-$(get_latest_nvidia_ctk_version)"
 		latest_artefact+="-$(get_latest_nvidia_dcgm_version)"
-		latest_artefact+="-$(get_latest_nvidia_nvrc_version)"
+		latest_artefact+="-$(get_nvidia_nvrc_cache_key)"
 		latest_artefact+="-$(get_latest_upx_version)"
 		latest_artefact+="-$(get_latest_nvidia_repo_version)"
 	fi
@@ -771,7 +774,7 @@ install_image() {
 		# or container-toolkit versions.  That lets a single base image back
 		# multiple driver-specific gpu extensions.
 		latest_artefact+="-$(get_latest_kernel_nvidia_artefact_and_builder_image_version)"
-		latest_artefact+="-$(get_latest_nvidia_nvrc_version)"
+		latest_artefact+="-$(get_nvidia_nvrc_cache_key)"
 		latest_artefact+="-$(get_latest_upx_version)"
 	fi
 
@@ -1091,7 +1094,7 @@ install_initrd() {
 			latest_artefact+="-$(get_nvidia_driver_cache_key)"
 			latest_artefact+="-$(get_latest_nvidia_ctk_version)"
 			latest_artefact+="-$(get_latest_nvidia_dcgm_version)"
-			latest_artefact+="-$(get_latest_nvidia_nvrc_version)"
+			latest_artefact+="-$(get_nvidia_nvrc_cache_key)"
 			latest_artefact+="-$(get_latest_upx_version)"
 			latest_artefact+="-$(get_latest_nvidia_nvat_version)"
 			latest_artefact+="-$(get_latest_nvidia_repo_version)"
@@ -1109,7 +1112,7 @@ install_initrd() {
 		latest_artefact+="-$(get_nvidia_driver_cache_key)"
 		latest_artefact+="-$(get_latest_nvidia_ctk_version)"
 		latest_artefact+="-$(get_latest_nvidia_dcgm_version)"
-		latest_artefact+="-$(get_latest_nvidia_nvrc_version)"
+		latest_artefact+="-$(get_nvidia_nvrc_cache_key)"
 		latest_artefact+="-$(get_latest_upx_version)"
 		latest_artefact+="-$(get_latest_nvidia_repo_version)"
 	fi
