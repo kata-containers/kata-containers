@@ -395,6 +395,29 @@
       "patch": []
     },
     {
+      "description": "top layer omitted and emptyDir duplicated to keep the storage count",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1",
+          "value": {
+            "driver": "local",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "local",
+            "mount_point": "/run/kata-containers/shared/containers/0000000000000000000000000000000000000000000000000000000000000000/rootfs/local/scratch",
+            "options": [
+              "mode=0777"
+            ],
+            "source": "local",
+            "shared": false
+          }
+        }
+      ]
+    },
+    {
       "description": "top layer omitted",
       "allowed": false,
       "base": "create-container",
