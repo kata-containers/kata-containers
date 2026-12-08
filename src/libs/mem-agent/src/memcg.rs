@@ -1241,12 +1241,16 @@ impl MemCG {
                         ei.last_min_lru_anon = ci.min_lru_anon;
                     }
 
-                    let swap_not_available = match self.swap_not_available() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            ret = Err(anyhow!("swap_not_available failed: {e:?}"));
-                            break 'main_loop;
+                    let swap_not_available = if swap {
+                        match self.swap_not_available() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                ret = Err(anyhow!("swap_not_available failed: {e:?}"));
+                                break 'main_loop;
+                            }
                         }
+                    } else {
+                        true
                     };
 
                     // get swapiness
