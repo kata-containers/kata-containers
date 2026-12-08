@@ -1,0 +1,58 @@
+From b839ab92135b33fbda0a12d64fadc3ef71235dcf Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Thu, 18 Jan 2024 20:29:36 +0800
+Subject: [PATCH 44/58] x86/pvm: Allow to install a system interrupt handler
+
+Add pvm_sysvec_install() to install a system interrupt handler into PVM
+system interrupt handler table.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/include/asm/idtentry.h | 10 +++++++++-
+ arch/x86/kernel/pvm.c           |  8 ++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/include/asm/idtentry.h b/arch/x86/include/asm/idtentry.h
+index abd637e54e94..56cecaff19e3 100644
+--- a/arch/x86/include/asm/idtentry.h
++++ b/arch/x86/include/asm/idtentry.h
+@@ -462,11 +462,19 @@ __visible noinstr void func(struct pt_regs *regs,			\
+ void idt_install_sysvec(unsigned int n, const void *function);
+ void fred_install_sysvec(unsigned int vector, const idtentry_t function);
+ 
++#ifdef CONFIG_PVM_GUEST
++void pvm_install_sysvec(unsigned int vector, const idtentry_t function);
++#else
++static inline void pvm_install_sysvec(unsigned int vector, const idtentry_t function) { }
++#endif
++
+ #define sysvec_install(vector, function) {				\
+ 	if (IS_ENABLED(CONFIG_X86_FRED))				\
+ 		fred_install_sysvec(vector, function);			\
+-	if (!cpu_feature_enabled(X86_FEATURE_FRED))			\
++	if (!cpu_feature_enabled(X86_FEATURE_FRED)) {			\
+ 		idt_install_sysvec(vector, asm_##function);		\
++		pvm_install_sysvec(vector, function);			\
++	}								\
+ }
+ 
+ #else /* !__ASSEMBLER__ */
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 63b749c7a1b5..4877c3ab5a02 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -164,6 +164,14 @@ static idtentry_t pvm_sysvec_table[NR_SYSTEM_VECTORS] __ro_after_init = {
+ #endif
+ };
+ 
++void __init pvm_install_sysvec(unsigned int sysvec, const idtentry_t handler)
++{
++	if (WARN_ON_ONCE(sysvec < FIRST_SYSTEM_VECTOR))
++		return;
++	if (!WARN_ON_ONCE(pvm_sysvec_table[sysvec - FIRST_SYSTEM_VECTOR]))
++		pvm_sysvec_table[sysvec - FIRST_SYSTEM_VECTOR] = handler;
++}
++
+ static __always_inline void pvm_handle_sysvec(struct pt_regs *regs, unsigned long vector)
+ {
+ 	unsigned int index = array_index_nospec(vector - FIRST_SYSTEM_VECTOR,
