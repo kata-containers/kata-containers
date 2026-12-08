@@ -6,13 +6,14 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
+    io::{Read, Write},
     path::PathBuf,
 };
 
 use anyhow::{anyhow, Context, Result};
 use containerd_shim_protos::{
     protobuf::Message,
+    sandbox_api::SandboxCheckpointCapabilities,
     types::introspection::{RuntimeInfo, RuntimeVersion},
 };
 use nix::{
@@ -147,6 +148,22 @@ fn show_version(err: Option<anyhow::Error>) {
 }
 
 fn show_info() -> Result<()> {
+    runtimes::virt_container::register_hypervisor_plugins();
+    let mut input = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut input)
+        .context("read runtime options")?;
+    let options = if input.is_empty() {
+        None
+    } else {
+        Some(
+            containerd_shim_protos::protobuf::well_known_types::any::Any::parse_from_bytes(&input)
+                .context("decode runtime options Any")?,
+        )
+    };
+    let supported = common::config::pod_checkpoint_profile_supported(
+        options.as_ref().map(|options| options.value.as_slice()),
+    );
     let mut version = RuntimeVersion::new();
     version.version = config::RUNTIME_VERSION.to_string();
     version.revision = config::RUNTIME_GIT_COMMIT.to_string();
@@ -154,6 +171,16 @@ fn show_info() -> Result<()> {
     let mut info = RuntimeInfo::new();
     info.name = config::CONTAINERD_RUNTIME_NAME.to_string();
     info.version = Some(version).into();
+    info.sandbox_checkpoint_capabilities = Some(SandboxCheckpointCapabilities {
+        checkpoint: supported,
+        restore: supported,
+        prepare_restore: supported,
+        deferred_start: supported,
+        operation_cancellation: supported,
+        checkpoint_storage_isolation: supported,
+        ..Default::default()
+    })
+    .into();
     info.annotations.insert(
         RUNTIME_ALLOW_MOUNTS.to_string(),
         "mkdir/*,format/*,erofs".to_string(),
