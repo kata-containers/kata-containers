@@ -395,14 +395,45 @@ class ShippedRulesTests(unittest.TestCase):
                                  expected)
 
     def test_unmapped_paths_affect_both_runtimes(self):
-        # No rule narrows to a single runtime yet, and only the rules named
-        # in EXPECTED affect none
-        for path in ("src/agent/x.rs", "versions.yaml", "Makefile",
-                     ".github/workflows/ci.yaml"):
+        # Only the runtime trees narrow to a single runtime, and only the
+        # rules named in EXPECTED affect none
+        for path in ("src/agent/x.rs", "src/libs/kata-types/x.rs",
+                     "versions.yaml", "Makefile", ".github/workflows/ci.yaml"):
             with self.subTest(path=path):
                 runtimes = selection.get_selection([path],
                                                    self.config).runtimes
                 self.assertEqual(runtimes, set(selection.RUNTIMES))
+
+    def test_runtime_trees_affect_their_runtime_and_select_everything(self):
+        everything = set(self.config["mapping"])
+        for path, runtimes in (
+                ("src/runtime/pkg/x.go", {"go"}),
+                ("src/runtime-rs/crates/x.rs", {"rust"}),
+                ("src/dragonball/src/x.rs", {"rust"})):
+            with self.subTest(path=path):
+                self.assertEqual(selection.get_selection([path], self.config),
+                                 (everything, runtimes))
+
+    def test_runtime_trees_are_not_confused_with_each_other(self):
+        # "src/runtime/*" must not match "src/runtime-rs/..."
+        runtimes = selection.get_selection(["src/runtime-rs/x"],
+                                           self.config).runtimes
+        self.assertEqual(runtimes, {"rust"})
+
+    def test_changes_to_both_runtime_trees_affect_both(self):
+        for changed in (["src/runtime/x.go", "src/runtime-rs/x.rs"],
+                        ["src/runtime/x.go", "src/dragonball/x.rs"],
+                        ["src/runtime-rs/x.rs", "src/agent/x.rs"],
+                        ["src/runtime/x.go", "versions.yaml"]):
+            with self.subTest(changed=changed):
+                self.assertEqual(
+                    selection.get_selection(changed, self.config).runtimes,
+                    set(selection.RUNTIMES))
+
+    def test_docs_do_not_widen_a_runtime_tree_change(self):
+        self.assertEqual(
+            selection.get_selection(["docs/a.md", "src/runtime/x.go"],
+                                    self.config).runtimes, {"go"})
 
     def test_docs_do_not_widen_the_runtimes(self):
         config = copy.deepcopy(self.config)
