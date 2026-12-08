@@ -1,0 +1,45 @@
+From 679ea75814db4303fc8b376dc55f24347ac4140e Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 5 Dec 2022 20:45:35 +0800
+Subject: [PATCH 17/58] x86/kexec: Use a RIP-relative reference to
+ saved_context
+
+The copied kexec relocation code runs at a different virtual address
+from the one it was linked at. Loading saved_context with a 32-bit
+absolute immediate is not compatible with PIE linking.
+
+Store its address in a file-local 64-bit slot in the relocation
+image and load it through a RIP-relative reference when restoring
+the GDT.
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/relocate_kernel_64.S | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/kernel/relocate_kernel_64.S b/arch/x86/kernel/relocate_kernel_64.S
+index aa76d08b2d4b..1ab4b85a5bbd 100644
+--- a/arch/x86/kernel/relocate_kernel_64.S
++++ b/arch/x86/kernel/relocate_kernel_64.S
+@@ -39,6 +39,9 @@ SYM_DATA(kexec_va_control_page, .quad 0)
+ SYM_DATA(kexec_pa_table_page, .quad 0)
+ SYM_DATA(kexec_pa_swap_page, .quad 0)
+ SYM_DATA_LOCAL(pa_backup_pages_map, .quad 0)
++#ifdef CONFIG_KEXEC_JUMP
++SYM_DATA_LOCAL(kexec_saved_context, .quad saved_context)
++#endif
+ SYM_DATA(kexec_debug_8250_mmio32, .quad 0)
+ SYM_DATA(kexec_debug_8250_port, .word 0)
+ 
+@@ -316,8 +319,8 @@ SYM_CODE_START_LOCAL_NOALIGN(virtual_mapped)
+ 
+ #ifdef CONFIG_KEXEC_JUMP
+ 	/* Saved in save_processor_state. */
+-	movq    $saved_context, %rax
+-	lgdt    saved_context_gdt_desc(%rax)
++	movq	kexec_saved_context(%rip), %rax
++	lgdt	saved_context_gdt_desc(%rax)
+ #endif
+ 
+ 	/* relocate_kernel() returns the re-entry point for next time */

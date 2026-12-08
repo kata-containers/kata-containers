@@ -1,0 +1,57 @@
+From d5818600f1cfd2f9d1bba0b7b1324fb4b482a848 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Wed, 16 Jul 2025 11:59:53 +0800
+Subject: [PATCH 09/58] asm-generic: Treat PIC .data.rel.ro sections as .rodata
+
+When running the compiler in PIC/PIE mode, it will emit data objects
+that are 'const' in the context of the program into the .data.rel.ro
+section if they contain absolute addresses of statically allocated
+global objects. This helps the dynamic loader distinguish between
+objects that are truly const from objects that will need to be fixed up
+by the loader before starting the program.
+
+This is not a concern for the kernel, but it does mean those
+.data.rel.ro input sections need to be handled. So treat them as
+.rodata.
+
+It also means some explicit uses of .rodata for global structures
+containing absolute addresses need to be changed to .data.rel.ro to
+prevent the linker from warning about incompatible section flags.
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ scripts/kallsyms.c    | 2 +-
+ tools/objtool/check.c | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
+index 4b0234e4b12f..e7d0965361f1 100644
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -352,7 +352,7 @@ static void write_src(void)
+ 	printf("#define ALGN .balign 4\n");
+ 	printf("#endif\n");
+ 
+-	printf("\t.section .rodata, \"a\"\n");
++	printf("\t.section .data.rel.ro, \"a\"\n");
+ 
+ 	output_label("kallsyms_num_syms");
+ 	printf("\t.long\t%u\n", table_cnt);
+diff --git a/tools/objtool/check.c b/tools/objtool/check.c
+index 592352504dc3..c27f52d57abf 100644
+--- a/tools/objtool/check.c
++++ b/tools/objtool/check.c
+@@ -2513,9 +2513,9 @@ static void mark_rodata(struct objtool_file *file)
+ 	 * Search for the following rodata sections, each of which can
+ 	 * potentially contain jump tables:
+ 	 *
+-	 * - .rodata: can contain GCC switch tables
+-	 * - .rodata.<func>: same, if -fdata-sections is being used
+-	 * - .data.rel.ro.c_jump_table: contains C annotated jump tables
++	 * - .rodata .data.rel.ro		: can contain GCC switch tables
++	 * - .rodata.<func> .data.rel.ro.<func>	: same, if -fdata-sections is being used
++	 * - .data.rel.ro.c_jump_table		: contains C annotated jump tables
+ 	 *
+ 	 * .rodata.str1.* sections are ignored; they don't contain jump tables.
+ 	 */
