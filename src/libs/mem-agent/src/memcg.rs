@@ -22,6 +22,8 @@ use tokio::time::Duration as TokioDuration;
 not do idle_fresh for this memcg.  */
 const IDLE_FRESH_IGNORE_SECS: i64 = 60;
 
+const EVICTION_BATCH_PAGES: usize = 4096;
+
 #[derive(Debug, Clone, Default)]
 pub struct SingleOptionConfig {
     pub disabled: Option<bool>,
@@ -1278,7 +1280,13 @@ impl MemCG {
                         swappiness
                     );
 
-                    match mglru::run_eviction(ci.memcg_id, ci.numa_id, ci.min_seq, swappiness, 1) {
+                    match mglru::run_eviction(
+                        ci.memcg_id,
+                        ci.numa_id,
+                        ci.min_seq,
+                        swappiness,
+                        EVICTION_BATCH_PAGES,
+                    ) {
                         Ok(_) => {}
                         Err(e) => {
                             error!(
