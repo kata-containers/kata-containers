@@ -188,7 +188,7 @@ includes (non-exhaustive):
 - `mem_agent_enable` (alias `enable`)
 - `memcg_disable`, `memcg_swap`, `memcg_swappiness_max`, `memcg_period_secs`,
   `memcg_period_psi_percent_limit`, `memcg_eviction_psi_percent_limit`,
-  `memcg_eviction_run_aging_count_min`
+  `memcg_eviction_run_aging_count_min`, `memcg_eviction_batch_pages`
 - `compact_disable`, `compact_period_secs`, `compact_period_psi_percent_limit`,
   `compact_psi_percent_limit`, `compact_sec_max`, `compact_order`,
   `compact_threshold`, `compact_force_times`

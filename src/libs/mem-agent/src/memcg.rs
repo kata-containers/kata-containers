@@ -22,8 +22,6 @@ use tokio::time::Duration as TokioDuration;
 not do idle_fresh for this memcg.  */
 const IDLE_FRESH_IGNORE_SECS: i64 = 60;
 
-const EVICTION_BATCH_PAGES: usize = 4096;
-
 #[derive(Debug, Clone, Default)]
 pub struct SingleOptionConfig {
     pub disabled: Option<bool>,
@@ -33,6 +31,7 @@ pub struct SingleOptionConfig {
     pub period_psi_percent_limit: Option<u8>,
     pub eviction_psi_percent_limit: Option<u8>,
     pub eviction_run_aging_count_min: Option<u64>,
+    pub eviction_batch_pages: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +59,7 @@ pub struct SingleConfig {
     pub period_psi_percent_limit: u8,
     pub eviction_psi_percent_limit: u8,
     pub eviction_run_aging_count_min: u64,
+    pub eviction_batch_pages: u64,
 }
 
 impl Default for SingleConfig {
@@ -72,6 +72,7 @@ impl Default for SingleConfig {
             period_psi_percent_limit: 1,
             eviction_psi_percent_limit: 1,
             eviction_run_aging_count_min: 3,
+            eviction_batch_pages: 4096,
         }
     }
 }
@@ -108,6 +109,9 @@ impl SingleConfig {
         }
         if let Some(p) = new_config.eviction_run_aging_count_min {
             self.eviction_run_aging_count_min = p;
+        }
+        if let Some(p) = new_config.eviction_batch_pages {
+            self.eviction_batch_pages = p;
         }
 
         need_reset
@@ -1289,7 +1293,7 @@ impl MemCG {
                         ci.numa_id,
                         ci.min_seq,
                         swappiness,
-                        EVICTION_BATCH_PAGES,
+                        config.eviction_batch_pages.max(1) as usize,
                     ) {
                         Ok(_) => {}
                         Err(e) => {
