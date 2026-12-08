@@ -71,6 +71,32 @@ pub fn load_runtime_config(
     load_config_file(annotations, &config_path)
 }
 
+/// Advertise Pod C/R only for the VM profiles implemented by runtime-rs.
+pub fn pod_checkpoint_profile_supported(runtime_options: Option<&[u8]>) -> bool {
+    let Ok((config, _)) = load_runtime_config(&HashMap::new(), runtime_options) else {
+        return false;
+    };
+    pod_checkpoint_config_supported(&config)
+}
+
+pub fn pod_checkpoint_config_supported(config: &TomlConfig) -> bool {
+    if !matches!(
+        config.runtime.hypervisor_name.as_str(),
+        "qemu" | "dragonball"
+    ) {
+        return false;
+    }
+    config
+        .hypervisor
+        .get(&config.runtime.hypervisor_name)
+        .is_some_and(|hypervisor| {
+            matches!(
+                hypervisor.shared_fs.shared_fs.as_deref(),
+                None | Some("none")
+            )
+        })
+}
+
 fn select_config_path(
     kata_conf_file: Option<String>,
     option: Option<&[u8]>,

@@ -5,15 +5,17 @@
 //
 
 use super::{
-    ContainerConfig, ContainerID, ContainerProcess,
+    CheckpointSandboxRequest, ContainerConfig, ContainerID, ContainerProcess,
     CreateSandboxRequest as InternalCreateSandboxRequest, ExecProcessRequest, KillRequest,
-    ResizePTYRequest, SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest,
+    PrepareRestoreOptions, ResizePTYRequest, RestoreSandboxRequest, SandboxCheckpointTask,
+    SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest, SandboxRestoreTask,
     SandboxStatusRequest, ShutdownRequest, StopSandboxRequest, TaskRequest, UpdateRequest,
     DEFAULT_SHM_SIZE,
 };
 
 use kata_types::{annotations::cri_containerd, mount::Mount};
 use std::{
+    collections::HashMap,
     convert::{From, TryFrom},
     path::PathBuf,
 };
@@ -146,7 +148,16 @@ impl TryFrom<sandbox_api::CreateSandboxRequest> for SandboxRequest {
             )
         };
 
-        let prepare_restore = None;
+        let prepare_restore =
+            from.prepare_restore
+                .into_option()
+                .map(|prepare| PrepareRestoreOptions {
+                    checkpoint_path: prepare.checkpoint_path,
+                    options: prepare.options,
+                    operation_id: prepare.operation_id,
+                    container_names: prepare.containers.into_iter().map(|c| c.name).collect(),
+                });
+
         let sandbox_config = SandboxConfig {
             sandbox_id: from.sandbox_id.clone(),
             hostname,
@@ -241,6 +252,92 @@ impl TryFrom<sandbox_api::ShutdownSandboxRequest> for SandboxRequest {
         Ok(SandboxRequest::ShutdownSandbox(SandboxID {
             sandbox_id: from.sandbox_id,
         }))
+    }
+}
+
+impl TryFrom<sandbox_api::CheckpointSandboxRequest> for SandboxRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(from: sandbox_api::CheckpointSandboxRequest) -> Result<Self> {
+        let metadata = from
+            .extensions
+            .get("io.containerd.cri.pod-checkpoint")
+            .ok_or_else(|| anyhow!("missing Pod checkpoint extension"))?;
+        let checkpoint = sandbox_api::PodCheckpointMetadata::parse_from_bytes(&metadata.value)
+            .context("decode Pod checkpoint extension")?;
+        Ok(SandboxRequest::CheckpointSandbox(
+            CheckpointSandboxRequest {
+                sandbox_id: from.sandbox_id,
+                operation_id: checkpoint.operation_id,
+                output_path: from.path,
+                tasks: from
+                    .containers
+                    .into_iter()
+                    .map(|c| SandboxCheckpointTask {
+                        checkpoint_key: c.name,
+                        task_id: c.id,
+                        rootfs_device_ids: Vec::new(),
+                    })
+                    .collect(),
+                options: from.annotations,
+                operation_timeout: None,
+            },
+        ))
+    }
+}
+
+impl TryFrom<sandbox_api::RestoreSandboxRequest> for SandboxRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(from: sandbox_api::RestoreSandboxRequest) -> Result<Self> {
+        let metadata = from
+            .extensions
+            .get("io.containerd.cri.pod-restore")
+            .ok_or_else(|| anyhow!("missing Pod restore extension"))?;
+        let prepare = sandbox_api::SandboxPrepareRestoreOptions::parse_from_bytes(&metadata.value)
+            .context("decode Pod restore extension")?;
+        let sandbox_id = from.sandbox_id;
+        let sandbox_config = SandboxConfig {
+            sandbox_id: sandbox_id.clone(),
+            cgroup_parent: None,
+            hostname: sandbox_id.clone(),
+            dns: Vec::new(),
+            network_env: SandboxNetworkEnv {
+                netns: None,
+                network_created: false,
+            },
+            annotations: HashMap::new(),
+            hooks: None,
+            state: runtime_spec::State {
+                version: Default::default(),
+                id: sandbox_id.clone(),
+                status: runtime_spec::ContainerState::Creating,
+                pid: 0,
+                bundle: String::new(),
+                annotations: HashMap::new(),
+            },
+            shm_size: DEFAULT_SHM_SIZE,
+            config_path: None,
+        };
+        let tasks = from
+            .containers
+            .into_iter()
+            .map(|c| SandboxRestoreTask {
+                checkpoint_key: c.name,
+                task_id: c.id,
+            })
+            .collect();
+        Ok(SandboxRequest::RestoreSandbox(Box::new(
+            RestoreSandboxRequest {
+                sandbox_id,
+                operation_id: prepare.operation_id,
+                sandbox_config,
+                checkpoint_path: from.path,
+                options: from.annotations,
+                tasks,
+                operation_timeout: None,
+            },
+        )))
     }
 }
 
@@ -713,5 +810,58 @@ mod tests {
                 .map(String::as_str),
             Some("cri")
         );
+    }
+
+    #[test]
+    fn create_sandbox_preserves_typed_prepare_restore() {
+        let mut request = sandbox_api::CreateSandboxRequest::new();
+        request.prepare_restore =
+            protobuf::MessageField::some(sandbox_api::SandboxPrepareRestoreOptions {
+                checkpoint_path: "/checkpoints/pod-a".into(),
+                operation_id: "restore-a".into(),
+                options: vec![("runtime-asset-identity".into(), "asset-a".into())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
+
+        let request = SandboxRequest::try_from(request).unwrap();
+        let SandboxRequest::CreateSandbox(request) = request else {
+            panic!("expected create sandbox request");
+        };
+        let prepare = request.prepare_restore.expect("prepare restore");
+        assert_eq!(prepare.checkpoint_path, "/checkpoints/pod-a");
+        assert_eq!(prepare.operation_id, "restore-a");
+        assert_eq!(
+            prepare.options.get("runtime-asset-identity"),
+            Some(&"asset-a".to_string())
+        );
+    }
+
+    #[test]
+    fn restore_sandbox_uses_typed_extension() {
+        let mut request = sandbox_api::RestoreSandboxRequest::new();
+        request.sandbox_id = "sandbox-id".into();
+        request.path = "/checkpoints/pod-a".into();
+        let metadata = sandbox_api::SandboxPrepareRestoreOptions {
+            operation_id: "restore-a".into(),
+            ..Default::default()
+        };
+        request.extensions.insert(
+            "io.containerd.cri.pod-restore".into(),
+            protobuf::well_known_types::any::Any {
+                value: metadata.write_to_bytes().unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let request = SandboxRequest::try_from(request).unwrap();
+        let SandboxRequest::RestoreSandbox(request) = request else {
+            panic!("expected restore sandbox request");
+        };
+
+        assert_eq!(request.sandbox_config.sandbox_id, "sandbox-id");
+        assert_eq!(request.operation_id, "restore-a");
+        assert_eq!(request.checkpoint_path, "/checkpoints/pod-a");
     }
 }

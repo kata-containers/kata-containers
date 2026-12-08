@@ -279,3 +279,4 @@ opt-level = "z"
 # depend on it, such as containerd-shim.
 [patch.crates-io]
 cgroups-rs = { git = "https://github.com/kata-containers/cgroups-rs", rev = "a830f86e33acec2f2fba2b8edb17cdc059d33cd2" }
+containerd-shim-protos = { git = "https://github.com/Apokleos/rust-extensions.git", rev = "ac953066d3100512e434d0541049cbc46319c236" }
