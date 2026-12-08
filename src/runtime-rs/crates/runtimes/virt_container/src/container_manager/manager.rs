@@ -375,6 +375,16 @@ impl ContainerManager for VirtContainerManager {
     }
 
     #[instrument]
+    async fn check_start_process(&self, process: &ContainerProcess) -> Result<()> {
+        let containers = self.containers.read().await;
+        let container_id = &process.container_id.container_id;
+        let c = containers
+            .get(container_id)
+            .ok_or_else(|| Error::ContainerNotFound(container_id.clone()))?;
+        c.check_start(process).await
+    }
+
+    #[instrument]
     async fn start_process(&self, process: &ContainerProcess) -> Result<PID> {
         let containers = self.containers.read().await;
         let container_id = &process.container_id.container_id;
