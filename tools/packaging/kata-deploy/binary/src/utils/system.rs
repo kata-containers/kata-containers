@@ -14,6 +14,7 @@ pub const RUST_SHIMS: &[&str] = &[
     "dragonball",
     "openvmm-azure-runtime-rs",
     "qemu-runtime-rs",
+    "qemu-pvm-runtime-rs",
     "qemu-nvidia-cpu-runtime-rs",
     "qemu-nvidia-gpu-runtime-rs",
     "qemu-nvidia-gpu-snp-runtime-rs",
@@ -228,6 +229,11 @@ mod tests {
         "qemu-runtime-rs",
         "/opt/kata",
         "/opt/kata/share/defaults/kata-containers/runtime-rs/runtimes/qemu-runtime-rs"
+    )]
+    #[case(
+        "qemu-pvm-runtime-rs",
+        "/opt/kata",
+        "/opt/kata/share/defaults/kata-containers/runtime-rs/runtimes/qemu-pvm-runtime-rs"
     )]
     #[case(
         "qemu",

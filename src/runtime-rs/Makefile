@@ -400,6 +400,20 @@ endif
 
     CONFIGS += $(CONFIG_QEMU)
 
+ifeq ($(ARCH),x86_64)
+    CONFIG_FILE_QEMU_PVM := configuration-qemu-pvm-runtime-rs.toml
+    CONFIG_QEMU_PVM := config/$(CONFIG_FILE_QEMU_PVM)
+    CONFIGS += $(CONFIG_QEMU_PVM)
+    CONFIG_PATHS += $(CONFDIR)/$(CONFIG_FILE_QEMU_PVM)
+    SYSCONFIG_PATHS += $(SYSCONFDIR)/$(CONFIG_FILE_QEMU_PVM)
+
+    QEMU_PVM_CPUFEATURES := $(strip $(CPUFEATURES))
+ifneq (,$(QEMU_PVM_CPUFEATURES))
+    QEMU_PVM_CPUFEATURES := $(QEMU_PVM_CPUFEATURES),
+endif
+    QEMU_PVM_CPUFEATURES := $(QEMU_PVM_CPUFEATURES)host-phys-bits=on,host-phys-bits-limit=43
+endif
+
     CONFIG_FILE_QEMU_TDX = configuration-qemu-tdx-runtime-rs.toml
     CONFIG_QEMU_TDX = config/$(CONFIG_FILE_QEMU_TDX)
     CONFIG_QEMU_TDX_IN = $(CONFIG_QEMU_TDX).in
@@ -1077,11 +1091,24 @@ $(TARGET): $(GENERATED_FILES) $(TARGET_PATH)
 $(TARGET_PATH): $(SOURCES) | show-summary
 	@$(RELEASE_CARGO_PROFILE_ENV) RUSTFLAGS="$(EXTRA_RUSTFLAGS) --deny warnings" cargo build -p runtime-rs --target $(TRIPLE) $(if $(findstring release,$(BUILD_TYPE)),--release) $(EXTRA_RUSTFEATURES)
 
-$(GENERATED_FILES): %: %.in
-	@sed \
+define generate_from_template
+$(SED) \
         $(foreach r,$(GENERATED_REPLACEMENTS),-e 's|@$r@|$($r)|g') \
         $(foreach v,$(GENERATED_VARS),-e "s|@$v@|$($v)|g") \
         $< > $@
+endef
+
+$(filter-out $(CONFIG_QEMU_PVM),$(GENERATED_FILES)): %: %.in
+	@$(generate_from_template)
+
+ifneq (,$(CONFIG_QEMU_PVM))
+# Only the PVM profile overrides the QEMU template's boot assets and GPA limit.
+$(CONFIG_QEMU_PVM): private override KERNELPATH_QEMU := $(KERNELDIR)/vmlinux-pvm-experimental.container
+$(CONFIG_QEMU_PVM): private override FIRMWAREPATH_QEMU := $(PREFIXDEPS)/share/kata-qemu/qemu/qboot.rom
+$(CONFIG_QEMU_PVM): private override CPUFEATURES := $(QEMU_PVM_CPUFEATURES)
+$(CONFIG_QEMU_PVM): $(CONFIG_QEMU_IN) Makefile
+	@$(generate_from_template)
+endif
 
 ##TARGET optimize: optimized  build
 optimize: $(SOURCES) | show-summary show-header

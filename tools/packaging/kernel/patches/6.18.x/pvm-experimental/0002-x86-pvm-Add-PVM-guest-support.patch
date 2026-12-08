@@ -1,0 +1,2221 @@
+From 148a01646180e4901d3d4a29e2725ac18b5db51c Mon Sep 17 00:00:00 2001
+Message-ID: <148a01646180e4901d3d4a29e2725ac18b5db51c.1796388667.git.houwenlong.hwl@antgroup.com>
+In-Reply-To: <2389747cc4c5bb9379c51b7cca20a5ba95a00f12.1796388667.git.houwenlong.hwl@antgroup.com>
+References: <2389747cc4c5bb9379c51b7cca20a5ba95a00f12.1796388667.git.houwenlong.hwl@antgroup.com>
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 14 Aug 2026 17:51:21 +0800
+Subject: [PATCH 2/2] x86/pvm: Add PVM guest support
+
+Co-developed-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+---
+
+Notes (pvm-provenance):
+    Source: https://github.com/virt-pvm/linux/tree/pvm-612
+    Source revision: 9a5f15e83e894eeb4f8e56dbb146d325d405e754
+    Target: Linux 6.18.62 with patch 1/2 applied
+    Resulting tree: ebb318daf4a044faa093445365831c3fa2add87a
+    Scope: PVM guest ABI, boot, and paravirtual operations; no PVM host code.
+
+ arch/x86/Kconfig                        |  10 +
+ arch/x86/boot/compressed/kaslr.c        |  16 +
+ arch/x86/boot/compressed/misc.h         |   2 +
+ arch/x86/boot/compressed/pgtable_64.c   |  34 +-
+ arch/x86/boot/startup/exports.h         |   9 +
+ arch/x86/boot/startup/map_kernel.c      |  51 ++
+ arch/x86/entry/Makefile                 |   1 +
+ arch/x86/entry/entry_64.S               |   6 +-
+ arch/x86/entry/entry_64_pvm.S           | 253 ++++++++++
+ arch/x86/entry/vsyscall/vsyscall_64.c   |   4 +
+ arch/x86/include/asm/alternative.h      |  13 +
+ arch/x86/include/asm/cpufeatures.h      |   2 +
+ arch/x86/include/asm/idtentry.h         |  10 +-
+ arch/x86/include/asm/kvm_para.h         |   7 +
+ arch/x86/include/asm/page_64.h          |   3 +
+ arch/x86/include/asm/paravirt.h         |  16 +-
+ arch/x86/include/asm/pgtable_64_types.h |  14 +-
+ arch/x86/include/asm/pvm_para.h         | 101 ++++
+ arch/x86/include/asm/segment.h          |  14 +-
+ arch/x86/include/uapi/asm/pvm_para.h    | 144 ++++++
+ arch/x86/kernel/Makefile                |   1 +
+ arch/x86/kernel/asm-offsets_64.c        |  17 +
+ arch/x86/kernel/cpu/common.c            |  12 +
+ arch/x86/kernel/head64.c                |  23 +-
+ arch/x86/kernel/head_64.S               |   5 +
+ arch/x86/kernel/ldt.c                   |   3 +
+ arch/x86/kernel/process_64.c            |  10 +-
+ arch/x86/kernel/pvm.c                   | 634 ++++++++++++++++++++++++
+ arch/x86/mm/dump_pagetables.c           |   3 +-
+ arch/x86/mm/kaslr.c                     |  16 +-
+ arch/x86/mm/pti.c                       |   6 +
+ arch/x86/net/bpf_jit_comp.c             |  35 +-
+ arch/x86/platform/pvh/enlighten.c       |  43 ++
+ arch/x86/platform/pvh/head.S            |  12 +
+ arch/x86/xen/enlighten_pv.c             |   1 +
+ include/uapi/Kbuild                     |   4 +
+ 36 files changed, 1492 insertions(+), 43 deletions(-)
+ create mode 100644 arch/x86/entry/entry_64_pvm.S
+ create mode 100644 arch/x86/include/asm/pvm_para.h
+ create mode 100644 arch/x86/include/uapi/asm/pvm_para.h
+ create mode 100644 arch/x86/kernel/pvm.c
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 482522078e79..767692858269 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -861,6 +861,16 @@ config KVM_GUEST
+ 	  underlying device model, the host provides the guest with
+ 	  timing infrastructure such as time of day, and system time
+ 
++config PVM_GUEST
++	bool "PVM Guest support"
++	depends on X86_64 && KVM_GUEST && X86_PIE && !KASAN
++	select PARAVIRT_XXL
++	select RANDOMIZE_MEMORY
++	default n
++	help
++	  This option enables the kernel to run as a PVM guest under the PVM
++	  hypervisor.
++
+ config ARCH_CPUIDLE_HALTPOLL
+ 	def_bool n
+ 	prompt "Disable host haltpoll when loading haltpoll driver"
+diff --git a/arch/x86/boot/compressed/kaslr.c b/arch/x86/boot/compressed/kaslr.c
+index 0b762e967533..5aeba21eca18 100644
+--- a/arch/x86/boot/compressed/kaslr.c
++++ b/arch/x86/boot/compressed/kaslr.c
+@@ -873,6 +873,22 @@ void choose_random_location(unsigned long input,
+ 
+ 	boot_params_ptr->hdr.loadflags |= KASLR_FLAG;
+ 
++	/*
++	 * For PVM guest, both physical address randomization and virtual
++	 * address randomization should be disabled. This is because if
++	 * physical address randomization chooses an output address above 4GB,
++	 * it will trigger a #PF during decompression. In order to handle this,
++	 * PVM event handling initialization for the #PF handler needs to be
++	 * done. For simplicity, physical address randomization should be
++	 * skipped. As for virtual address randomization, PVM guest needs to
++	 * detect the allowed range first, and thus it should also be skipped
++	 * and can be done after kernel entry.
++	 */
++	if (IS_ENABLED(CONFIG_PVM_GUEST) && pvm_detected) {
++		warn("Skip relocation for PVM guest.");
++		return;
++	}
++
+ 	if (IS_ENABLED(CONFIG_X86_32))
+ 		mem_limit = KERNEL_IMAGE_SIZE;
+ 	else
+diff --git a/arch/x86/boot/compressed/misc.h b/arch/x86/boot/compressed/misc.h
+index 15dc2421fd07..c19d66ba2df1 100644
+--- a/arch/x86/boot/compressed/misc.h
++++ b/arch/x86/boot/compressed/misc.h
+@@ -124,6 +124,8 @@ static inline unsigned long pie_randomize(void)
+ }
+ #endif
+ 
++extern bool pvm_detected;
++
+ /* cpuflags.c */
+ bool has_cpuflag(int flag);
+ 
+diff --git a/arch/x86/boot/compressed/pgtable_64.c b/arch/x86/boot/compressed/pgtable_64.c
+index 0e89e197e112..fbb7d2332c39 100644
+--- a/arch/x86/boot/compressed/pgtable_64.c
++++ b/arch/x86/boot/compressed/pgtable_64.c
+@@ -5,6 +5,7 @@
+ #include <asm/e820/types.h>
+ #include <asm/pgtable.h>
+ #include <asm/processor.h>
++#include <asm/pvm_para.h>
+ #include "../string.h"
+ #include "efi.h"
+ 
+@@ -100,6 +101,32 @@ static unsigned long find_trampoline_placement(void)
+ 	return bios_start - TRAMPOLINE_32BIT_SIZE;
+ }
+ 
++#ifdef CONFIG_PVM_GUEST
++bool pvm_detected __section(".data");
++#endif
++
++static bool detect_cpuid_la57(void)
++{
++#ifdef CONFIG_PVM_GUEST
++	if (pvm_detected) {
++		u32 eax, ebx, ecx, edx;
++
++		eax = 0;
++		pvm_cpuid(&eax, &ebx, &ecx, &edx);
++		if (eax >= 7) {
++			eax = 7;
++			ecx = 0;
++			pvm_cpuid(&eax, &ebx, &ecx, &edx);
++			if (ecx & (1 << (X86_FEATURE_LA57 & 31)))
++				return true;
++		}
++		return false;
++	}
++#endif
++
++	return native_cpuid_eax(0) >= 7 && (native_cpuid_ecx(7) & BIT(16));
++}
++
+ asmlinkage void configure_5level_paging(struct boot_params *bp, void *pgtable)
+ {
+ 	void (*toggle_la57)(void *cr3);
+@@ -109,6 +136,11 @@ asmlinkage void configure_5level_paging(struct boot_params *bp, void *pgtable)
+ 	sanitize_boot_params(bp);
+ 	boot_params_ptr = bp;
+ 
++#ifdef CONFIG_PVM_GUEST
++	/* Detect PVM hypervisor support before checking CPUID. */
++	pvm_detected = pvm_detect();
++#endif
++
+ 	/*
+ 	 * Check if LA57 is desired and supported.
+ 	 *
+@@ -119,7 +151,7 @@ asmlinkage void configure_5level_paging(struct boot_params *bp, void *pgtable)
+ 	 *     + the leaf has the feature bit set
+ 	 */
+ 	if (!cmdline_find_option_bool("no5lvl") &&
+-	    native_cpuid_eax(0) >= 7 && (native_cpuid_ecx(7) & BIT(16))) {
++	    detect_cpuid_la57()) {
+ 		l5_required = true;
+ 
+ 		/* Initialize variables for 5-level paging */
+diff --git a/arch/x86/boot/startup/exports.h b/arch/x86/boot/startup/exports.h
+index 6f7e3fa19cae..3b842a75e503 100644
+--- a/arch/x86/boot/startup/exports.h
++++ b/arch/x86/boot/startup/exports.h
+@@ -16,3 +16,12 @@ PROVIDE(svsm_process_result_codes	= __pi_svsm_process_result_codes);
+ #ifdef CONFIG_X86_PIE
+ PROVIDE(__pi___FIXADDR_TOP		= __FIXADDR_TOP);
+ #endif
++
++#ifdef CONFIG_PVM_GUEST
++PROVIDE(pvm_relocate_kernel		= __pi_pvm_relocate_kernel);
++PROVIDE(__pi_pvm_range_start		= pvm_range_start);
++PROVIDE(__pi_pvm_range_end		= pvm_range_end);
++PROVIDE(__pi_page_offset_base		= page_offset_base);
++PROVIDE(__pi_vmalloc_base		= vmalloc_base);
++PROVIDE(__pi_vmemmap_base		= vmemmap_base);
++#endif
+diff --git a/arch/x86/boot/startup/map_kernel.c b/arch/x86/boot/startup/map_kernel.c
+index 3944f273dd60..f1f2ee8d694f 100644
+--- a/arch/x86/boot/startup/map_kernel.c
++++ b/arch/x86/boot/startup/map_kernel.c
+@@ -8,6 +8,7 @@
+ 
+ #include <asm/init.h>
+ #include <asm/fixmap.h>
++#include <asm/pvm_para.h>
+ #include <asm/sections.h>
+ #include <asm/setup.h>
+ #include <asm/sev.h>
+@@ -17,6 +18,9 @@ extern unsigned int next_early_pgt;
+ 
+ static inline bool check_la57_support(void)
+ {
++	if (__pgtable_l5_enabled)
++		return true;
++
+ 	/*
+ 	 * 5-level paging is detected and enabled at kernel decompression
+ 	 * stage. Only check if it has been enabled there.
+@@ -31,6 +35,53 @@ static inline bool check_la57_support(void)
+ 	return true;
+ }
+ 
++#ifdef CONFIG_PVM_GUEST
++extern unsigned long pvm_range_start;
++extern unsigned long pvm_range_end;
++
++static void __init detect_pvm_range(void)
++{
++	unsigned long msr_val;
++	unsigned long index_start, index_end;
++
++	msr_val = __rdmsr(MSR_PVM_LINEAR_ADDRESS_RANGE);
++
++	if (check_la57_support()) {
++		vmalloc_base = __VMALLOC_BASE_L5;
++		vmemmap_base = __VMEMMAP_BASE_L5;
++		index_start = (msr_val >> 32) & 0x1ff;
++		index_end = (msr_val >> 48) & 0x1ff;
++		pvm_range_start = (0xfe00 | index_start) * PGDIR_SIZE;
++		pvm_range_end = (0xfe00 | index_end) * PGDIR_SIZE;
++	} else {
++		index_start = msr_val & 0x1ff;
++		index_end = (msr_val >> 16) & 0x1ff;
++		pvm_range_start = (0x1fffe00 | index_start) * P4D_SIZE;
++		pvm_range_end = (0x1fffe00 | index_end) * P4D_SIZE;
++
++		/*
++		 * If the host is in 5-level paging mode and the guest is in
++		 * 4-level paging mode, clear the L5 range for migration.
++		 */
++		if (((msr_val >> 32) & 0x1ff) != 0x1ff)
++			msr_val |= (0x1ffUL << 32) | (0x1ffUL << 48);
++	}
++	native_wrmsrq(MSR_PVM_LINEAR_ADDRESS_RANGE, msr_val);
++
++	/* Early page faults map pages into the direct mapping area. */
++	page_offset_base = pvm_range_start;
++}
++
++void __init pvm_relocate_kernel(struct boot_params *bp)
++{
++	if (pvm_range_end || !pvm_detect())
++		return;
++
++	detect_pvm_range();
++	bp->kaslr_va_shift = pvm_range_end - (2UL << 30) - __START_KERNEL_map;
++}
++#endif
++
+ static unsigned long __init sme_postprocess_startup(struct boot_params *bp,
+ 						    pmdval_t *pmd,
+ 						    unsigned long p2v_offset)
+diff --git a/arch/x86/entry/Makefile b/arch/x86/entry/Makefile
+index 72cae8e0ce85..4adabedf54e9 100644
+--- a/arch/x86/entry/Makefile
++++ b/arch/x86/entry/Makefile
+@@ -24,3 +24,4 @@ CFLAGS_REMOVE_entry_fred.o	+= -pg $(CC_FLAGS_FTRACE)
+ obj-$(CONFIG_X86_FRED)		+= entry_64_fred.o entry_fred.o
+ 
+ obj-$(CONFIG_IA32_EMULATION)	+= entry_64_compat.o syscall_32.o
++obj-$(CONFIG_PVM_GUEST) 	+= entry_64_pvm.o
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index 9d18cadd2555..b81ef72d00cc 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -125,10 +125,11 @@ SYM_INNER_LABEL(entry_SYSCALL_64_after_hwframe, SYM_L_GLOBAL)
+ 	 * a completely clean 64-bit userspace context.  If we're not,
+ 	 * go to the slow exit path.
+ 	 * In the Xen PV case we must use iret anyway.
++	 * In the PVM guest case we must use eretu synthetic instruction.
+ 	 */
+ 
+ 	ALTERNATIVE "testb %al, %al; jz swapgs_restore_regs_and_return_to_usermode", \
+-		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_XENPV
++		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_PV_GUEST
+ 
+ 	/*
+ 	 * We win! This label is here just for ease of understanding
+@@ -562,6 +563,9 @@ SYM_INNER_LABEL(swapgs_restore_regs_and_return_to_usermode, SYM_L_GLOBAL)
+ #ifdef CONFIG_XEN_PV
+ 	ALTERNATIVE "", "jmp xenpv_restore_regs_and_return_to_usermode", X86_FEATURE_XENPV
+ #endif
++#ifdef CONFIG_PVM_GUEST
++	ALTERNATIVE "", "jmp pvm_restore_regs_and_return_to_usermode", X86_FEATURE_KVM_PVM_GUEST
++#endif
+ #ifdef CONFIG_MITIGATION_PAGE_TABLE_ISOLATION
+ 	ALTERNATIVE "", "jmp .Lpti_restore_regs_and_return_to_usermode", X86_FEATURE_PTI
+ #endif
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+new file mode 100644
+index 000000000000..68912f2f7c2c
+--- /dev/null
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -0,0 +1,253 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/linkage.h>
++#include <asm/segment.h>
++#include <asm/asm-offsets.h>
++#include <asm/percpu.h>
++#include <asm/pvm_para.h>
++
++#include "calling.h"
++
++#define REDZONE_SIZE	16
++
++/* Construct struct pt_regs on stack */
++.macro PUSH_IRET_FRAME_FROM_PVCS user:req
++	movq	%rsp,	%r11
++	.if \user == 1
++		movq	PER_CPU_VAR(cpu_current_top_of_stack), %rsp
++
++		movl	PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_ss), %ecx
++		andl	$0xFFFF, %ecx
++		pushq	%rcx				/* pt_regs->ss */
++	.else
++		andq	$-16, %rsp
++
++		/*
++		 * Reserve a fixed-size area in the current stack during an
++		 * event from supervisor mode. This is for the int3 handler
++		 * to emulate a call instruction.
++		 */
++		subq	$REDZONE_SIZE, %rsp
++
++		/* TODO: check stack overflow */
++
++		pushq	$__KERNEL_DS
++	.endif
++
++	pushq	%r11					/* pt_regs->sp */
++	movl	PER_CPU_VAR(pvm_vcpu_struct + PVCS_eflags), %ecx
++	pushq	%rcx					/* pt_regs->flags */
++
++	.if \user == 1
++		movl	PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_cs), %ecx
++		andl	$0xFFFF, %ecx
++		pushq	%rcx				/* pt_regs->cs */
++	.else
++		pushq	$__KERNEL_CS
++	.endif
++
++	pushq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_rip) /* pt_regs->ip */
++
++	/* set %rcx, %r11 per PVM event handling specification */
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx), %rcx
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_r11), %r11
++.endm
++
++.macro PUSH_REGS_AND_HANDLE_EVENT handler:req
++	/* Invalidate orig_ax so that syscall_get_nr() works correctly */
++	pushq	$-1
++	PUSH_AND_CLEAR_REGS
++
++	movw	PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_errcode), %dx
++	xorl	%esi,  %esi
++	// get all async exceptions and put PVCS with non-contended xchg
++	xchgw	%si, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++	movq	%rsp, %rdi	/* %rdi -> pt_regs */
++	call	\handler
++.endm
++
++.macro POP_REGS_AND_LOAD_IRET_FRAME_INTO_PVCS
++	POP_REGS
++
++	// get PVCS before access to it
++	btsw	$PVM_PVCS_EVENT_VECTOR_STD_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++
++	// Copy %rcx, %r11 to the PVM CPU structure
++	movq	%rcx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx)
++	movq	%r11, PER_CPU_VAR(pvm_vcpu_struct + PVCS_r11)
++
++	// Copy the IRET frame to the PVM CPU structure
++	// PVCS_user_cs/ss are ignored for ERETS, load them anyway
++	movq	1*8(%rsp), %rcx		/* RIP */
++	movq	%rcx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_rip)
++	movq	2*8(%rsp), %rcx		/* CS */
++	movw	%cx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_cs)
++	movq	3*8(%rsp), %rcx		/* RFLAGS */
++	movl	%ecx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_eflags)
++	movq	5*8(%rsp), %rcx		/* SS */
++	movw	%cx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_ss)
++
++	movq	4*8(%rsp), %rsp		/* RSP */
++.endm
++
++.code64
++.section .entry.text, "ax"
++
++SYM_CODE_START(entry_SYSCALL_64_pvm)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	PUSH_IRET_FRAME_FROM_PVCS user=1
++
++	btrw	$PVM_PVCS_EVENT_VECTOR_STD_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++	cmpw	$0, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++	jz	entry_SYSCALL_64_after_hwframe
++
++.L_async_exception:
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_event
++	POP_REGS
++	addq	$8, %rsp
++	jmp	entry_SYSCALL_64_after_hwframe
++SYM_CODE_END(entry_SYSCALL_64_pvm)
++
++.pushsection .noinstr.text, "ax"
++SYM_FUNC_START(pvm_hypercall)
++	push	%r11
++	push	%r10
++	movq	%rcx, %r10
++	UNWIND_HINT_SAVE
++	syscall
++	UNWIND_HINT_RESTORE
++	movq	%r10, %rcx
++	popq	%r10
++	popq	%r11
++	RET
++SYM_FUNC_END(pvm_hypercall)
++
++SYM_FUNC_START(pvm_save_fl)
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags), %rax
++	RET
++SYM_FUNC_END(pvm_save_fl)
++
++SYM_FUNC_START(pvm_irq_disable)
++	btrq	$X86_EFLAGS_IF_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	RET
++SYM_FUNC_END(pvm_irq_disable)
++
++SYM_FUNC_START(pvm_irq_enable)
++	/* set X86_EFLAGS_IF */
++	orq	$X86_EFLAGS_IF, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	btq	$PVM_EVENT_FLAGS_IP_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	jc	.L_maybe_interrupt_pending
++	RET
++.L_maybe_interrupt_pending:
++	/* handle pending IRQ */
++	movq	$PVM_HC_IRQ_WIN, %rax
++	jmp	pvm_hypercall
++SYM_FUNC_END(pvm_irq_enable)
++.popsection
++
++/*
++ * The new RIP value that PVM event delivery establishes is
++ * MSR_PVM_EVENT_ENTRY for vector events that occur in user mode.
++ */
++	.align 64
++SYM_CODE_START(pvm_user_event_entry)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	PUSH_IRET_FRAME_FROM_PVCS user=1
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_event
++
++SYM_INNER_LABEL(pvm_restore_regs_and_return_to_usermode, SYM_L_GLOBAL)
++	STACKLEAK_ERASE
++	POP_REGS_AND_LOAD_IRET_FRAME_INTO_PVCS
++SYM_INNER_LABEL(pvm_retu_rip, SYM_L_GLOBAL)
++	ANNOTATE_NOENDBR
++	syscall
++SYM_CODE_END(pvm_user_event_entry)
++
++/*
++ * The new RIP value that PVM event delivery establishes is
++ * MSR_PVM_EVENT_ENTRY + 512 for supervisor mode events.
++ */
++	.org pvm_user_event_entry+512, 0xcc
++SYM_CODE_START(pvm_kernel_event_entry)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	PUSH_IRET_FRAME_FROM_PVCS user=0
++
++	// if RIP < .L_pvm_supervisor_iret_irq_enabled_start ==> skip fixup
++	leaq	.L_pvm_supervisor_iret_irq_enabled_start(%rip), %rcx
++	cmpq	RIP-RIP(%rsp), %rcx
++	ja	.L_pvm_supervisor_iret_irq_fixed
++
++	// if RIP >= .L_pvm_supervisor_iret_irq_enabled_end ==> skip fixup
++	leaq	.L_pvm_supervisor_iret_irq_enabled_end(%rip), %rcx
++	cmpq	RIP-RIP(%rsp), %rcx
++	jbe	.L_pvm_supervisor_iret_irq_fixed
++
++	// fixup to Previous IRET Frame
++	//	Previous IRET Frame
++	//	RAX
++	//	RCX
++	//	R11
++	//	HW_ring3 IRET Frame	<-- origin rsp
++	//	padding for alignment (8 bytes)
++	//	RED_ZONE (16 bytes)
++	//	Current IRET Frame
++	movq	RSP-RIP(%rsp), %rcx
++	movq	(16+40)(%rcx), %rax
++	movq	( 8+40)(%rcx), %r11
++	movq	%r11, PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx)
++	movq	( 0+40)(%rcx), %r11
++	leaq	(24+40)(%rcx), %rsp
++.L_pvm_supervisor_iret_irq_fixed:
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx), %rcx
++
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_event
++
++.L_pvm_supervisor_restore_regs_and_return:
++	POP_REGS
++	movq	%rax, (%rsp)
++	pushq	%rcx
++	pushq	%r11
++	mov	%ss, %rax
++	pushq	%rax		/* current hw SS for supervisor_iret */
++	pushq	8*7(%rsp)	/* RSP */
++	pushq	8*7(%rsp)	/* RFLAGS */
++	mov	%cs, %rax
++	pushq	%rax		/* current hw CS for supervisor_iret */
++	pushq	8*7(%rsp)	/* RIP */
++	testl	$X86_EFLAGS_IF, EFLAGS-RIP(%rsp)
++	jz	.L_pvm_supervisor_iret
++	orq	$X86_EFLAGS_IF, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++.L_pvm_supervisor_iret_irq_enabled_start:
++	btq	$PVM_EVENT_FLAGS_IP_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	jc	.L_pvm_supervisor_iret_irq_pending
++.L_pvm_supervisor_iret:
++	movq	8*7(%rsp), %rax
++	iretq
++.L_pvm_supervisor_iret_irq_pending:
++	/* handle pending IRQ */
++	movq	$PVM_HC_IRQ_WIN, %rax
++	syscall
++	// normally don't reach here, but it can only happend when there is actually no IRQ pending
++	movq	8*5(%rsp), %r11
++	movq	8*6(%rsp), %rcx
++	jmp	.L_pvm_supervisor_iret
++.L_pvm_supervisor_iret_irq_enabled_end:
++SYM_CODE_END(pvm_kernel_event_entry)
++
++.pushsection .init.text, "ax"
++SYM_CODE_START_NOALIGN(pvm_early_kernel_event_entry)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	incl	early_recursion_flag(%rip)
++	PUSH_IRET_FRAME_FROM_PVCS user=0
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_early_event
++	decl	early_recursion_flag(%rip)
++	jmp	.L_pvm_supervisor_restore_regs_and_return
++SYM_CODE_END(pvm_early_kernel_event_entry)
++.popsection
+diff --git a/arch/x86/entry/vsyscall/vsyscall_64.c b/arch/x86/entry/vsyscall/vsyscall_64.c
+index 016601dbb9b2..4425145c2f25 100644
+--- a/arch/x86/entry/vsyscall/vsyscall_64.c
++++ b/arch/x86/entry/vsyscall/vsyscall_64.c
+@@ -363,6 +363,10 @@ void __init map_vsyscall(void)
+ 	extern char __vsyscall_page;
+ 	unsigned long physaddr_vsyscall = __pa_symbol(&__vsyscall_page);
+ 
++	/* Full emulation is not supported in PVM guest, use XONLY instead. */
++	if (vsyscall_mode == EMULATE && boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST))
++		vsyscall_mode = XONLY;
++
+ 	/*
+ 	 * For full emulation, the page needs to exist for real.  In
+ 	 * execute-only mode, there is no PTE at all backing the vsyscall
+diff --git a/arch/x86/include/asm/alternative.h b/arch/x86/include/asm/alternative.h
+index 15bc07a5ebb3..fcb5046ce6a7 100644
+--- a/arch/x86/include/asm/alternative.h
++++ b/arch/x86/include/asm/alternative.h
+@@ -264,6 +264,19 @@ static inline int alternatives_text_reserved(void *start, void *end)
+ 	asm_inline volatile(ALTERNATIVE(oldinstr, newinstr, ft_flags)	\
+ 		: output : "i" (0), ## input)
+ 
++/*
++ * This is similar to alternative_io. But it has two features and
++ * respective instructions.
++ *
++ * If CPU has feature2, newinstr2 is used.
++ * Otherwise, if CPU has feature1, newinstr1 is used.
++ * Otherwise, oldinstr is used.
++ */
++#define alternative_io_2(oldinstr, newinstr1, ft_flags1, newinstr2,	     \
++			 ft_flags2, output, input...)			     \
++	asm_inline volatile (ALTERNATIVE_2(oldinstr, newinstr1, ft_flags1,   \
++		newinstr2, ft_flags2)					     \
++		: output : "i" (0), ## input)
+ /*
+  * Like alternative_io, but for replacing a direct call with another one.
+  *
+diff --git a/arch/x86/include/asm/cpufeatures.h b/arch/x86/include/asm/cpufeatures.h
+index b60b4a82ea20..fe5cf77d32e1 100644
+--- a/arch/x86/include/asm/cpufeatures.h
++++ b/arch/x86/include/asm/cpufeatures.h
+@@ -228,6 +228,8 @@
+ #define X86_FEATURE_PVUNLOCK		( 8*32+20) /* PV unlock function */
+ #define X86_FEATURE_VCPUPREEMPT		( 8*32+21) /* PV vcpu_is_preempted function */
+ #define X86_FEATURE_TDX_GUEST		( 8*32+22) /* "tdx_guest" Intel Trust Domain Extensions Guest */
++#define X86_FEATURE_KVM_PVM_GUEST	( 8*32+23) /* KVM Pagetable-based Virtual Machine guest */
++#define X86_FEATURE_PV_GUEST		( 8*32+24) /* "" Paravirtual guest */
+ 
+ /* Intel-defined CPU features, CPUID level 0x00000007:0 (EBX), word 9 */
+ #define X86_FEATURE_FSGSBASE		( 9*32+ 0) /* "fsgsbase" RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE instructions*/
+diff --git a/arch/x86/include/asm/idtentry.h b/arch/x86/include/asm/idtentry.h
+index abd637e54e94..56cecaff19e3 100644
+--- a/arch/x86/include/asm/idtentry.h
++++ b/arch/x86/include/asm/idtentry.h
+@@ -462,11 +462,19 @@ __visible noinstr void func(struct pt_regs *regs,			\
+ void idt_install_sysvec(unsigned int n, const void *function);
+ void fred_install_sysvec(unsigned int vector, const idtentry_t function);
+ 
++#ifdef CONFIG_PVM_GUEST
++void pvm_install_sysvec(unsigned int vector, const idtentry_t function);
++#else
++static inline void pvm_install_sysvec(unsigned int vector, const idtentry_t function) { }
++#endif
++
+ #define sysvec_install(vector, function) {				\
+ 	if (IS_ENABLED(CONFIG_X86_FRED))				\
+ 		fred_install_sysvec(vector, function);			\
+-	if (!cpu_feature_enabled(X86_FEATURE_FRED))			\
++	if (!cpu_feature_enabled(X86_FEATURE_FRED)) {			\
+ 		idt_install_sysvec(vector, asm_##function);		\
++		pvm_install_sysvec(vector, function);			\
++	}								\
+ }
+ 
+ #else /* !__ASSEMBLER__ */
+diff --git a/arch/x86/include/asm/kvm_para.h b/arch/x86/include/asm/kvm_para.h
+index 4a47c16e2df8..28290976f61f 100644
+--- a/arch/x86/include/asm/kvm_para.h
++++ b/arch/x86/include/asm/kvm_para.h
+@@ -2,6 +2,7 @@
+ #ifndef _ASM_X86_KVM_PARA_H
+ #define _ASM_X86_KVM_PARA_H
+ 
++#include <asm/pvm_para.h>
+ #include <asm/processor.h>
+ #include <asm/alternative.h>
+ #include <linux/interrupt.h>
+@@ -18,8 +19,14 @@ static inline bool kvm_check_and_clear_guest_paused(void)
+ }
+ #endif /* CONFIG_KVM_GUEST */
+ 
++#ifdef CONFIG_PVM_GUEST
++#define KVM_HYPERCALL \
++	ALTERNATIVE_2("vmcall", "vmmcall", X86_FEATURE_VMMCALL, \
++		      "call pvm_hypercall", X86_FEATURE_KVM_PVM_GUEST)
++#else
+ #define KVM_HYPERCALL \
+         ALTERNATIVE("vmcall", "vmmcall", X86_FEATURE_VMMCALL)
++#endif /* CONFIG_PVM_GUEST */
+ 
+ /* For KVM hypercalls, a three-byte sequence of either the vmcall or the vmmcall
+  * instruction.  The hypervisor may replace it with something else but only the
+diff --git a/arch/x86/include/asm/page_64.h b/arch/x86/include/asm/page_64.h
+index cf9b5f8974d4..60ef42b59149 100644
+--- a/arch/x86/include/asm/page_64.h
++++ b/arch/x86/include/asm/page_64.h
+@@ -19,6 +19,9 @@ extern unsigned long vmalloc_base;
+ extern unsigned long vmemmap_base;
+ extern unsigned long direct_map_physmem_end;
+ 
++extern unsigned long cpu_entry_area_base;
++extern unsigned long vmemory_end;
++
+ static __always_inline unsigned long __phys_addr_nodebug(unsigned long x)
+ {
+ 	unsigned long y = x - KERNEL_MAP_BASE;
+diff --git a/arch/x86/include/asm/paravirt.h b/arch/x86/include/asm/paravirt.h
+index c1c79ebe9f9b..a90bd3fdf5d2 100644
+--- a/arch/x86/include/asm/paravirt.h
++++ b/arch/x86/include/asm/paravirt.h
+@@ -151,7 +151,8 @@ static inline void write_cr0(unsigned long x)
+ static __always_inline unsigned long read_cr2(void)
+ {
+ 	return PVOP_ALT_CALLEE0(unsigned long, mmu.read_cr2,
+-				"mov %%cr2, %%rax;", ALT_NOT_XEN);
++				"mov %%cr2, %%rax;",
++				ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline void write_cr2(unsigned long x)
+@@ -162,12 +163,13 @@ static __always_inline void write_cr2(unsigned long x)
+ static inline unsigned long __read_cr3(void)
+ {
+ 	return PVOP_ALT_CALL0(unsigned long, mmu.read_cr3,
+-			      "mov %%cr3, %%rax;", ALT_NOT_XEN);
++			      "mov %%cr3, %%rax;", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static inline void write_cr3(unsigned long x)
+ {
+-	PVOP_ALT_VCALL1(mmu.write_cr3, x, "mov %%rdi, %%cr3", ALT_NOT_XEN);
++	PVOP_ALT_VCALL1(mmu.write_cr3, x,
++			"mov %%rdi, %%cr3", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static inline void __write_cr4(unsigned long x)
+@@ -665,17 +667,17 @@ bool __raw_callee_save___native_vcpu_is_preempted(long cpu);
+ static __always_inline unsigned long arch_local_save_flags(void)
+ {
+ 	return PVOP_ALT_CALLEE0(unsigned long, irq.save_fl, "pushf; pop %%rax;",
+-				ALT_NOT_XEN);
++				ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline void arch_local_irq_disable(void)
+ {
+-	PVOP_ALT_VCALLEE0(irq.irq_disable, "cli;", ALT_NOT_XEN);
++	PVOP_ALT_VCALLEE0(irq.irq_disable, "cli;", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline void arch_local_irq_enable(void)
+ {
+-	PVOP_ALT_VCALLEE0(irq.irq_enable, "sti;", ALT_NOT_XEN);
++	PVOP_ALT_VCALLEE0(irq.irq_enable, "sti;", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline unsigned long arch_local_irq_save(void)
+@@ -722,7 +724,7 @@ void native_pv_lock_init(void) __init;
+ 
+ #define SAVE_FLAGS ALTERNATIVE_2 "PARA_IRQ_save_fl;",			\
+ 				 "ALT_CALL_INSTR;", ALT_CALL_ALWAYS,	\
+-				 "pushf; pop %rax;", ALT_NOT_XEN
++				 "pushf; pop %rax;", ALT_NOT(X86_FEATURE_PV_GUEST)
+ #endif
+ #endif /* CONFIG_PARAVIRT_XXL */
+ #endif	/* CONFIG_X86_64 */
+diff --git a/arch/x86/include/asm/pgtable_64_types.h b/arch/x86/include/asm/pgtable_64_types.h
+index 20806ff247ef..cacc43c684f2 100644
+--- a/arch/x86/include/asm/pgtable_64_types.h
++++ b/arch/x86/include/asm/pgtable_64_types.h
+@@ -121,6 +121,7 @@ extern unsigned int ptrs_per_p4d;
+ # define DIRECT_MAP_PHYSMEM_END	direct_map_physmem_end
+ #endif
+ 
++#ifndef CONFIG_PVM_GUEST
+ /*
+  * End of the region for which vmalloc page tables are pre-allocated.
+  * For non-KMSAN builds, this is the same as VMALLOC_END.
+@@ -128,6 +129,10 @@ extern unsigned int ptrs_per_p4d;
+  * VMALLOC_START..VMALLOC_END (see below).
+  */
+ #define VMEMORY_END		(VMALLOC_START + (VMALLOC_SIZE_TB << 40) - 1)
++#else
++#define RAW_VMEMORY_END		(__VMALLOC_BASE_L4 + (VMALLOC_SIZE_TB_L4 << 40) - 1)
++#define VMEMORY_END		vmemory_end
++#endif /* CONFIG_PVM_GUEST */
+ 
+ #ifndef CONFIG_KMSAN
+ #define VMALLOC_END		VMEMORY_END
+@@ -147,7 +152,7 @@ extern unsigned int ptrs_per_p4d;
+  *              KMSAN_MODULES_ORIGIN_START to
+  *              KMSAN_MODULES_ORIGIN_START + MODULES_LEN - origins for modules.
+  */
+-#define VMALLOC_QUARTER_SIZE	((VMALLOC_SIZE_TB << 40) >> 2)
++#define VMALLOC_QUARTER_SIZE	((VMEMORY_END + 1 - VMALLOC_START) >> 2)
+ #define VMALLOC_END		(VMALLOC_START + VMALLOC_QUARTER_SIZE - 1)
+ 
+ /*
+@@ -183,7 +188,12 @@ extern unsigned int ptrs_per_p4d;
+ #define ESPFIX_BASE_ADDR	(ESPFIX_PGD_ENTRY << P4D_SHIFT)
+ 
+ #define CPU_ENTRY_AREA_PGD	_AC(-4, UL)
+-#define CPU_ENTRY_AREA_BASE	(CPU_ENTRY_AREA_PGD << P4D_SHIFT)
++#define RAW_CPU_ENTRY_AREA_BASE	(CPU_ENTRY_AREA_PGD << P4D_SHIFT)
++#ifdef CONFIG_PVM_GUEST
++#define CPU_ENTRY_AREA_BASE	cpu_entry_area_base
++#else
++#define CPU_ENTRY_AREA_BASE	RAW_CPU_ENTRY_AREA_BASE
++#endif
+ 
+ #define EFI_VA_START		( -4 * (_AC(1, UL) << 30))
+ #define EFI_VA_END		(-68 * (_AC(1, UL) << 30))
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+new file mode 100644
+index 000000000000..3341a8291450
+--- /dev/null
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_X86_PVM_PARA_H
++#define _ASM_X86_PVM_PARA_H
++
++#include <linux/init.h>
++#include <uapi/asm/pvm_para.h>
++
++#ifndef __ASSEMBLER__
++
++#ifdef CONFIG_PVM_GUEST
++#include <linux/unaligned.h>
++
++#include <asm/irqflags.h>
++#include <uapi/asm/kvm_para.h>
++
++void pvm_relocate_kernel(struct boot_params *bp);
++void __init pvm_early_setup(void);
++void __init pvm_setup_early_traps(void);
++void pvm_setup_event_handling(void);
++bool __init pvm_kernel_layout_relocate(void);
++
++static inline void pvm_cpuid(unsigned int *eax, unsigned int *ebx,
++			     unsigned int *ecx, unsigned int *edx)
++{
++	asm(__ASM_FORM(.byte PVM_SYNTHETIC_CPUID ;)
++		: "=a" (*eax),
++		  "=b" (*ebx),
++		  "=c" (*ecx),
++		  "=d" (*edx)
++		: "0" (*eax), "2" (*ecx));
++}
++
++/*
++ * pvm_detect() is required to be called before event handling is set up, but
++ * it might also be possibly called under any hypervisor other than PVM.
++ *
++ * Any hypervisor that places the guest kernel in a state where the underlying
++ * interrupt flag is enabled and the underlying CS is 3 should intercept
++ * the CPUID instruction in the PVM_SYNTHETIC_CPUID, which must not trigger
++ * any trap according to the corresponding [paravirtual] architecture.
++ */
++static inline bool pvm_detect(void)
++{
++	unsigned long cs;
++	uint32_t eax, signature[3];
++
++	/* check underlying interrupt flags */
++	if (arch_irqs_disabled_flags(native_save_fl()))
++		return false;
++
++	/* check underlying CS */
++	asm volatile("mov %%cs,%0\n\t" : "=r" (cs) : );
++	if ((cs & 3) != 3)
++		return false;
++
++	/* Check the KVM signature without calling out of startup code. */
++	eax = KVM_CPUID_SIGNATURE;
++	signature[1] = 0;
++	pvm_cpuid(&eax, &signature[0], &signature[1], &signature[2]);
++	if (signature[0] != get_unaligned_le32(KVM_SIGNATURE) ||
++	    signature[1] != get_unaligned_le32(KVM_SIGNATURE + 4) ||
++	    signature[2] != get_unaligned_le32(KVM_SIGNATURE + 8))
++		return false;
++
++	/*
++	 * PVM is the only KVM variant that places the guest kernel in
++	 * a state where the underlying IF == 1 and underlying CS == 3.
++	 */
++	return true;
++}
++#else
++static inline void pvm_early_setup(void)
++{
++}
++
++static inline void pvm_setup_early_traps(void)
++{
++}
++
++static inline void pvm_setup_event_handling(void)
++{
++}
++
++static inline bool pvm_kernel_layout_relocate(void)
++{
++	return false;
++}
++#endif /* CONFIG_PVM_GUEST */
++
++void entry_SYSCALL_64_pvm(void);
++void pvm_user_event_entry(void);
++void pvm_hypercall(void);
++void pvm_retu_rip(void);
++void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode);
++__visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode);
++void pvm_save_fl(void);
++void pvm_irq_disable(void);
++void pvm_irq_enable(void);
++#endif /* !__ASSEMBLER__ */
++
++#endif /* _ASM_X86_PVM_PARA_H */
+diff --git a/arch/x86/include/asm/segment.h b/arch/x86/include/asm/segment.h
+index f59ae7186940..19b42c9622da 100644
+--- a/arch/x86/include/asm/segment.h
++++ b/arch/x86/include/asm/segment.h
+@@ -253,11 +253,17 @@ static inline void vdso_read_cpunode(unsigned *cpu, unsigned *node)
+ 	 * hoisting it out of the calling function.
+ 	 *
+ 	 * If RDPID is available, use it.
++	 *
++	 * If it is PVM guest and RDPID is not available, use RDTSCP.
+ 	 */
+-	alternative_io ("lsl %[seg],%k[p]",
+-			"rdpid %[p]",
+-			X86_FEATURE_RDPID,
+-			[p] "=r" (p), [seg] "r" (__CPUNODE_SEG));
++	alternative_io_2("lsl %[seg],%k[p]",
++			 ".byte 0x0f,0x01,0xf9\n\t" /* RDTSCP %eax:%edx, %ecx */
++			 "mov %%ecx,%%eax\n\t",
++			 X86_FEATURE_KVM_PVM_GUEST,
++			 ".byte 0xf3,0x0f,0xc7,0xf8", /* RDPID %eax/rax */
++			 X86_FEATURE_RDPID,
++			 [p] "=a" (p), [seg] "r" (__CPUNODE_SEG)
++			 : "cx", "dx");
+ 
+ 	if (cpu)
+ 		*cpu = (p & VDSO_CPUNODE_MASK);
+diff --git a/arch/x86/include/uapi/asm/pvm_para.h b/arch/x86/include/uapi/asm/pvm_para.h
+new file mode 100644
+index 000000000000..03d9a54f197d
+--- /dev/null
++++ b/arch/x86/include/uapi/asm/pvm_para.h
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_ASM_X86_PVM_PARA_H
++#define _UAPI_ASM_X86_PVM_PARA_H
++
++#include <linux/const.h>
++
++/*
++ * The CPUID instruction in PVM guest might not be trapped and emulated,
++ * so PVM guest should use the following two instructions instead:
++ * "invlpg 0xffffffffff4d5650; cpuid;"
++ *
++ * PVM_SYNTHETIC_CPUID is supposed to not trigger any trap in the real or any
++ * paravirtual x86 kernel mode and is also guaranteed to trigger a trap in the
++ * underlying hardware user mode for the hypervisor emulating it. The
++ * hypervisor emulates both of the basic instructions, while the INVLPG is
++ * often emulated as an NOP since 0xffffffffff4d5650 is normally out of the
++ * allowed linear address ranges.
++ */
++#define PVM_SYNTHETIC_CPUID		0x0f,0x01,0x3c,0x25,0x50, \
++					0x56,0x4d,0xff,0x0f,0xa2
++#define PVM_SYNTHETIC_CPUID_ADDRESS	0xffffffffff4d5650
++
++/*
++ * PVM virtual MSRS falls in the range 0x4b564df0-0x4b564dff, and it should not
++ * conflict with KVM, see arch/x86/include/uapi/asm/kvm_para.h
++ */
++#define PVM_VIRTUAL_MSR_MAX_NR		15
++#define PVM_VIRTUAL_MSR_BASE		0x4b564df0
++#define PVM_VIRTUAL_MSR_MAX		(PVM_VIRTUAL_MSR_BASE+PVM_VIRTUAL_MSR_MAX_NR)
++
++#define MSR_PVM_LINEAR_ADDRESS_RANGE	0x4b564df0
++#define MSR_PVM_VCPU_STRUCT		0x4b564df1
++// #define MSR_PVM_SWITCH_CR3		0x4b564df2 // deprecated, FIXME: reordering when sending v2
++// #define MSR_PVM_SUPERVISOR_RSP	0x4b564df3 // deprecated, FIXME: reordering when sending v2
++#define MSR_PVM_EVENT_ENTRY		0x4b564df4
++#define MSR_PVM_RETU_RIP		0x4b564df5
++// #define MSR_PVM_RETS_RIP		0x4b564df6
++
++#define PVM_HC_SPECIAL_MAX_NR		(256)
++#define PVM_HC_SPECIAL_BASE		(0x17088200)
++#define PVM_HC_SPECIAL_MAX		(PVM_HC_SPECIAL_BASE+PVM_HC_SPECIAL_MAX_NR)
++
++#define PVM_HC_LOAD_PGTBL		(PVM_HC_SPECIAL_BASE+0)
++#define PVM_HC_IRQ_WIN			(PVM_HC_SPECIAL_BASE+1)
++#define PVM_HC_IRQ_HALT			(PVM_HC_SPECIAL_BASE+2)
++#define PVM_HC_TLB_FLUSH		(PVM_HC_SPECIAL_BASE+3)
++#define PVM_HC_TLB_FLUSH_CURRENT	(PVM_HC_SPECIAL_BASE+4)
++#define PVM_HC_TLB_INVLPG		(PVM_HC_SPECIAL_BASE+5)
++#define PVM_HC_LOAD_GS			(PVM_HC_SPECIAL_BASE+6)
++#define PVM_HC_RDMSR			(PVM_HC_SPECIAL_BASE+7)
++#define PVM_HC_WRMSR			(PVM_HC_SPECIAL_BASE+8)
++#define PVM_HC_LOAD_TLS			(PVM_HC_SPECIAL_BASE+9)
++
++/*
++ * PVM_EVENT_FLAGS_IF
++ *	- Interrupt enable flag. The flag is set to respond to maskable
++ *	  external interrupts; and cleared to inhibit maskable external
++ *	  interrupts.
++ *
++ * PVM_EVENT_FLAGS_IP
++ *	- interrupt pending flag. The hypervisor sets it if it fails to inject
++ *	  a maskable event to the VCPU due to the interrupt-enable flag being
++ *	  cleared in supervisor mode.
++ */
++#define PVM_EVENT_FLAGS_IP_BIT		8
++#define PVM_EVENT_FLAGS_IP		_BITUL(PVM_EVENT_FLAGS_IP_BIT)
++#define PVM_EVENT_FLAGS_IF_BIT		9
++#define PVM_EVENT_FLAGS_IF		_BITUL(PVM_EVENT_FLAGS_IF_BIT)
++
++/*
++ * Bits for event_vector.
++ *
++ * The lowest 8-bit is the vector number for non async-exception vector events.
++ *
++ * The highest 8-bit is defined as following.  When the highest 8-bit is
++ * non-zero in supervisor mode, only async-exception can be delivered without
++ * jumping to the entry point.  The guest supervisor should check any pending
++ * NMI/MCE when handling any events.  The hypervisor will also check it
++ * for pending NMI/MCE in handling ERETU/ERETS.  Trying to deliver a non
++ * async-exception when the highest 8-bit is non-zero in supervisor mode
++ * will make it morphed into a triple-fault.
++ *
++ * The supervisor code should clear the highest 8-bit and get all the
++ * delivered events from event_vector in a appropriate way.
++ *
++ * PVM_PVCS_EVENT_VECTOR_STD:
++ *	- The supervisor software should set this bit before access to PVCS
++ *	  for ERETU/ERETS.  The event_vector remains to be this value during
++ *	  user mode and upon delivering a SYSCALL event from user mode.
++ *	  Since async-exception can be dilivered and access to PVCS any time,
++ *	  so it is required for protecting the fields related to supervisor
++ *	  event delivering.
++ *	- When a non async-exception is delivered, this bit is set and the
++ *	  lowest 8-bit is the vector number.
++ *
++ * PVM_PVCS_EVENT_VECTOR_NMI
++ * PVM_PVCS_EVENT_VECTOR_MCE
++ *	- An NMI or MCE is being delivered (or along with other events) or
++ *	  pending (during the period the supervisor is about to ERETU/ERETS)
++ */
++#define PVM_PVCS_EVENT_VECTOR_STD_BIT		8
++#define PVM_PVCS_EVENT_VECTOR_STD		_BITUL(PVM_PVCS_EVENT_VECTOR_STD_BIT)
++#define PVM_PVCS_EVENT_VECTOR_NMI_BIT		9
++#define PVM_PVCS_EVENT_VECTOR_NMI		_BITUL(PVM_PVCS_EVENT_VECTOR_NMI_BIT)
++#define PVM_PVCS_EVENT_VECTOR_MCE_BIT		10
++#define PVM_PVCS_EVENT_VECTOR_MCE		_BITUL(PVM_PVCS_EVENT_VECTOR_MCE_BIT)
++
++#define PVM_LOAD_PGTBL_FLAGS_TLB	_BITUL(0)
++#define PVM_LOAD_PGTBL_FLAGS_LA57	_BITUL(1)
++
++#ifndef __ASSEMBLER__
++
++/*
++ * PVM event delivery saves the information about the event and the old context
++ * into the PVCS structure if the event is from user mode or from supervisor
++ * mode with vector >=32. And ERETU synthetic instruction reads the return
++ * state from the PVCS structure to restore the old context.
++ */
++struct pvm_vcpu_struct {
++	/*
++	 * This flag is only used in supervisor mode, with only bit 8 and
++	 * bit 9 being valid. The other bits are reserved.
++	 */
++	u64 event_flags;
++	u64 cr2;
++	u64 reserved0[6];
++
++	// For ERETS and the event from supervisor mode, user_cs, user_ss
++	// user_gsbase, and pkru are ignored and kept untouched.
++	u16 user_cs, user_ss;
++	u16 event_errcode;
++	u16 event_vector;
++	u64 user_gsbase;
++	u32 eflags;
++	u32 pkru;
++	u64 rip;
++	u64 rcx;
++	u64 r11;
++	u64 reserved1[2];
++};
++
++#endif /* __ASSEMBLER__ */
++
++#endif /* _UAPI_ASM_X86_PVM_PARA_H */
+diff --git a/arch/x86/kernel/Makefile b/arch/x86/kernel/Makefile
+index 558b96d53e00..6194bc9e929c 100644
+--- a/arch/x86/kernel/Makefile
++++ b/arch/x86/kernel/Makefile
+@@ -139,6 +139,7 @@ obj-$(CONFIG_AMD_NODE)		+= amd_node.o
+ obj-$(CONFIG_DEBUG_NMI_SELFTEST) += nmi_selftest.o
+ 
+ obj-$(CONFIG_KVM_GUEST)		+= kvm.o kvmclock.o
++obj-$(CONFIG_PVM_GUEST)		+= pvm.o
+ obj-$(CONFIG_PARAVIRT)		+= paravirt.o
+ obj-$(CONFIG_PARAVIRT_SPINLOCKS)+= paravirt-spinlocks.o
+ obj-$(CONFIG_PARAVIRT_CLOCK)	+= pvclock.o
+diff --git a/arch/x86/kernel/asm-offsets_64.c b/arch/x86/kernel/asm-offsets_64.c
+index 590b6cd0eac0..0d683485a7c3 100644
+--- a/arch/x86/kernel/asm-offsets_64.c
++++ b/arch/x86/kernel/asm-offsets_64.c
+@@ -4,6 +4,7 @@
+ #endif
+ 
+ #include <asm/ia32.h>
++#include <asm/pvm_para.h>
+ 
+ #if defined(CONFIG_KVM_GUEST)
+ #include <asm/kvm_para.h>
+@@ -54,5 +55,21 @@ int main(void)
+ 	BLANK();
+ #undef ENTRY
+ 
++#ifdef CONFIG_PVM_GUEST
++#define ENTRY(entry) OFFSET(PVCS_ ## entry, pvm_vcpu_struct, entry)
++	ENTRY(event_flags);
++	ENTRY(event_errcode);
++	ENTRY(event_vector);
++	ENTRY(user_cs);
++	ENTRY(user_ss);
++	ENTRY(user_gsbase);
++	ENTRY(eflags);
++	ENTRY(rip);
++	ENTRY(rcx);
++	ENTRY(r11);
++	BLANK();
++#undef ENTRY
++#endif
++
+ 	return 0;
+ }
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+index 3ffeadad0244..5ada60845736 100644
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -72,6 +72,7 @@
+ #include <asm/tdx.h>
+ #include <asm/posted_intr.h>
+ #include <asm/runtime-const.h>
++#include <asm/pvm_para.h>
+ 
+ #include "cpu.h"
+ 
+@@ -2230,7 +2231,14 @@ static void wrmsrq_cstar(unsigned long val)
+ 
+ static inline void idt_syscall_init(void)
+ {
++#ifdef CONFIG_PVM_GUEST
++	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST))
++		wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64_pvm);
++	else
++		wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64);
++#else
+ 	wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64);
++#endif
+ 
+ 	if (ia32_enabled()) {
+ 		wrmsrq_cstar((unsigned long)entry_SYSCALL_compat);
+@@ -2410,6 +2418,8 @@ void cpu_init_exception_handling(bool boot_cpu)
+ 	} else {
+ 		load_current_idt();
+ 	}
++
++	pvm_setup_event_handling();
+ }
+ 
+ void __init cpu_init_replace_early_idt(void)
+@@ -2418,6 +2428,8 @@ void __init cpu_init_replace_early_idt(void)
+ 		cpu_init_fred_exceptions();
+ 	else
+ 		idt_setup_early_pf();
++
++	pvm_setup_early_traps();
+ }
+ 
+ /*
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index 2921ac842e24..77f0fbfb3b31 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -43,6 +43,10 @@
+ #include <asm/sev.h>
+ #include <asm/tdx.h>
+ #include <asm/init.h>
++#include <asm/pvm_para.h>
++
++/* Access early boot globals before their virtual relocations are applied. */
++#define RIP_REL_REF(var) (*(__typeof__(var) *)rip_rel_ptr(&(var)))
+ 
+ /*
+  * Manage page tables very early on.
+@@ -74,6 +78,14 @@ EXPORT_SYMBOL(kernel_map_base);
+ SYM_PIC_ALIAS(kernel_map_base);
+ #endif
+ 
++#ifdef CONFIG_PVM_GUEST
++extern unsigned long pvm_range_start;
++unsigned long cpu_entry_area_base __ro_after_init = RAW_CPU_ENTRY_AREA_BASE;
++EXPORT_SYMBOL(cpu_entry_area_base);
++unsigned long vmemory_end __ro_after_init = RAW_VMEMORY_END;
++EXPORT_SYMBOL(vmemory_end);
++#endif
++
+ /* Wipe all early page tables except for the kernel symbol map */
+ static void __init reset_early_page_tables(void)
+ {
+@@ -253,7 +265,12 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 	reset_early_page_tables();
+ 
+ 	if (pgtable_l5_enabled()) {
+-		page_offset_base	= __PAGE_OFFSET_BASE_L5;
++#ifdef CONFIG_PVM_GUEST
++		if (pvm_range_start)
++			page_offset_base = pvm_range_start;
++		else
++#endif
++			page_offset_base = __PAGE_OFFSET_BASE_L5;
+ 		vmalloc_base		= __VMALLOC_BASE_L5;
+ 		vmemmap_base		= __VMEMMAP_BASE_L5;
+ 	}
+@@ -287,6 +304,8 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 
+ 	idt_setup_early_handler();
+ 
++	pvm_early_setup();
++
+ 	/* Needed before cc_platform_has() can be used for TDX */
+ 	tdx_early_init();
+ 
+@@ -335,7 +354,7 @@ void early_setup_idt(void)
+ }
+ 
+ #ifdef CONFIG_X86_PIE
+-void __head startup_64_apply_relocations(struct boot_params *bp)
++void __init startup_64_apply_relocations(struct boot_params *bp)
+ {
+ 	extern const Elf64_Rela __rela_start[], __rela_end[];
+ 	extern const u64 __relr_start[], __relr_end[];
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 6fe19bc68e9b..d5e59037c32a 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -71,6 +71,11 @@ SYM_CODE_START_NOALIGN(startup_64)
+ 	xorl	%edx, %edx
+ 	wrmsr
+ 
++#ifdef CONFIG_PVM_GUEST
++	movq	%r15, %rdi
++	call	pvm_relocate_kernel
++#endif
++
+ #ifdef CONFIG_X86_PIE
+ 	movq	%r15, %rdi
+ 	call	startup_64_apply_relocations
+diff --git a/arch/x86/kernel/ldt.c b/arch/x86/kernel/ldt.c
+index 0f19ef355f5f..90ee551d1cb0 100644
+--- a/arch/x86/kernel/ldt.c
++++ b/arch/x86/kernel/ldt.c
+@@ -669,6 +669,9 @@ SYSCALL_DEFINE3(modify_ldt, int , func , void __user * , ptr ,
+ {
+ 	int ret = -ENOSYS;
+ 
++	if (cpu_feature_enabled(X86_FEATURE_KVM_PVM_GUEST))
++		return (unsigned int)ret;
++
+ 	switch (func) {
+ 	case 0:
+ 		ret = read_ldt(ptr, bytecount);
+diff --git a/arch/x86/kernel/process_64.c b/arch/x86/kernel/process_64.c
+index 52a5c03c353c..2958e269a080 100644
+--- a/arch/x86/kernel/process_64.c
++++ b/arch/x86/kernel/process_64.c
+@@ -159,7 +159,7 @@ enum which_selector {
+  * traced or probed than any access to a per CPU variable happens with
+  * the wrong GS.
+  *
+- * It is not used on Xen paravirt. When paravirt support is needed, it
++ * It is not used on Xen/PVM paravirt. When paravirt support is needed, it
+  * needs to be renamed with native_ prefix.
+  */
+ static noinstr unsigned long __rdgsbase_inactive(void)
+@@ -190,7 +190,8 @@ static noinstr unsigned long __rdgsbase_inactive(void)
+ 	 * operating system never changes its runtime GS base address.
+ 	 */
+ 	if (!cpu_feature_enabled(X86_FEATURE_FRED) &&
+-	    !cpu_feature_enabled(X86_FEATURE_XENPV)) {
++	    !cpu_feature_enabled(X86_FEATURE_XENPV) &&
++	    !cpu_feature_enabled(X86_FEATURE_KVM_PVM_GUEST)) {
+ 		native_swapgs();
+ 		gsbase = rdgsbase();
+ 		native_swapgs();
+@@ -208,7 +209,7 @@ static noinstr unsigned long __rdgsbase_inactive(void)
+  * traced or probed than any access to a per CPU variable happens with
+  * the wrong GS.
+  *
+- * It is not used on Xen paravirt. When paravirt support is needed, it
++ * It is not used on Xen/PVM paravirt. When paravirt support is needed, it
+  * needs to be renamed with native_ prefix.
+  */
+ static noinstr void __wrgsbase_inactive(unsigned long gsbase)
+@@ -216,7 +217,8 @@ static noinstr void __wrgsbase_inactive(unsigned long gsbase)
+ 	lockdep_assert_irqs_disabled();
+ 
+ 	if (!cpu_feature_enabled(X86_FEATURE_FRED) &&
+-	    !cpu_feature_enabled(X86_FEATURE_XENPV)) {
++	    !cpu_feature_enabled(X86_FEATURE_XENPV) &&
++	    !cpu_feature_enabled(X86_FEATURE_KVM_PVM_GUEST)) {
+ 		native_swapgs();
+ 		wrgsbase(gsbase);
+ 		native_swapgs();
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+new file mode 100644
+index 000000000000..2dda93625aba
+--- /dev/null
++++ b/arch/x86/kernel/pvm.c
+@@ -0,0 +1,634 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * KVM PVM paravirt_ops implementation
++ *
++ * Copyright (C) 2020 Ant Group
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.  See
++ * the COPYING file in the top-level directory.
++ *
++ */
++#define pr_fmt(fmt) "pvm-guest: " fmt
++
++#include <linux/mm_types.h>
++#include <linux/nospec.h>
++
++#include <asm/cpufeature.h>
++#include <asm/cpu_entry_area.h>
++#include <asm/desc.h>
++#include <asm/pvm_para.h>
++#include <asm/setup.h>
++#include <asm/traps.h>
++
++DEFINE_PER_CPU_PAGE_ALIGNED(struct pvm_vcpu_struct, pvm_vcpu_struct);
++static DEFINE_PER_CPU(unsigned long, pvm_guest_cr3);
++
++unsigned long pvm_range_start __initdata;
++unsigned long pvm_range_end __initdata;
++
++static bool early_traps_setup __initdata;
++
++static __always_inline long pvm_hypercall0(unsigned int nr)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr)
++		     : "memory");
++	return ret;
++}
++
++static __always_inline long pvm_hypercall1(unsigned int nr, unsigned long p1)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr), "b"(p1)
++		     : "memory");
++	return ret;
++}
++
++static __always_inline long pvm_hypercall2(unsigned int nr, unsigned long p1,
++					   unsigned long p2)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr), "b"(p1), "c"(p2)
++		     : "memory");
++	return ret;
++}
++
++static __always_inline long pvm_hypercall3(unsigned int nr, unsigned long p1,
++					   unsigned long p2, unsigned long p3)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr), "b"(p1), "c"(p2), "d"(p3)
++		     : "memory");
++	return ret;
++}
++
++static void pvm_load_gs_index(unsigned int sel)
++{
++	if (sel & 4) {
++		pr_warn_once("pvm guest doesn't support LDT");
++		this_cpu_write(pvm_vcpu_struct.user_gsbase, 0);
++	} else {
++		unsigned long base;
++
++		preempt_disable();
++		base = pvm_hypercall1(PVM_HC_LOAD_GS, sel);
++		__this_cpu_write(pvm_vcpu_struct.user_gsbase, base);
++		preempt_enable();
++	}
++}
++
++static int pvm_read_msr_safe(u32 msr, u64 *val)
++{
++	switch (msr) {
++	case MSR_FS_BASE:
++		*val = rdfsbase();
++		return 0;
++	case MSR_KERNEL_GS_BASE:
++		*val = this_cpu_read(pvm_vcpu_struct.user_gsbase);
++		return 0;
++	default:
++		return native_read_msr_safe(msr, val);
++	}
++}
++
++static unsigned long long pvm_read_msr(unsigned int msr)
++{
++	switch (msr) {
++	case MSR_FS_BASE:
++		return rdfsbase();
++	case MSR_KERNEL_GS_BASE:
++		return this_cpu_read(pvm_vcpu_struct.user_gsbase);
++	default:
++		return pvm_hypercall1(PVM_HC_RDMSR, msr);
++	}
++}
++
++static int notrace pvm_write_msr_safe(u32 msr, u64 base)
++{
++	u64 pvcs_pa;
++
++	switch (msr) {
++	case MSR_FS_BASE:
++		wrfsbase(base);
++		return 0;
++	case MSR_KERNEL_GS_BASE:
++		this_cpu_write(pvm_vcpu_struct.user_gsbase, base);
++		return 0;
++	case MSR_GS_BASE:
++		pvm_hypercall2(PVM_HC_WRMSR, msr, base);
++		/*
++		 * During the boot process, the boot CPU will switch GSBASE
++		 * from the .init.data area to the runtime per-CPU area (via
++		 * the PV-awared wrmsr() and reach here), so the architectural
++		 * physical address of PVCS needs to be updated.
++		 */
++		pvcs_pa = slow_virt_to_phys(this_cpu_ptr(&pvm_vcpu_struct));
++
++		wrmsrl(MSR_PVM_VCPU_STRUCT, pvcs_pa);
++		return 0;
++	default:
++		return pvm_hypercall2(PVM_HC_WRMSR, msr, base);
++	}
++}
++
++static void notrace pvm_write_msr(u32 msr, u64 val)
++{
++	pvm_write_msr_safe(msr, val);
++}
++
++static void pvm_load_tls(struct thread_struct *t, unsigned int cpu)
++{
++	struct desc_struct *gdt = get_cpu_gdt_rw(cpu);
++	unsigned long *tls_array = (unsigned long *)gdt;
++
++	if (memcmp(&gdt[GDT_ENTRY_TLS_MIN], &t->tls_array[0], sizeof(t->tls_array))) {
++		native_load_tls(t, cpu);
++		pvm_hypercall3(PVM_HC_LOAD_TLS, tls_array[GDT_ENTRY_TLS_MIN],
++			       tls_array[GDT_ENTRY_TLS_MIN + 1],
++			       tls_array[GDT_ENTRY_TLS_MIN + 2]);
++	}
++}
++
++static noinstr void pvm_safe_halt(void)
++{
++	pvm_hypercall0(PVM_HC_IRQ_HALT);
++}
++
++static noinstr unsigned long pvm_read_cr2(void)
++{
++	return this_cpu_read(pvm_vcpu_struct.cr2);
++}
++
++static noinstr void pvm_write_cr2(unsigned long cr2)
++{
++	native_write_cr2(cr2);
++	this_cpu_write(pvm_vcpu_struct.cr2, cr2);
++}
++
++static unsigned long pvm_read_cr3(void)
++{
++	return this_cpu_read(pvm_guest_cr3);
++}
++
++static void pvm_write_cr3(unsigned long val)
++{
++	/* Convert CR3_NO_FLUSH bit to hypercall flags. */
++	unsigned long flags = ~val >> 63;
++	unsigned long pgd = val & ~X86_CR3_PCID_NOFLUSH;
++
++	if (pgtable_l5_enabled())
++		flags |= PVM_LOAD_PGTBL_FLAGS_LA57;
++	this_cpu_write(pvm_guest_cr3, pgd);
++	pvm_hypercall2(PVM_HC_LOAD_PGTBL, flags, pgd);
++}
++
++static void pvm_flush_tlb_user(void)
++{
++	pvm_hypercall0(PVM_HC_TLB_FLUSH_CURRENT);
++}
++
++static void pvm_flush_tlb_kernel(void)
++{
++	pvm_hypercall0(PVM_HC_TLB_FLUSH);
++}
++
++static void pvm_flush_tlb_one_user(unsigned long addr)
++{
++	pvm_hypercall1(PVM_HC_TLB_INVLPG, addr);
++}
++
++void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode)
++{
++	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
++		return;
++	vector &= 0xFF;
++
++	if (!early_traps_setup) {
++		do_early_exception(regs, vector);
++		return;
++	}
++
++	switch (vector) {
++	case X86_TRAP_DB:
++		exc_debug(regs);
++		return;
++	case X86_TRAP_BP:
++		exc_int3(regs);
++		return;
++	case X86_TRAP_PF:
++		exc_page_fault(regs, errcode);
++		return;
++	default:
++		do_early_exception(regs, vector);
++		return;
++	}
++}
++
++void __init pvm_setup_early_traps(void)
++{
++	early_traps_setup = true;
++}
++
++static noinstr void pvm_bad_event(struct pt_regs *regs, unsigned long vector,
++				  unsigned long error_code)
++{
++	irqentry_state_t irq_state = irqentry_nmi_enter(regs);
++
++	instrumentation_begin();
++
++	/* Panic on events from supervisor mode */
++	if (!user_mode(regs)) {
++		pr_emerg("PANIC: invalid or fatal PVM event;"
++			 "vector %lu error 0x%lx at %04x:%016lx\n",
++			 vector, error_code, regs->cs, regs->ip);
++		die("invalid or fatal PVM event", regs, error_code);
++		panic("invalid or fatal PVM event");
++	} else {
++		unsigned long flags = oops_begin();
++		int sig = SIGKILL;
++
++		pr_alert("BUG: invalid or fatal FRED event;"
++			 "vector %lu error 0x%lx at %04x:%016lx\n",
++			 vector, error_code, regs->cs, regs->ip);
++
++		if (__die("Invalid or fatal FRED event", regs, error_code))
++			sig = 0;
++
++		oops_end(flags, regs, sig);
++	}
++	instrumentation_end();
++	irqentry_nmi_exit(regs, irq_state);
++}
++
++void pvm_exc_debug(struct pt_regs *regs);
++
++DEFINE_IDTENTRY_RAW(pvm_exc_debug)
++{
++	/*
++	 * There's no IST on PVM. but we still need to dispatch
++	 * to the correct handler.
++	 */
++	if (user_mode(regs))
++		noist_exc_debug(regs);
++	else
++		exc_debug(regs);
++}
++
++#ifdef CONFIG_X86_MCE
++void pvm_exc_machine_check(struct pt_regs *regs);
++
++DEFINE_IDTENTRY_RAW(pvm_exc_machine_check)
++{
++	/*
++	 * There's no IST on PVM, but we still need to dispatch
++	 * to the correct handler.
++	 */
++	if (user_mode(regs))
++		noist_exc_machine_check(regs);
++	else
++		exc_machine_check(regs);
++}
++#endif
++
++static noinstr void pvm_exception(struct pt_regs *regs, unsigned long vector,
++				  unsigned long error_code)
++{
++	switch (vector) {
++	case X86_TRAP_DE: return exc_divide_error(regs);
++	case X86_TRAP_DB: return pvm_exc_debug(regs);
++	case X86_TRAP_NMI: return exc_nmi(regs);
++	case X86_TRAP_BP: return exc_int3(regs);
++	case X86_TRAP_OF: return exc_overflow(regs);
++	case X86_TRAP_BR: return exc_bounds(regs);
++	case X86_TRAP_UD: return exc_invalid_op(regs);
++	case X86_TRAP_NM: return exc_device_not_available(regs);
++	case X86_TRAP_DF: return exc_double_fault(regs, error_code);
++	case X86_TRAP_TS: return exc_invalid_tss(regs, error_code);
++	case X86_TRAP_NP: return exc_segment_not_present(regs, error_code);
++	case X86_TRAP_SS: return exc_stack_segment(regs, error_code);
++	case X86_TRAP_GP: return exc_general_protection(regs, error_code);
++	case X86_TRAP_PF: return exc_page_fault(regs, error_code);
++	case X86_TRAP_MF: return exc_coprocessor_error(regs);
++	case X86_TRAP_AC: return exc_alignment_check(regs, error_code);
++	case X86_TRAP_XF: return exc_simd_coprocessor_error(regs);
++#ifdef CONFIG_X86_MCE
++	case X86_TRAP_MC: return pvm_exc_machine_check(regs);
++#endif
++#ifdef CONFIG_X86_CET
++	case X86_TRAP_CP: return exc_control_protection(regs, error_code);
++#endif
++	default: return pvm_bad_event(regs, vector, error_code);
++	}
++}
++
++static noinstr void pvm_handle_INT80_compat(struct pt_regs *regs)
++{
++#ifdef CONFIG_IA32_EMULATION
++	if (ia32_enabled()) {
++		int80_emulation(regs);
++		return;
++	}
++#endif
++	exc_general_protection(regs, 0);
++}
++
++#define SYSVEC(_vector, _function) [_vector - FIRST_SYSTEM_VECTOR] = sysvec_##_function
++
++#define pvm_handle_spurious_interrupt ((idtentry_t)(void *)spurious_interrupt)
++
++static idtentry_t pvm_sysvec_table[NR_SYSTEM_VECTORS] __ro_after_init = {
++	[0 ... NR_SYSTEM_VECTORS-1] = pvm_handle_spurious_interrupt,
++
++	SYSVEC(ERROR_APIC_VECTOR,		error_interrupt),
++	SYSVEC(SPURIOUS_APIC_VECTOR,		spurious_apic_interrupt),
++	SYSVEC(LOCAL_TIMER_VECTOR,		apic_timer_interrupt),
++	SYSVEC(X86_PLATFORM_IPI_VECTOR,		x86_platform_ipi),
++
++#ifdef CONFIG_SMP
++	SYSVEC(RESCHEDULE_VECTOR,		reschedule_ipi),
++	SYSVEC(CALL_FUNCTION_SINGLE_VECTOR,	call_function_single),
++	SYSVEC(CALL_FUNCTION_VECTOR,		call_function),
++	SYSVEC(REBOOT_VECTOR,			reboot),
++#endif
++#ifdef CONFIG_X86_MCE_THRESHOLD
++	SYSVEC(THRESHOLD_APIC_VECTOR,		threshold),
++#endif
++#ifdef CONFIG_X86_MCE_AMD
++	SYSVEC(DEFERRED_ERROR_VECTOR,		deferred_error),
++#endif
++#ifdef CONFIG_X86_THERMAL_VECTOR
++	SYSVEC(THERMAL_APIC_VECTOR,		thermal),
++#endif
++#ifdef CONFIG_IRQ_WORK
++	SYSVEC(IRQ_WORK_VECTOR,			irq_work),
++#endif
++#ifdef CONFIG_HAVE_KVM
++	SYSVEC(POSTED_INTR_VECTOR,		kvm_posted_intr_ipi),
++	SYSVEC(POSTED_INTR_WAKEUP_VECTOR,	kvm_posted_intr_wakeup_ipi),
++	SYSVEC(POSTED_INTR_NESTED_VECTOR,	kvm_posted_intr_nested_ipi),
++#endif
++#ifdef CONFIG_X86_POSTED_MSI
++	SYSVEC(POSTED_MSI_NOTIFICATION_VECTOR,	posted_msi_notification),
++#endif
++};
++
++void __init pvm_install_sysvec(unsigned int sysvec, const idtentry_t handler)
++{
++	if (WARN_ON_ONCE(sysvec < FIRST_SYSTEM_VECTOR))
++		return;
++	if (!WARN_ON_ONCE(pvm_sysvec_table[sysvec - FIRST_SYSTEM_VECTOR] !=
++			  pvm_handle_spurious_interrupt))
++		pvm_sysvec_table[sysvec - FIRST_SYSTEM_VECTOR] = handler;
++}
++
++/*
++ * some pointers in pvm_sysvec_table are actual spurious_interrupt() who
++ * expects the second argument to be the vector.
++ */
++typedef void (*idtentry_x_t)(struct pt_regs *regs, int vector);
++
++static __always_inline void pvm_handle_sysvec(struct pt_regs *regs, unsigned long vector)
++{
++	unsigned int index = array_index_nospec(vector - FIRST_SYSTEM_VECTOR,
++						NR_SYSTEM_VECTORS);
++	idtentry_x_t func = (void *)pvm_sysvec_table[index];
++
++	func(regs, vector);
++}
++
++__visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode)
++{
++	/* Optimize for #PF. */
++	if (likely(vector == (PVM_PVCS_EVENT_VECTOR_STD | X86_TRAP_PF)))
++		return exc_page_fault(regs, errcode);
++
++	if (unlikely(vector & (PVM_PVCS_EVENT_VECTOR_NMI | PVM_PVCS_EVENT_VECTOR_MCE))) {
++		if (vector & PVM_PVCS_EVENT_VECTOR_MCE)
++			pvm_exception(regs, X86_TRAP_MC, 0);
++		if (vector & PVM_PVCS_EVENT_VECTOR_NMI)
++			pvm_exception(regs, X86_TRAP_NMI, 0);
++	}
++	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
++		return;
++
++	vector &= 0xFF;
++	if (vector >= FIRST_SYSTEM_VECTOR)
++		pvm_handle_sysvec(regs, vector);
++	else if (vector < NUM_EXCEPTION_VECTORS)
++		pvm_exception(regs, vector, errcode);
++	else if (unlikely(vector == IA32_SYSCALL_VECTOR))
++		pvm_handle_INT80_compat(regs);
++	else
++		common_interrupt(regs, vector);
++}
++
++asm (
++	".pushsection .rodata				\n"
++	".global pvm_cmpxchg16b_emu_template		\n"
++	"pvm_cmpxchg16b_emu_template:			\n"
++	"	cmpxchg16b %gs:(%rsi)			\n"
++	"	ret					\n"
++	".global pvm_cmpxchg16b_emu_tail		\n"
++	"pvm_cmpxchg16b_emu_tail:			\n"
++	".popsection					\n"
++);
++
++extern u8 this_cpu_cmpxchg16b_emu[];
++extern u8 pvm_cmpxchg16b_emu_template[];
++extern u8 pvm_cmpxchg16b_emu_tail[];
++
++static void __init pvm_early_patch(void)
++{
++	/*
++	 * The pushf/popf instructions in this_cpu_cmpxchg16b_emu() are
++	 * non-privilege instructions, so they cannot be trapped and emulated,
++	 * which could cause a boot failure. However, since the cmpxchg16b
++	 * instruction is supported for PVM guest. we can patch
++	 * this_cpu_cmpxchg16b_emu() and use cmpxchg16b directly.
++	 */
++	memcpy(this_cpu_cmpxchg16b_emu, pvm_cmpxchg16b_emu_template,
++	       (unsigned int)(pvm_cmpxchg16b_emu_tail - pvm_cmpxchg16b_emu_template));
++}
++
++extern void pvm_early_kernel_event_entry(void);
++
++void __init pvm_early_setup(void)
++{
++	if (!pvm_range_end)
++		return;
++
++	setup_force_cpu_cap(X86_FEATURE_KVM_PVM_GUEST);
++	setup_force_cpu_cap(X86_FEATURE_PV_GUEST);
++
++	/* Don't use SYSENTER (Intel) and SYSCALL32 (AMD) in vdso. */
++	setup_clear_cpu_cap(X86_FEATURE_SYSENTER32);
++	setup_clear_cpu_cap(X86_FEATURE_SYSCALL32);
++
++	/* PVM takes care of %gs when switching to usermode for us */
++	pv_ops.cpu.load_gs_index = pvm_load_gs_index;
++	pv_ops.cpu.cpuid = pvm_cpuid;
++
++	pv_ops.cpu.read_msr = pvm_read_msr;
++	pv_ops.cpu.write_msr = pvm_write_msr;
++	pv_ops.cpu.read_msr_safe = pvm_read_msr_safe;
++	pv_ops.cpu.write_msr_safe = pvm_write_msr_safe;
++	pv_ops.cpu.load_tls = pvm_load_tls;
++
++	pv_ops.irq.save_fl = __PV_IS_CALLEE_SAVE(pvm_save_fl);
++	pv_ops.irq.irq_disable = __PV_IS_CALLEE_SAVE(pvm_irq_disable);
++	pv_ops.irq.irq_enable = __PV_IS_CALLEE_SAVE(pvm_irq_enable);
++	pv_ops.irq.safe_halt = pvm_safe_halt;
++
++	this_cpu_write(pvm_guest_cr3, __native_read_cr3());
++	pv_ops.mmu.read_cr2 = __PV_IS_CALLEE_SAVE(pvm_read_cr2);
++	pv_ops.mmu.write_cr2 = pvm_write_cr2;
++	pv_ops.mmu.read_cr3 = pvm_read_cr3;
++	pv_ops.mmu.write_cr3 = pvm_write_cr3;
++	pv_ops.mmu.flush_tlb_user = pvm_flush_tlb_user;
++	pv_ops.mmu.flush_tlb_kernel = pvm_flush_tlb_kernel;
++	pv_ops.mmu.flush_tlb_one_user = pvm_flush_tlb_one_user;
++
++	wrmsrl(MSR_PVM_VCPU_STRUCT, __pa(this_cpu_ptr(&pvm_vcpu_struct)));
++	wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_early_kernel_event_entry - 512);
++
++	pvm_early_patch();
++}
++
++void pvm_setup_event_handling(void)
++{
++	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST)) {
++		u64 xpa = slow_virt_to_phys(this_cpu_ptr(&pvm_vcpu_struct));
++
++		wrmsrl(MSR_PVM_VCPU_STRUCT, xpa);
++		wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_user_event_entry);
++		wrmsrl(MSR_PVM_RETU_RIP, (unsigned long)(void *)pvm_retu_rip);
++
++		/*
++		 * PVM spec requires the hypervisor-maintained
++		 * MSR_KERNEL_GS_BASE to be the same as the kernel GSBASE for
++		 * event delivery for user mode. wrmsrl(MSR_KERNEL_GS_BASE)
++		 * accesses only the user GSBASE in the PVCS via
++		 * pvm_write_msr() without hypervisor involved, so use
++		 * PVM_HC_WRMSR instead.
++		 */
++		pvm_hypercall2(PVM_HC_WRMSR, MSR_KERNEL_GS_BASE,
++			       cpu_kernelmode_gs_base(smp_processor_id()));
++	}
++}
++
++#define TB_SHIFT	40
++#define PB_SHIFT	50
++
++#define HOLE_L4_SIZE	(1UL << 39)
++#define HOLE_L5_SIZE	(1UL << 48)
++
++#define PVM_DIRECT_MAPPING_L4_SIZE	(8UL << TB_SHIFT)
++#define PVM_DIRECT_MAPPING_L5_SIZE	(4UL << PB_SHIFT)
++#define PVM_VMALLOC_L4_SIZE		(5UL << TB_SHIFT)
++#define PVM_VMALLOC_L5_SIZE		(3UL << PB_SHIFT)
++#define PVM_VMEM_MAPPING_L4_SIZE	HOLE_L4_SIZE
++#define PVM_VMEM_MAPPING_L5_SIZE	HOLE_L5_SIZE
++
++#define PVM_CPU_ENTRY_AREA_MAP_SIZE	(1UL << 39)
++#define PVM_IDENTICAL_AREA_SIZE		(1UL << 40)
++
++/*
++ * For a PVM guest, the hypervisor would provide one valid virtual address
++ * range for the guest kernel. The guest kernel needs to adjust its layout,
++ * including the direct mapping area, vmalloc area, vmemmap area, and CPU entry
++ * area, to be within this range. If the range start is 0xffffd90000000000, the
++ * PVM guest kernel with 4-level page tables could arrange its layout as
++ * follows:
++ *
++ * ffff800000000000 - ffff87ffffffffff (=8 TB) guard hole, reserved for hypervisor
++ * ... host kernel used ...  guest kernel range start
++ * ffffd90000000000 - ffffe0ffffffffff (=8 TB) directing mapping of all physical memory
++ * ffffe10000000000 - ffffe17fffffffff (=0.5 TB) hole
++ * ffffe18000000000 - ffffe67fffffffff (=5 TB) vmalloc/ioremap space
++ * ffffe68000000000 - ffffe6ffffffffff (=0.5 TB) hole
++ * ffffe70000000000 - ffffe77fffffffff (=0.5 TB) virtual memory map
++ * ffffe78000000000 - ffffe7ffffffffff (=0.5 TB) hole
++ * ffffe80000000000 - ffffe87fffffffff (=0.5 TB) cpu_entry_area mapping
++ * ffffe88000000000 - ffffe8ff7fffffff (=510 GB) hole
++ * ffffe8ff80000000 - ffffe8ffffffffff (=2 GB) kernel image
++ * ... host kernel used ... guest kernel range end
++ *
++ * If the range start is 0xff50000000000000, the PVM guest kernel with 5-level
++ * page tables could arrange its layout as follows:
++ *
++ * ff00000000000000 - ff0fffffffffffff (=4 PB) guard hole, reserved for hypervisor
++ * ... host kernel used ...  guest kernel range start
++ * ff50000000000000 - ff5fffffffffffff (=4 PB) directing mapping of all physical memory
++ * ff60000000000000 - ff60ffffffffffff (=0.25 PB) hole
++ * ff61000000000000 - ff6cffffffffffff (=3 PB) vmalloc/ioremap space
++ * ff6d000000000000 - ff6dffffffffffff (=0.25 PB) hole
++ * ff6e000000000000 - ff6effffffffffff (=0.25 PB) virtual memory map
++ * ff6f000000000000 - ff6ffeffffffffff (=255 TB) hole
++ *
++ * ... Identical layout to the 4-level page tables from here on ...
++ * ff6fff0000000000 - ff6fff7fffffffff (=0.5 TB) cpu_entry_area mapping
++ * ff6fff8000000000 - ff6fffff7fffffff (=510 GB) hole
++ * ff6fffff80000000 - ff6fffffffffffff (=2 GB) kernel image
++ * ... host kernel used ... guest kernel range end
++ *
++ */
++bool __init pvm_kernel_layout_relocate(void)
++{
++	unsigned long area_size;
++	unsigned long direct_mapping_size, vmalloc_size;
++	unsigned long vmem_mapping_size, hole_size;
++
++	if (!boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST))
++		return false;
++
++	if (!IS_ALIGNED(pvm_range_start, PGDIR_SIZE))
++		panic("The start of the allowed range is not aligned");
++
++	if (pgtable_l5_enabled()) {
++		direct_mapping_size = PVM_DIRECT_MAPPING_L5_SIZE;
++		vmalloc_size = PVM_VMALLOC_L5_SIZE;
++		vmem_mapping_size = PVM_VMEM_MAPPING_L5_SIZE;
++		hole_size = HOLE_L5_SIZE;
++	} else {
++		direct_mapping_size = PVM_DIRECT_MAPPING_L4_SIZE;
++		vmalloc_size = PVM_VMALLOC_L4_SIZE;
++		vmem_mapping_size = PVM_VMEM_MAPPING_L4_SIZE;
++		hole_size = HOLE_L4_SIZE;
++	}
++
++	area_size = max_pfn << PAGE_SHIFT;
++	if (area_size > direct_mapping_size)
++		panic("The memory size is too large for directing mapping area");
++	direct_map_physmem_end = direct_mapping_size - 1;
++
++	vmalloc_base = page_offset_base + direct_mapping_size + hole_size;
++	vmemory_end = vmalloc_base + vmalloc_size - 1;
++
++	vmemmap_base = vmemory_end + 1 + hole_size;
++	area_size = max_pfn * sizeof(struct page);
++	if (area_size > vmem_mapping_size)
++		panic("The memory size is too large for virtual memory mapping area");
++
++	/*
++	 * This ensures that the CPU entry area is in the same PGD as the
++	 * kernel image area.
++	 */
++	cpu_entry_area_base = pvm_range_end - PVM_IDENTICAL_AREA_SIZE;
++	BUILD_BUG_ON(CPU_ENTRY_AREA_MAP_SIZE > PVM_CPU_ENTRY_AREA_MAP_SIZE);
++	if (cpu_entry_area_base < vmemmap_base + vmem_mapping_size)
++		panic("The size of the allowed range is too small");
++
++	return true;
++}
+diff --git a/arch/x86/mm/dump_pagetables.c b/arch/x86/mm/dump_pagetables.c
+index 1efa4a6db1c0..5311a25902cc 100644
+--- a/arch/x86/mm/dump_pagetables.c
++++ b/arch/x86/mm/dump_pagetables.c
+@@ -95,7 +95,7 @@ static struct addr_marker address_markers[] = {
+ #ifdef CONFIG_MODIFY_LDT_SYSCALL
+ 	[LDT_NR]		= { 0UL,		"LDT remap" },
+ #endif
+-	[CPU_ENTRY_AREA_NR]	= { CPU_ENTRY_AREA_BASE,"CPU entry Area" },
++	[CPU_ENTRY_AREA_NR]	= { 0UL,		"CPU entry Area" },
+ #ifdef CONFIG_X86_ESPFIX64
+ 	[ESPFIX_START_NR]	= { ESPFIX_BASE_ADDR,	"ESPfix Area", 16 },
+ #endif
+@@ -554,6 +554,7 @@ static int __init pt_dump_init(void)
+ 	address_markers[MODULES_VADDR_NR].start_address = MODULES_VADDR;
+ 	address_markers[MODULES_END_NR].start_address = MODULES_END;
+ 	address_markers[FIXADDR_START_NR].start_address = FIXADDR_START;
++	address_markers[CPU_ENTRY_AREA_NR].start_address = CPU_ENTRY_AREA_BASE;
+ #endif
+ #ifdef CONFIG_X86_32
+ 	address_markers[VMALLOC_START_NR].start_address = VMALLOC_START;
+diff --git a/arch/x86/mm/kaslr.c b/arch/x86/mm/kaslr.c
+index 834641c6049a..067ab3da1b07 100644
+--- a/arch/x86/mm/kaslr.c
++++ b/arch/x86/mm/kaslr.c
+@@ -28,6 +28,7 @@
+ 
+ #include <asm/setup.h>
+ #include <asm/kaslr.h>
++#include <asm/pvm_para.h>
+ 
+ #include "mm_internal.h"
+ 
+@@ -38,7 +39,7 @@
+  * highest amount of space for randomization available, but that's too hard
+  * to keep straight and caused issues already.
+  */
+-static const unsigned long vaddr_end = CPU_ENTRY_AREA_BASE;
++static const unsigned long vaddr_end = RAW_CPU_ENTRY_AREA_BASE;
+ 
+ /*
+  * Memory regions randomized by KASLR (except modules that use a separate logic
+@@ -94,13 +95,16 @@ void __init kernel_randomize_memory(void)
+ 	 * limited....
+ 	 */
+ 	BUILD_BUG_ON(vaddr_start >= vaddr_end);
+-	BUILD_BUG_ON(vaddr_end != CPU_ENTRY_AREA_BASE);
++	BUILD_BUG_ON(vaddr_end != RAW_CPU_ENTRY_AREA_BASE);
+ 	BUILD_BUG_ON(vaddr_end > __START_KERNEL_map);
+ 
++	if (pvm_kernel_layout_relocate())
++		return;
++
+ 	/* Preset the end of the possible address space for physical memory */
+ 	direct_map_physmem_end = ((1ULL << MAX_PHYSMEM_BITS) - 1);
+ 	if (!kaslr_memory_enabled())
+-		return;
++		goto out;
+ 
+ 	kaslr_regions[0].size_tb = 1 << (MAX_PHYSMEM_BITS - TB_SHIFT);
+ 	kaslr_regions[1].size_tb = VMALLOC_SIZE_TB;
+@@ -166,6 +170,12 @@ void __init kernel_randomize_memory(void)
+ 		vaddr = round_up(vaddr + 1, PUD_SIZE);
+ 		remain_entropy -= entropy;
+ 	}
++
++out:
++#ifdef CONFIG_PVM_GUEST
++	vmemory_end = VMALLOC_START + (VMALLOC_SIZE_TB << TB_SHIFT) - 1;
++#endif
++	return;
+ }
+ 
+ void __meminit init_trampoline_kaslr(void)
+diff --git a/arch/x86/mm/pti.c b/arch/x86/mm/pti.c
+index af9176968fa2..f4cdbbcc51c8 100644
+--- a/arch/x86/mm/pti.c
++++ b/arch/x86/mm/pti.c
+@@ -85,6 +85,12 @@ void __init pti_check_boottime_disable(void)
+ 		return;
+ 	}
+ 
++	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST)) {
++		pti_mode = PTI_FORCE_OFF;
++		pti_print_if_insecure("disabled on kvm pvm guest.");
++		return;
++	}
++
+ 	if (pti_mode == PTI_AUTO &&
+ 	    !cpu_attack_vector_mitigated(CPU_MITIGATE_USER_KERNEL))
+ 		pti_mode = PTI_FORCE_OFF;
+diff --git a/arch/x86/net/bpf_jit_comp.c b/arch/x86/net/bpf_jit_comp.c
+index 92ffc3a5a625..d4882447f4c1 100644
+--- a/arch/x86/net/bpf_jit_comp.c
++++ b/arch/x86/net/bpf_jit_comp.c
+@@ -562,6 +562,22 @@ static int emit_patch(u8 **pprog, void *func, void *ip, u8 opcode)
+ 	u8 *prog = *pprog;
+ 	s64 offset;
+ 
++#ifdef CONFIG_X86_PIE
++	/*
++	 * If image is NULL, ip is in bottom address and func
++	 * is in kernel image address (top 2G), so the offset
++	 * is valid. However, PIE kernel image could be below
++	 * top 2G, then the offset would be out of range. Since
++	 * the length of PC-relative call/jmp is fixed, so it's
++	 * pointless to calculate the offset until the last pass.
++	 * Use 1 as the dummy offset if image is NULL.
++	*/
++	if (valid_user_address(ip)) {
++		ip = NULL;
++		func = ip + X86_PATCH_SIZE + 1;
++	}
++#endif
++
+ 	offset = func - (ip + X86_PATCH_SIZE);
+ 	if (!is_simm32(offset)) {
+ 		pr_err("Target call %p is out of range\n", func);
+@@ -2426,23 +2442,8 @@ st:			if (is_imm8(insn->off))
+ 				push_r9(&prog);
+ 				ip += 2;
+ 			}
+-
+-			/*
+-			 * If image is NULL, ip is in bottom address and func
+-			 * is in kernel image address (top 2G), so the offset
+-			 * is valid. However, PIE kernel image could be below
+-			 * top 2G, then the offset would be out of range. Since
+-			 * the length of PC-relative call(0xe8) is fixed, so it's
+-			 * pointless to calculate the offset until the last pass.
+-			 * Use 1 as the dummy offset if image is NULL.
+-			 */
+-			if (image) {
+-				ip += x86_call_depth_emit_accounting(&prog, func, ip);
+-				err = emit_call(&prog, func, ip);
+-			} else {
+-				err = emit_call(&prog, (void *)(X86_PATCH_SIZE + 1UL), 0);
+-			}
+-			if (err)
++			ip += x86_call_depth_emit_accounting(&prog, func, ip);
++			if (emit_call(&prog, func, ip))
+ 				return -EINVAL;
+ 			if (priv_frame_ptr)
+ 				pop_r9(&prog);
+diff --git a/arch/x86/platform/pvh/enlighten.c b/arch/x86/platform/pvh/enlighten.c
+index 2263885d16ba..dbe70f0dc213 100644
+--- a/arch/x86/platform/pvh/enlighten.c
++++ b/arch/x86/platform/pvh/enlighten.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/acpi.h>
++#include <linux/pgtable.h>
+ 
+ #include <xen/hvc-console.h>
+ 
+@@ -8,6 +9,7 @@
+ #include <asm/hypervisor.h>
+ #include <asm/e820/api.h>
+ #include <asm/x86_init.h>
++#include <asm/setup.h>
+ 
+ #include <asm/xen/interface.h>
+ 
+@@ -114,6 +116,47 @@ static void __init hypervisor_specific_init(bool xen_guest)
+ 		xen_pvh_init(&pvh_bootparams);
+ }
+ 
++#ifdef CONFIG_PVM_GUEST
++extern pgd_t pvm_ident_pgt[2][512];
++extern pgd_t pvh_init_top_pgt[512];
++extern pud_t pvh_level3_ident_pgt[512];
++extern pud_t pvh_level3_kernel_pgt[512];
++extern pmd_t pvh_level2_ident_pgt[512];
++extern pmd_t pvh_level2_kernel_pgt[512];
++
++extern void __init pvm_update_pgtable(void);
++
++void __init pvm_update_pgtable(void)
++{
++	unsigned long base;
++
++	if (!pvm_detect())
++		return;
++
++	/*
++	 * There are some relocations in 'pvh_init_top_pgt' pagetable,
++	 * so switch to a temporary identity mapping pagetable to skip modifying
++	 * the current pagetable.
++	 */
++	pvm_ident_pgt[0][0].pgd = (unsigned long)pvm_ident_pgt[1] + _KERNPG_TABLE_NOENC;
++	pvm_ident_pgt[1][0].pgd = (unsigned long)pvh_level2_ident_pgt + _KERNPG_TABLE_NOENC;
++	native_write_cr3((unsigned long)pvm_ident_pgt);
++
++	pvm_relocate_kernel(&pvh_bootparams);
++	startup_64_apply_relocations(&pvh_bootparams);
++	base = (unsigned long)xen_prepare_pvh + pvh_bootparams.kaslr_va_shift + __START_KERNEL_map;
++
++	pvh_init_top_pgt[0].pgd = (unsigned long)pvh_level3_ident_pgt + _KERNPG_TABLE_NOENC;
++	pvh_init_top_pgt[pgd_index(page_offset_base)] = pvh_init_top_pgt[0];
++	pvh_init_top_pgt[pgd_index(base)].pgd = (unsigned long)pvh_level3_kernel_pgt + _KERNPG_TABLE_NOENC;
++	pvh_level3_ident_pgt[0].pud = (unsigned long)pvh_level2_ident_pgt + _KERNPG_TABLE_NOENC;
++	pvh_level3_kernel_pgt[pud_index(base)].pud = (unsigned long)pvh_level2_kernel_pgt + _KERNPG_TABLE_NOENC;
++
++	kernel_map_base = base & PUD_MASK;
++	pvh_bootparams.kaslr_va_shift = 0;
++	native_write_cr3((unsigned long)pvh_init_top_pgt);
++}
++#endif
+ /*
+  * This routine (and those that it might call) should not use
+  * anything that lives in .bss since that segment will be cleared later.
+diff --git a/arch/x86/platform/pvh/head.S b/arch/x86/platform/pvh/head.S
+index 53ee2d53fcf8..1c16bc821760 100644
+--- a/arch/x86/platform/pvh/head.S
++++ b/arch/x86/platform/pvh/head.S
+@@ -184,10 +184,17 @@ SYM_CODE_START(pvh_start_xen)
+ 	xorl %edx, %edx
+ 	wrmsr
+ 
++#ifdef CONFIG_PVM_GUEST
++	call pvm_update_pgtable
++#endif
+ 	/* Call xen_prepare_pvh() via the kernel virtual mapping */
+ 	leaq xen_prepare_pvh(%rip), %rax
+ 	subq phys_base(%rip), %rax
++#ifdef CONFIG_PVM_GUEST
++	addq kernel_map_base(%rip), %rax
++#else
+ 	addq $__START_KERNEL_map, %rax
++#endif
+ 	ANNOTATE_RETPOLINE_SAFE
+ 	call *%rax
+ 
+@@ -303,6 +310,11 @@ SYM_DATA_START_PAGE_ALIGNED(pvh_level2_kernel_pgt)
+ 	PMDS(0, __PAGE_KERNEL_LARGE_EXEC, KERNEL_IMAGE_SIZE / PMD_SIZE)
+ SYM_DATA_END(pvh_level2_kernel_pgt)
+ 
++#ifdef CONFIG_PVM_GUEST
++SYM_DATA_START_PAGE_ALIGNED(pvm_ident_pgt)
++	.fill 1024,8,0
++SYM_DATA_END(pvm_ident_pgt)
++#endif
+ 	ELFNOTE(Xen, XEN_ELFNOTE_PHYS32_RELOC,
+ 		     .long CONFIG_PHYSICAL_ALIGN;
+ 		     .long LOAD_PHYSICAL_ADDR;
+diff --git a/arch/x86/xen/enlighten_pv.c b/arch/x86/xen/enlighten_pv.c
+index b74ff8bc7f2a..3b17309cc99f 100644
+--- a/arch/x86/xen/enlighten_pv.c
++++ b/arch/x86/xen/enlighten_pv.c
+@@ -1402,6 +1402,7 @@ asmlinkage __visible void __init xen_start_kernel(struct start_info *si)
+ 
+ 	xen_domain_type = XEN_PV_DOMAIN;
+ 	setup_force_cpu_cap(X86_FEATURE_XENPV);
++	setup_force_cpu_cap(X86_FEATURE_PV_GUEST);
+ 	xen_start_flags = xen_start_info->flags;
+ 	/* Interrupts are guaranteed to be off initially. */
+ 	early_boot_irqs_disabled = true;
+diff --git a/include/uapi/Kbuild b/include/uapi/Kbuild
+index 61ee6e59c930..991848db246b 100644
+--- a/include/uapi/Kbuild
++++ b/include/uapi/Kbuild
+@@ -12,3 +12,7 @@ ifeq ($(wildcard $(objtree)/arch/$(SRCARCH)/include/generated/uapi/asm/kvm_para.
+ no-export-headers += linux/kvm_para.h
+ endif
+ endif
++
++ifeq ($(wildcard $(srctree)/arch/$(SRCARCH)/include/uapi/asm/pvm_para.h),)
++no-export-headers += pvm_para.h
++endif
+-- 
+2.43.7
+

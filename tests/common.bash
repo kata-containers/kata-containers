@@ -859,8 +859,7 @@ function install_kata() {
 	load_vhost_mods
 }
 
-# creates a new kata configuration.toml hard link that
-# points to the hypervisor passed by KATA_HYPERVISOR env var.
+# Select the shim binary and test configuration for KATA_HYPERVISOR.
 function enabling_hypervisor() {
 	declare -r KATA_DIR="/opt/kata"
 	declare -r CONTAINERD_SHIM_KATA="/usr/local/bin/containerd-shim-kata-${KATA_HYPERVISOR}-v2"
@@ -878,6 +877,13 @@ function enabling_hypervisor() {
 
 	declare -r SRC_HYPERVISOR_CONFIG="${CONFIG_DIR}/configuration-${KATA_HYPERVISOR}.toml"
 	declare -r DEST_KATA_CONFIG="${CONFIG_DIR}/configuration.toml"
+
+	if [[ "${KATA_HYPERVISOR}" == "qemu-pvm-runtime-rs" ]]; then
+		[[ -s "${SRC_HYPERVISOR_CONFIG}" ]] || die "PVM configuration is missing: ${SRC_HYPERVISOR_CONFIG}"
+		# Keep the installed default pointing to ordinary QEMU.
+		export KATA_CONFIG_PATH="${SRC_HYPERVISOR_CONFIG}"
+		return
+	fi
 
 	sudo ln -sf "${SRC_HYPERVISOR_CONFIG}" "${DEST_KATA_CONFIG}"
 

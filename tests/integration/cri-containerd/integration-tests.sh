@@ -15,6 +15,8 @@ set -o errtrace
 SCRIPT_PATH=$(dirname "$(readlink -f "$0")")
 # shellcheck source=/dev/null
 source "${SCRIPT_PATH}/../../common.bash"
+# shellcheck source=/dev/null
+source "${SCRIPT_PATH}/../../hypervisor_helpers.sh"
 
 # runc is installed in /usr/local/sbin/ add that path
 export PATH="${PATH}:/usr/local/sbin"
@@ -422,7 +424,7 @@ function TestContainerMemoryUpdate() {
 		info "TestContainerMemoryUpdate skipped for dragonball"
 	fi
 
-	if [[ "${KATA_HYPERVISOR}" == "qemu-runtime-rs" ]]; then
+	if is_qemu_runtime_rs_hypervisor; then
 	    if [[ "${ARCH}" != "s390x" ]]; then
 			# Remove TestContainerMemoryUpdate from passing_test
 			info "Currently TestContainerMemoryUpdate is only supported on s390x for runtime-rs"
@@ -874,7 +876,7 @@ function main() {
 	TestContainerMemoryUpdate
 
 	if [[ "${ARCH}" != "ppc64le" ]]; then
-		if [[ "${KATA_HYPERVISOR}" == "qemu-runtime-rs" ]]; then
+		if is_qemu_runtime_rs_hypervisor; then
 			info "TestKilledVmmCleanup and TestDeviceCgroup skipped for qemu with runtime-rs"
 			info "Please check out https://github.com/kata-containers/kata-containers/issues/9375"
 			return

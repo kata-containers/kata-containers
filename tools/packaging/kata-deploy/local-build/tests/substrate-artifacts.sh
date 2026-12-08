@@ -17,13 +17,69 @@ fixture() {
 	printf '%s\n' "${component}" > "${work}/${component}/${path}"
 	tar --zstd -cf "${work}/components/kata-static-${component}.tar.zst" -C "${work}/${component}" .
 }
+kernel_dir=opt/kata/share/kata-containers
+kernel_fixture() {
+	local component=$1 image suffix directory
+	suffix=${component#kernel}
+	directory="${work}/${component}/${kernel_dir}"
+	mkdir -p "${directory}"
+	for image in vmlinux vmlinuz; do
+		printf '%s\n' "${component}" > "${directory}/${image}-test${suffix}"
+		ln -s "${image}-test${suffix}" "${directory}/${image}${suffix}.container"
+	done
+	tar --zstd -cf "${work}/components/kata-static-${component}.tar.zst" -C "${work}/${component}" .
+}
+
+check_kernel() {
+	local directory=$1 component=$2 image link suffix
+	suffix=${component#kernel}
+	for image in vmlinux vmlinuz; do
+		link="${directory}/${image}${suffix}.container"
+		if [[ ! -L "${link}" || $(readlink "${link}") != "${image}-test${suffix}" ]] ||
+			! cmp -s "${link}" "${work}/${component}/${kernel_dir}/${image}-test${suffix}"; then
+			echo "Broken or overwritten kernel in archive: ${link}" >&2
+			exit 1
+		fi
+	done
+}
+
 fixture agent-substrate usr/bin/kata-agent
-fixture rootfs-image-substrate opt/kata/share/kata-containers/kata-containers-substrate.img
-fixture kernel opt/kata/share/kata-containers/vmlinux-test
-ln -s vmlinux-test "${work}/kernel/opt/kata/share/kata-containers/vmlinux.container"
-tar --zstd -cf "${work}/components/kata-static-kernel.tar.zst" -C "${work}/kernel" .
+fixture rootfs-image-substrate "${kernel_dir}/kata-containers-substrate.img"
+kernel_fixture kernel
+kernel_fixture kernel-pvm-experimental
+qboot=opt/kata/share/kata-qemu/qemu/qboot.rom
+fixture qemu "${qboot}"
+config_dir=opt/kata/share/defaults/kata-containers/runtime-rs
+base_config=configuration-qemu-runtime-rs.toml
+pvm_config=configuration-qemu-pvm-runtime-rs.toml
+mkdir -p "${work}/shim-v2-rust/${config_dir}"
+cat > "${work}/shim-v2-rust/${config_dir}/${base_config}" <<'CONFIG'
+[hypervisor.qemu]
+kernel = "/opt/kata/share/kata-containers/vmlinux.container"
+firmware = ""
+cpu_features = "pmu=off"
+
+[hypervisor.qemu.factory]
+vm_template = false
+CONFIG
+
 for arch in amd64 arm64; do
-	# Build every normal component as a tiny fixture so all three archives share inputs.
+	shim="${work}/shim-v2-rust-${arch}"
+	cp -a "${work}/shim-v2-rust" "${shim}"
+	if [[ "${arch}" == amd64 ]]; then
+		cat > "${shim}/${config_dir}/${pvm_config}" <<'CONFIG'
+[hypervisor.qemu]
+kernel = "/opt/kata/share/kata-containers/vmlinux-pvm-experimental.container"
+firmware = "/opt/kata/share/kata-qemu/qemu/qboot.rom"
+cpu_features = "pmu=off,host-phys-bits=on,host-phys-bits-limit=43"
+
+[hypervisor.qemu.factory]
+vm_template = false
+CONFIG
+	fi
+	tar --zstd -cf "${work}/components/kata-static-shim-v2-rust.tar.zst" -C "${shim}" .
+
+	# Build the remaining components as tiny fixtures so all three archives share inputs.
 	while read -r name; do
 		[[ -f "${work}/components/${name}" ]] && continue
 		component=${name#kata-static-}
@@ -41,9 +97,31 @@ for arch in amd64 arm64; do
 			exit 1
 		fi
 	done
+
+	mkdir "${work}/release-${arch}"
+	tar --zstd -xf "${work}/kata-static.tar.zst" -C "${work}/release-${arch}"
+	check_kernel "${work}/release-${arch}/${kernel_dir}" kernel
+	release="${work}/release-${arch}"
+	cmp "${release}/${config_dir}/${base_config}" "${work}/shim-v2-rust/${config_dir}/${base_config}"
+	without_pvm=(kata-go-static kata-static-substrate)
+	if [[ "${arch}" == amd64 ]]; then
+		check_kernel "${work}/release-${arch}/${kernel_dir}" kernel-pvm-experimental
+		[[ -s "${release}/${qboot}" ]]
+		cmp "${release}/${config_dir}/${pvm_config}" "${shim}/${config_dir}/${pvm_config}"
+	else
+		without_pvm+=(kata-static)
+	fi
+	for archive in "${without_pvm[@]}"; do
+		tar --zstd -tf "${work}/${archive}.tar.zst" > "${work}/${archive}.contents"
+		if grep -E 'pvm-experimental|configuration-qemu-pvm-' "${work}/${archive}.contents"; then
+			echo "PVM kernel or configuration leaked into ${archive} for ${arch}" >&2
+			exit 1
+		fi
+	done
+
 	mkdir "${work}/guest-${arch}"
 	tar --zstd -xf "${work}/kata-static-substrate.tar.zst" -C "${work}/guest-${arch}"
-	[[ $(find "${work}/guest-${arch}" -type f | wc -l) == 4 ]]
+	[[ $(find "${work}/guest-${arch}" -type f | wc -l) == 5 ]]
 	[[ -f "${work}/guest-${arch}/opt/kata/versions.yaml" ]]
 	[[ ! -d "${work}/guest-${arch}/opt/kata/bin" && ! -d "${work}/guest-${arch}/usr" ]]
 	bash "${repo}/tests/integration/substrate/extract-artifacts.sh" \
@@ -51,6 +129,54 @@ for arch in amd64 arm64; do
 	[[ $(cat "${work}/assets-${arch}/vmlinux") == kernel ]]
 	[[ $(cat "${work}/assets-${arch}/rootfs.img") == rootfs-image-substrate ]]
 	(cd "${work}/assets-${arch}"; sha256sum -c SHA256SUMS)
+done
+
+mkdir -p "${work}/bare-merge/components"
+bare_components="${work}/bare-merge/components"
+bare_tarball="${work}/bare-merge/kata-static.tar.zst"
+tar --zstd -cf "${bare_components}/kata-static-shim-v2-rust.tar.zst" -C "${work}/shim-v2-rust-amd64" .
+cp "${work}/components/kata-static-qemu.tar.zst" "${bare_components}/"
+if RELEASE=yes bash "${builder}/kata-deploy-merge-builds.sh" "${bare_components}" "" "${bare_tarball}" \
+	> "${work}/bare-missing-pvm-kernel.log" 2>&1; then
+	echo 'Bare merge must not ship the PVM configuration without its kernel' >&2
+	exit 1
+fi
+grep -Fq 'Missing PVM kernel:' "${work}/bare-missing-pvm-kernel.log"
+[[ ! -e "${bare_tarball}" ]]
+
+cp "${work}/components/kata-static-kernel-pvm-experimental.tar.zst" "${bare_components}/"
+RELEASE=yes bash "${builder}/kata-deploy-merge-builds.sh" "${bare_components}" "" "${bare_tarball}" \
+	> "${work}/bare-complete-pvm.log" 2>&1
+[[ -s "${bare_tarball}" ]]
+
+mkdir "${work}/missing-qboot"
+if RELEASE=yes bash "${builder}/kata-deploy-merge-builds.sh" "${work}/components" "" \
+	"${work}/missing-qboot/kata-static.tar.zst" \
+	"kata-static-kernel-pvm-experimental.tar.zst kata-static-qemu-no-shared-fs.tar.zst kata-static-shim-v2-rust.tar.zst" \
+	> "${work}/missing-qboot.log" 2>&1; then
+	echo 'PVM configuration must not ship without qboot' >&2
+	exit 1
+fi
+grep -Fq 'Missing qboot firmware:' "${work}/missing-qboot.log"
+[[ ! -e "${work}/missing-qboot/kata-static.tar.zst" ]]
+
+# The arm64 shim above contains the ordinary QEMU config, but no PVM config.
+mkdir "${work}/missing-pvm-config"
+if RELEASE=yes bash "${builder}/kata-deploy-merge-builds.sh" "${work}/components" "" \
+	"${work}/missing-pvm-config/kata-static.tar.zst" \
+	"kata-static-kernel-pvm-experimental.tar.zst kata-static-qemu.tar.zst kata-static-shim-v2-rust.tar.zst" \
+	> "${work}/missing-pvm-config.log" 2>&1; then
+	echo 'PVM release must include the configuration from the Rust shim' >&2
+	exit 1
+fi
+grep -Fq 'Missing runtime-rs QEMU PVM configuration:' "${work}/missing-pvm-config.log"
+
+for arch in ppc64le s390x; do
+	if { kata_static_tarball_inputs "${arch}"; kata_go_tarball_inputs "${arch}"; } |
+		grep -Fx 'kata-static-kernel-pvm-experimental.tar.zst'; then
+		echo "PVM kernel selected for ${arch}" >&2
+		exit 1
+	fi
 done
 
 # Validate all release commands without contacting GitHub.
@@ -101,4 +227,4 @@ if kata_substrate_tarball_inputs s390x > "${work}/unsupported.log" 2>&1; then
 	echo 'Unsupported Substrate architecture must fail' >&2
 	exit 1
 fi
-echo 'Substrate guest archive, normal archive isolation and release checks passed'
+echo 'PVM and Substrate archive isolation, kernel symlinks, qboot, and release checks passed'

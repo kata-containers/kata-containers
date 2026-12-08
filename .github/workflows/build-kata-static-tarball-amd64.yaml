@@ -55,6 +55,7 @@ jobs:
           - kernel-debug
           - kernel-dragonball-experimental
           - kernel-nvidia-gpu
+          - kernel-pvm-experimental
           - nydus
           - openvmm
           - ovmf

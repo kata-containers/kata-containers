@@ -41,6 +41,7 @@ const ALL_SHIMS: &[&str] = &[
     "qemu-nvidia-gpu-snp-runtime-rs",
     "qemu-nvidia-gpu-tdx",
     "qemu-nvidia-gpu-tdx-runtime-rs",
+    "qemu-pvm-runtime-rs",
     "qemu-runtime-rs",
     "qemu-se",
     "qemu-se-runtime-rs",
