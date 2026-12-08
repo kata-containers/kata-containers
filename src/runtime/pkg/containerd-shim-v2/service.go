@@ -666,14 +666,15 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 		rpcDurationsHistogram.WithLabelValues("create").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if err := katautils.VerifyContainerID(r.ID); err != nil {
 		return nil, err
 	}
 
-	if err := s.checkSandboxLive(); err != nil {
+	unlock, err := s.lockForSandboxOp(ctx)
+	if err != nil {
+		if err == context.Canceled || err == context.DeadlineExceeded {
+			return nil, errors.Errorf("create container timeout: %v", r.ID)
+		}
 		return nil, err
 	}
 
@@ -689,8 +690,18 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 
 	select {
 	case <-ctx.Done():
+		// Release s.mu immediately so State, Kill, Shutdown, and sibling
+		// wait() exit publication stay responsive even if create() is blocked
+		// in an untimed OCI hook, while keeping s.teardownMu held until the
+		// worker finishes so teardown cannot race with s.sandbox mutations.
+		s.mu.Unlock()
+		go func() {
+			<-ch
+			s.teardownMu.Unlock()
+		}()
 		return nil, errors.Errorf("create container timeout: %v", r.ID)
 	case res := <-ch:
+		defer unlock()
 		if res.err != nil {
 			return nil, res.err
 		}
@@ -732,15 +743,14 @@ func (s *service) Start(ctx context.Context, r *taskAPI.StartRequest) (_ *taskAP
 		rpcDurationsHistogram.WithLabelValues("start").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	c, err := s.getContainer(r.ID)
+	unlock, err := s.lockForSandboxOp(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
-	if err = s.checkSandboxLive(); err != nil {
+	c, err := s.getContainer(r.ID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -908,15 +918,14 @@ func (s *service) ResizePty(ctx context.Context, r *taskAPI.ResizePtyRequest) (_
 		rpcDurationsHistogram.WithLabelValues("resize_pty").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	c, err := s.getContainer(r.ID)
+	unlock, err := s.lockForSandboxOp(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
-	if err = s.checkSandboxLive(); err != nil {
+	c, err := s.getContainer(r.ID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1009,15 +1018,14 @@ func (s *service) Pause(ctx context.Context, r *taskAPI.PauseRequest) (_ *emptyp
 		rpcDurationsHistogram.WithLabelValues("pause").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	c, err := s.getContainer(r.ID)
+	unlock, err := s.lockForSandboxOp(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
-	if err = s.checkSandboxLive(); err != nil {
+	c, err := s.getContainer(r.ID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1054,15 +1062,14 @@ func (s *service) Resume(ctx context.Context, r *taskAPI.ResumeRequest) (_ *empt
 		rpcDurationsHistogram.WithLabelValues("resume").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	c, err := s.getContainer(r.ID)
+	unlock, err := s.lockForSandboxOp(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
-	if err = s.checkSandboxLive(); err != nil {
+	c, err := s.getContainer(r.ID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1374,9 +1381,6 @@ func (s *service) Update(ctx context.Context, r *taskAPI.UpdateTaskRequest) (_ *
 		rpcDurationsHistogram.WithLabelValues("update").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var resources *specs.LinuxResources
 	v, err := typeurl.UnmarshalAny(r.Resources)
 	if err != nil {
@@ -1387,9 +1391,11 @@ func (s *service) Update(ctx context.Context, r *taskAPI.UpdateTaskRequest) (_ *
 		return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "Invalid resources type for %s", s.id)
 	}
 
-	if err = s.checkSandboxLive(); err != nil {
+	unlock, err := s.lockForSandboxOp(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
 	err = s.sandbox.UpdateContainer(spanCtx, r.ID, *resources)
 	if err != nil {
@@ -1478,6 +1484,66 @@ func (s *service) checkSandboxLive() error {
 		return errgrpc.ToGRPCf(errdefs.ErrFailedPrecondition, "sandbox %s is being torn down", s.id)
 	}
 	return nil
+}
+
+// lockForSandboxOp serializes a container lifecycle RPC with any in-flight
+// container or sandbox teardown (s.teardownMu) while keeping whole-sandbox
+// teardown non-blocking for callers: if s.tearingDown is already set, it
+// fails immediately under s.mu without waiting on s.teardownMu. If ctx is
+// canceled while waiting for s.teardownMu, it returns ctx.Err() without
+// starting the operation.
+//
+// On success, the caller holds both s.teardownMu and s.mu (in canonical lock
+// order teardownMu -> mu) and must release both (typically via the returned
+// unlock function).
+func (s *service) lockForSandboxOp(ctx context.Context) (func(), error) {
+	s.mu.Lock()
+	if err := s.checkSandboxLive(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.teardownMu.TryLock() {
+		acquired := make(chan struct{})
+		aborted := make(chan struct{})
+		go func() {
+			s.teardownMu.Lock()
+			select {
+			case acquired <- struct{}{}:
+			case <-aborted:
+				s.teardownMu.Unlock()
+			}
+		}()
+
+		select {
+		case <-acquired:
+		case <-ctx.Done():
+			close(aborted)
+			return nil, ctx.Err()
+		}
+	}
+
+	s.mu.Lock()
+	if err := s.checkSandboxLive(); err != nil {
+		s.mu.Unlock()
+		s.teardownMu.Unlock()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		s.teardownMu.Unlock()
+		return nil, err
+	}
+
+	return func() {
+		s.mu.Unlock()
+		s.teardownMu.Unlock()
+	}, nil
 }
 
 func (s *service) getContainer(id string) (*container, error) {
