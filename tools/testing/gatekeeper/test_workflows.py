@@ -136,6 +136,24 @@ class PilotTests:
                     sorted(self.required_names()), runtimes, self.config)
                 self.assertEqual(set(required), scheduled)
 
+    def test_a_runtime_tree_change_narrows_the_required_names(self):
+        # The path rules, the label sent to the workflows and the filtering of
+        # the required names together
+        for path, runtimes in (("src/runtime/pkg/x.go", "go"),
+                               ("src/runtime-rs/crates/x.rs", "rust"),
+                               ("src/dragonball/src/x.rs", "rust"),
+                               ("src/agent/src/x.rs", "both")):
+            with self.subTest(path=path):
+                label = selection.runtimes_label(
+                    selection.get_selection([path], self.config).runtimes)
+                self.assertEqual(label, runtimes)
+                scheduled = expected_names(
+                    self.pilot, self.job,
+                    vmm_runtime.filter_vmms(self.vmms(), label))
+                required = selection.filter_required_names(
+                    sorted(self.required_names()), label, self.config)
+                self.assertEqual(set(required), scheduled)
+
 
 class FilterWorkflowTests(unittest.TestCase):
     """The properties of filter-vmms.yaml that do not depend on a pilot"""

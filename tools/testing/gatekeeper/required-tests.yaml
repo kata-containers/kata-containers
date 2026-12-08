@@ -69,6 +69,17 @@ paths:
   - paths: [".claude/*"]
     features: []
     runtimes: []
+  # Runtimes: a change confined to one runtime only needs the tests of that
+  # runtime, but still selects every feature, like an unmapped path. Only the
+  # jobs listed in "runtime_filtered_jobs" narrow so far. Keep the features of
+  # these rules in sync with "mapping": ShippedRulesTests fails if a feature
+  # is missing.
+  - paths: ["src/runtime/*"]
+    features: ["build", "docs", "static", "test"]
+    runtimes: ["go"]
+  - paths: ["src/runtime-rs/*", "src/dragonball/*"]
+    features: ["build", "docs", "static", "test"]
+    runtimes: ["rust"]
   # TODO: Expand filters
   # Sources
   #- paths: ["src/*"]
