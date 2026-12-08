@@ -39,28 +39,45 @@ pub(super) async fn acquire_operation_guard(
 impl RuntimeHandlerManager {
     pub(super) async fn handle_restore_sandbox(
         &self,
-        req: Box<RestoreSandboxRequest>,
+        mut req: Box<RestoreSandboxRequest>,
     ) -> Result<SandboxResponse> {
         let runtime_id = self.inner.read().await.id.clone();
-        if req.sandbox_config.sandbox_id != runtime_id {
+        if req.sandbox_id != runtime_id {
             return Err(CommonError::InvalidSandboxOperation(format!(
                 "restore sandbox id {} does not match shim id {}",
-                req.sandbox_config.sandbox_id, runtime_id
+                req.sandbox_id, runtime_id
             ))
             .into());
         }
+
+        let (config, prepare) = self.prepared_restore.read().await.clone().ok_or_else(|| {
+            CommonError::SandboxOperationPrecondition(
+                "restore requires CreateSandbox prepare_restore".to_string(),
+            )
+        })?;
+        let mut expected_names = prepare.container_names.clone();
+        let mut actual_names: Vec<_> = req
+            .tasks
+            .iter()
+            .map(|task| task.checkpoint_key.clone())
+            .collect();
+        expected_names.sort();
+        actual_names.sort();
+        if req.operation_id != prepare.operation_id
+            || req.checkpoint_path != prepare.checkpoint_path
+            || expected_names != actual_names
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "restore request does not match prepared sandbox".to_string(),
+            )
+            .into());
+        }
+        req.sandbox_config = config;
 
         let instance = self
             .get_runtime_instance()
             .await
             .context("get runtime instance for sandbox restore")?;
-
-        if instance.sandbox.status().await?.created_at.is_none() {
-            return Err(CommonError::SandboxOperationPrecondition(
-                "restore requires a sandbox prepared and started from its checkpoint".to_string(),
-            )
-            .into());
-        }
 
         let restore_future = async {
             let checkpoint_restore = instance.checkpoint_restore.as_ref().ok_or_else(|| {
@@ -69,7 +86,12 @@ impl RuntimeHandlerManager {
                 )
             })?;
 
-            let info = checkpoint_restore
+            instance
+                .sandbox
+                .start()
+                .await
+                .context("start restored sandbox from checkpoint")?;
+            let mut info = checkpoint_restore
                 .sandbox
                 .restore_sandbox(&req)
                 .await
@@ -79,6 +101,10 @@ impl RuntimeHandlerManager {
                 .restore_tasks(&req.tasks, &info.tasks)
                 .await
                 .context("restore sandbox task records")?;
+
+            let status = instance.sandbox.status().await?;
+            info.pid = status.pid;
+            info.created_at = status.created_at;
 
             Ok::<_, anyhow::Error>(info)
         };
@@ -393,6 +419,7 @@ mod tests {
         };
         let request = CheckpointSandboxRequest {
             sandbox_id: "sandbox".to_string(),
+            operation_id: "checkpoint-test".to_string(),
             output_path: "/checkpoint".to_string(),
             tasks: Vec::new(),
             options: HashMap::new(),

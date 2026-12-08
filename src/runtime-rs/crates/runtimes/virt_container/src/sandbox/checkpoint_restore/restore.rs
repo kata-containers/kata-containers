@@ -424,7 +424,11 @@ impl VirtSandbox {
 
         self.start_restore_watchers().await;
 
-        Ok(RestoreSandboxInfo { tasks })
+        Ok(RestoreSandboxInfo {
+            tasks,
+            pid: 0,
+            created_at: None,
+        })
     }
 
     pub(in crate::sandbox) async fn prepare_vm_restore(

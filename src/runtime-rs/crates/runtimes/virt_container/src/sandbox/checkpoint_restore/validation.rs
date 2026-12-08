@@ -738,6 +738,8 @@ mod tests {
         }))
         .unwrap();
         let request = RestoreSandboxRequest {
+            sandbox_id: "inventory-test".into(),
+            operation_id: "restore-inventory-test".into(),
             sandbox_config: common::types::SandboxConfig {
                 sandbox_id: "inventory-test".into(),
                 cgroup_parent: None,

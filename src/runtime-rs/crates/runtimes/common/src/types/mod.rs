@@ -166,6 +166,8 @@ pub enum SandboxRequest {
 pub struct PrepareRestoreOptions {
     pub checkpoint_path: String,
     pub options: HashMap<String, String>,
+    pub operation_id: String,
+    pub container_names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +204,7 @@ pub struct SandboxCheckpointTask {
 #[derive(Clone, Debug)]
 pub struct CheckpointSandboxRequest {
     pub sandbox_id: String,
+    pub operation_id: String,
     pub output_path: String,
     pub tasks: Vec<SandboxCheckpointTask>,
     pub options: HashMap<String, String>,
@@ -217,6 +220,8 @@ pub struct SandboxRestoreTask {
 
 #[derive(Clone, Debug)]
 pub struct RestoreSandboxRequest {
+    pub sandbox_id: String,
+    pub operation_id: String,
     pub sandbox_config: SandboxConfig,
     pub checkpoint_path: String,
     pub options: HashMap<String, String>,
@@ -235,6 +240,8 @@ pub struct RestoredSandboxTask {
 #[derive(Clone, Debug)]
 pub struct RestoreSandboxInfo {
     pub tasks: Vec<RestoredSandboxTask>,
+    pub pid: u32,
+    pub created_at: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Debug)]

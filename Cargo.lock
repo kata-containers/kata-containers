@@ -1195,8 +1195,7 @@ dependencies = [
 [[package]]
 name = "containerd-shim-protos"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1284614d4f75c19a851250b6a13b2e5099f1d8bb9b98c6e7cba328504926edd"
+source = "git+https://github.com/Apokleos/rust-extensions.git?rev=ac953066d3100512e434d0541049cbc46319c236#ac953066d3100512e434d0541049cbc46319c236"
 dependencies = [
  "async-trait",
  "protobuf",
@@ -7557,7 +7556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
