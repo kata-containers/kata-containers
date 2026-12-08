@@ -1,0 +1,190 @@
+From 2978991c3a43c919887db5a4d9cc6a68e7aca6ac Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 19 Jan 2024 17:05:56 +0800
+Subject: [PATCH 50/58] x86/pvm: Implement cpu related PVOPS
+
+The MSR read/write operations are in the hot path, so use hypercalls in
+their PVOPS to enhance performance. Additionally, it is important to
+ensure that load_gs_index() and load_tls() notify the hypervisor in
+their PVOPS.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/include/asm/pvm_para.h |   5 ++
+ arch/x86/kernel/head64.c        |   2 +
+ arch/x86/kernel/pvm.c           | 105 ++++++++++++++++++++++++++++++++
+ 3 files changed, 112 insertions(+)
+
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index 1c9db0f13a85..10f1c9419cfe 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -14,6 +14,7 @@
+ #include <uapi/asm/kvm_para.h>
+ 
+ void pvm_relocate_kernel(struct boot_params *bp);
++void __init pvm_early_setup(void);
+ void __init pvm_setup_early_traps(void);
+ void pvm_setup_event_handling(void);
+ bool __init pvm_kernel_layout_relocate(void);
+@@ -68,6 +69,10 @@ static inline bool pvm_detect(void)
+ 	return true;
+ }
+ #else
++static inline void pvm_early_setup(void)
++{
++}
++
+ static inline void pvm_setup_early_traps(void)
+ {
+ }
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index 4c6cf0f04ad1..77f0fbfb3b31 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -304,6 +304,8 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 
+ 	idt_setup_early_handler();
+ 
++	pvm_early_setup();
++
+ 	/* Needed before cc_platform_has() can be used for TDX */
+ 	tdx_early_init();
+ 
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 957336974687..3268aa6d8a1f 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -10,12 +10,15 @@
+  */
+ #define pr_fmt(fmt) "pvm-guest: " fmt
+ 
++#include <linux/errno.h>
+ #include <linux/mm_types.h>
+ #include <linux/nospec.h>
+ 
+ #include <asm/cpufeature.h>
+ #include <asm/cpu_entry_area.h>
+ #include <asm/desc.h>
++#include <asm/fsgsbase.h>
++#include <asm/page.h>
+ #include <asm/pvm_para.h>
+ #include <asm/setup.h>
+ #include <asm/traps.h>
+@@ -73,6 +76,84 @@ static __always_inline long pvm_hypercall3(unsigned int nr, unsigned long p1,
+ 	return ret;
+ }
+ 
++static void pvm_load_gs_index(unsigned int sel)
++{
++	if (sel & 4) {
++		pr_warn_once("pvm guest doesn't support LDT");
++		this_cpu_write(pvm_vcpu_struct.user_gsbase, 0);
++	} else {
++		unsigned long base;
++
++		preempt_disable();
++		base = pvm_hypercall1(PVM_HC_LOAD_GS, sel);
++		__this_cpu_write(pvm_vcpu_struct.user_gsbase, base);
++		preempt_enable();
++	}
++}
++
++static int pvm_read_msr_safe(u32 msr, u64 *val)
++{
++	switch (msr) {
++	case MSR_FS_BASE:
++		*val = rdfsbase();
++		return 0;
++	case MSR_KERNEL_GS_BASE:
++		*val = this_cpu_read(pvm_vcpu_struct.user_gsbase);
++		return 0;
++	default:
++		return native_read_msr_safe(msr, val);
++	}
++}
++
++static unsigned long long pvm_read_msr(unsigned int msr)
++{
++	switch (msr) {
++	case MSR_FS_BASE:
++		return rdfsbase();
++	case MSR_KERNEL_GS_BASE:
++		return this_cpu_read(pvm_vcpu_struct.user_gsbase);
++	default:
++		return pvm_hypercall1(PVM_HC_RDMSR, msr);
++	}
++}
++
++static int notrace pvm_write_msr_safe(u32 msr, u64 base)
++{
++
++	switch (msr) {
++	case MSR_FS_BASE:
++		if (!__is_canonical_address(base, __VIRTUAL_MASK_SHIFT + 1))
++			return -EIO;
++		wrfsbase(base);
++		return 0;
++	case MSR_KERNEL_GS_BASE:
++		if (!__is_canonical_address(base, __VIRTUAL_MASK_SHIFT + 1))
++			return -EIO;
++		this_cpu_write(pvm_vcpu_struct.user_gsbase, base);
++		return 0;
++	default:
++		return pvm_hypercall2(PVM_HC_WRMSR, msr, base);
++	}
++}
++
++static void notrace pvm_write_msr(u32 msr, u64 val)
++{
++	pvm_write_msr_safe(msr, val);
++}
++
++static void pvm_load_tls(struct thread_struct *t, unsigned int cpu)
++{
++	struct desc_struct *gdt = get_cpu_gdt_rw(cpu);
++	unsigned long *tls_array = (unsigned long *)gdt;
++
++	if (memcmp(&gdt[GDT_ENTRY_TLS_MIN], &t->tls_array[0], sizeof(t->tls_array))) {
++		native_load_tls(t, cpu);
++		pvm_hypercall3(PVM_HC_LOAD_TLS, tls_array[GDT_ENTRY_TLS_MIN],
++			       tls_array[GDT_ENTRY_TLS_MIN + 1],
++			       tls_array[GDT_ENTRY_TLS_MIN + 2]);
++	}
++}
++
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ {
+ 	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
+@@ -290,6 +371,30 @@ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ 		common_interrupt(regs, vector);
+ }
+ 
++extern void pvm_early_kernel_event_entry(void);
++
++void __init pvm_early_setup(void)
++{
++	if (!pvm_range_end)
++		return;
++
++	setup_force_cpu_cap(X86_FEATURE_KVM_PVM_GUEST);
++	setup_force_cpu_cap(X86_FEATURE_PV_GUEST);
++
++	/* PVM takes care of %gs when switching to usermode for us */
++	pv_ops.cpu.load_gs_index = pvm_load_gs_index;
++	pv_ops.cpu.cpuid = pvm_cpuid;
++
++	pv_ops.cpu.read_msr = pvm_read_msr;
++	pv_ops.cpu.write_msr = pvm_write_msr;
++	pv_ops.cpu.read_msr_safe = pvm_read_msr_safe;
++	pv_ops.cpu.write_msr_safe = pvm_write_msr_safe;
++	pv_ops.cpu.load_tls = pvm_load_tls;
++
++	wrmsrl(MSR_PVM_VCPU_STRUCT, __pa(this_cpu_ptr(&pvm_vcpu_struct)));
++	wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_early_kernel_event_entry - 512);
++}
++
+ void pvm_setup_event_handling(void)
+ {
+ 	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST)) {

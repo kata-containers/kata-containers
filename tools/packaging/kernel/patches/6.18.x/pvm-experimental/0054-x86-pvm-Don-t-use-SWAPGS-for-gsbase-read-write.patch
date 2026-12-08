@@ -1,0 +1,55 @@
+From d0640bc79443c536abc75a347a41a7d3466e5db8 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 19 Jan 2024 18:08:18 +0800
+Subject: [PATCH 54/58] x86/pvm: Don't use SWAPGS for gsbase read/write
+
+On PVM guest, SWAPGS doesn't work. So let __rdgsbase_inactive() and
+__wrgsbase_inactive() to use rdmsrl()/wrmsrl() on PVM guest.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/process_64.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/arch/x86/kernel/process_64.c b/arch/x86/kernel/process_64.c
+index 52a5c03c353c..2958e269a080 100644
+--- a/arch/x86/kernel/process_64.c
++++ b/arch/x86/kernel/process_64.c
+@@ -159,7 +159,7 @@ enum which_selector {
+  * traced or probed than any access to a per CPU variable happens with
+  * the wrong GS.
+  *
+- * It is not used on Xen paravirt. When paravirt support is needed, it
++ * It is not used on Xen/PVM paravirt. When paravirt support is needed, it
+  * needs to be renamed with native_ prefix.
+  */
+ static noinstr unsigned long __rdgsbase_inactive(void)
+@@ -190,7 +190,8 @@ static noinstr unsigned long __rdgsbase_inactive(void)
+ 	 * operating system never changes its runtime GS base address.
+ 	 */
+ 	if (!cpu_feature_enabled(X86_FEATURE_FRED) &&
+-	    !cpu_feature_enabled(X86_FEATURE_XENPV)) {
++	    !cpu_feature_enabled(X86_FEATURE_XENPV) &&
++	    !cpu_feature_enabled(X86_FEATURE_KVM_PVM_GUEST)) {
+ 		native_swapgs();
+ 		gsbase = rdgsbase();
+ 		native_swapgs();
+@@ -208,7 +209,7 @@ static noinstr unsigned long __rdgsbase_inactive(void)
+  * traced or probed than any access to a per CPU variable happens with
+  * the wrong GS.
+  *
+- * It is not used on Xen paravirt. When paravirt support is needed, it
++ * It is not used on Xen/PVM paravirt. When paravirt support is needed, it
+  * needs to be renamed with native_ prefix.
+  */
+ static noinstr void __wrgsbase_inactive(unsigned long gsbase)
+@@ -216,7 +217,8 @@ static noinstr void __wrgsbase_inactive(unsigned long gsbase)
+ 	lockdep_assert_irqs_disabled();
+ 
+ 	if (!cpu_feature_enabled(X86_FEATURE_FRED) &&
+-	    !cpu_feature_enabled(X86_FEATURE_XENPV)) {
++	    !cpu_feature_enabled(X86_FEATURE_XENPV) &&
++	    !cpu_feature_enabled(X86_FEATURE_KVM_PVM_GUEST)) {
+ 		native_swapgs();
+ 		wrgsbase(gsbase);
+ 		native_swapgs();

@@ -1,0 +1,31 @@
+From 40f4d6d45eb103bcdc3597ca67f88e5805fd476d Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 19 Jan 2024 17:52:22 +0800
+Subject: [PATCH 58/58] x86/pti: Force disabling KPTI for PVM guest
+
+The PVM hypervisor will emulate KPTI directly for the guest, so there is
+no need to enable KPTI in PVM guest.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/mm/pti.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/x86/mm/pti.c b/arch/x86/mm/pti.c
+index af9176968fa2..f4cdbbcc51c8 100644
+--- a/arch/x86/mm/pti.c
++++ b/arch/x86/mm/pti.c
+@@ -85,6 +85,12 @@ void __init pti_check_boottime_disable(void)
+ 		return;
+ 	}
+ 
++	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST)) {
++		pti_mode = PTI_FORCE_OFF;
++		pti_print_if_insecure("disabled on kvm pvm guest.");
++		return;
++	}
++
+ 	if (pti_mode == PTI_AUTO &&
+ 	    !cpu_attack_vector_mitigated(CPU_MITIGATE_USER_KERNEL))
+ 		pti_mode = PTI_FORCE_OFF;

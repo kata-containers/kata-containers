@@ -1,0 +1,42 @@
+From 92833ca787ff071d87af768363fd5fb61459f88b Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 19 Jan 2024 16:26:09 +0800
+Subject: [PATCH 49/58] x86/kvm: Patch KVM hypercall as PVM hypercall
+
+Modify the KVM_HYPERCALL macro to enable patching the KVM hypercall as a
+PVM hypercall. Note that this modification will increase the size by two
+bytes for each KVM hypercall instruction.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/include/asm/kvm_para.h | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/x86/include/asm/kvm_para.h b/arch/x86/include/asm/kvm_para.h
+index 4a47c16e2df8..28290976f61f 100644
+--- a/arch/x86/include/asm/kvm_para.h
++++ b/arch/x86/include/asm/kvm_para.h
+@@ -2,6 +2,7 @@
+ #ifndef _ASM_X86_KVM_PARA_H
+ #define _ASM_X86_KVM_PARA_H
+ 
++#include <asm/pvm_para.h>
+ #include <asm/processor.h>
+ #include <asm/alternative.h>
+ #include <linux/interrupt.h>
+@@ -18,8 +19,14 @@ static inline bool kvm_check_and_clear_guest_paused(void)
+ }
+ #endif /* CONFIG_KVM_GUEST */
+ 
++#ifdef CONFIG_PVM_GUEST
++#define KVM_HYPERCALL \
++	ALTERNATIVE_2("vmcall", "vmmcall", X86_FEATURE_VMMCALL, \
++		      "call pvm_hypercall", X86_FEATURE_KVM_PVM_GUEST)
++#else
+ #define KVM_HYPERCALL \
+         ALTERNATIVE("vmcall", "vmmcall", X86_FEATURE_VMMCALL)
++#endif /* CONFIG_PVM_GUEST */
+ 
+ /* For KVM hypercalls, a three-byte sequence of either the vmcall or the vmmcall
+  * instruction.  The hypervisor may replace it with something else but only the
