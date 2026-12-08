@@ -161,7 +161,8 @@ nvidia_image_layout() {
 oci_artifact_fetch() {
 	local ref="${1:?oci reference required}"
 	local tag="${2:?tag required}"
-	shift 2
+	local output_dir="${3:?output directory required}"
+	shift 3
 
 	local registry="${ref%%/*}"
 	local repo="${ref#*/}"
@@ -178,7 +179,7 @@ oci_artifact_fetch() {
 			'.layers[] | select(.annotations["org.opencontainers.image.title"] == $f) | .digest' \
 			<<< "${manifest}")
 		[[ -n "${digest}" ]] || die "nvidia: ${file} not found in ${ref}:${tag}"
-		curl -fsSL -H "Authorization: Bearer ${token}" -o "${BUILD_DIR}/${file}" \
+		curl -fsSL -H "Authorization: Bearer ${token}" -o "${output_dir}/${file}" \
 			"https://${registry}/v2/${repo}/blobs/${digest}" \
 			|| die "nvidia: failed to download ${file} (${digest}) from ${ref}:${tag}"
 	done
@@ -188,23 +189,27 @@ oci_artifact_fetch() {
 # NVRC pull request published (url "oci://ghcr.io/nvidia/nvrc/nvrc-pr",
 # version "<head sha>"). That is for testing only:
 # ci/check_nvrc_is_released.sh keeps such a pin from being merged.
-setup_nvidia-nvrc() {
-	local url ver id
+setup_nvidia-nvrc() (
+	local rootfs_dir="${1:?rootfs dir required}"
+	local url ver id nvrc_dir
 	local nvrc=NVRC-${machine_arch}-unknown-linux-musl
 	local files=("${nvrc}.tar.xz" "${nvrc}.tar.xz.sig" "${nvrc}.tar.xz.cert")
 	url=$(get_package_version_from_kata_yaml "externals.nvrc.url")
 	ver=$(get_package_version_from_kata_yaml "externals.nvrc.version")
+	# Stage one already caches the installed binary using the source and version.
+	nvrc_dir=$(mktemp -d "${BUILD_DIR%/}/nvrc.XXXXXX") || return
+	trap 'rm -rf -- "${nvrc_dir}"' EXIT
 
 	# Each source has its own signing workflow, so a pull request artefact can
 	# never pass as a release.
 	if [[ "${url}" == oci://* ]]; then
 		echo "nvidia: using NVRC pull request artefacts ${url}:${ver}, NOT a release"
-		oci_artifact_fetch "${url#oci://}" "${ver}" "${files[@]}"
+		oci_artifact_fetch "${url#oci://}" "${ver}" "${nvrc_dir}" "${files[@]}"
 		id="^https://github.com/NVIDIA/nvrc/.github/workflows/publish-pr-artefacts.yaml@refs/heads/main$"
 	else
 		local file
 		for file in "${files[@]}"; do
-			curl -fsSL -o "${BUILD_DIR}/${file}" "${url}/${ver}/${file}"
+			curl -fsSL -o "${nvrc_dir}/${file}" "${url}/${ver}/${file}" || return
 		done
 		id="^https://github.com/NVIDIA/nvrc/.github/workflows/release.yaml@refs/heads/main$"
 	fi
@@ -214,12 +219,13 @@ setup_nvidia-nvrc() {
 	# Only allow artefacts built by github actions from the NVIDIA/nvrc main branch
 	cosign verify-blob                                 \
 	  --rekor-url https://rekor.sigstore.dev           \
-	  --certificate "${BUILD_DIR}/${nvrc}.tar.xz.cert" \
-	  --signature   "${BUILD_DIR}/${nvrc}.tar.xz.sig"  \
+	  --certificate "${nvrc_dir}/${nvrc}.tar.xz.cert"  \
+	  --signature   "${nvrc_dir}/${nvrc}.tar.xz.sig"   \
 	  --certificate-identity-regexp "${id}"            \
 	  --certificate-oidc-issuer "${oidc}"              \
-	  "${BUILD_DIR}/${nvrc}.tar.xz"
-}
+	  "${nvrc_dir}/${nvrc}.tar.xz" || return
+	tar -xvf "${nvrc_dir}/${nvrc}.tar.xz" -C "${rootfs_dir}/bin/"
+)
 
 # Install the NVIDIA package set into a supplied Ubuntu rootfs using the same
 # CUDA/tools repositories and pins for all NVIDIA image layouts.
@@ -234,11 +240,7 @@ install_nvidia_driver_packages() {
 	chmod +x "${rootfs_dir}/nvidia_chroot.sh"
 
 	if [[ "${install_nvrc}" == "yes" ]]; then
-		local nvrc="NVRC-${machine_arch}-unknown-linux-musl"
-		if [[ ! -e "${BUILD_DIR}/${nvrc}.tar.xz" ]]; then
-			setup_nvidia-nvrc
-		fi
-		tar -xvf "${BUILD_DIR}/${nvrc}.tar.xz" -C "${rootfs_dir}/bin/"
+		setup_nvidia-nvrc "${rootfs_dir}"
 	fi
 
 	install_nvidia_kernel_modules "${rootfs_dir}"
@@ -288,6 +290,7 @@ nvidia_stage_one_fingerprint() {
 		get_package_version_from_kata_yaml "externals.nvidia.ctk.version"
 		get_package_version_from_kata_yaml "externals.nvidia.dcgm.version"
 		get_package_version_from_kata_yaml "externals.nvidia.dcgm.exporter.version"
+		get_package_version_from_kata_yaml "externals.nvrc.url"
 		get_package_version_from_kata_yaml "externals.nvrc.version"
 		get_package_version_from_kata_yaml "assets.image.architecture.${machine_arch}.nvidia-gpu.version"
 		get_package_version_from_kata_yaml "externals.nvidia.cuda.repo.${machine_arch}.url"

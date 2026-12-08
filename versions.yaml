@@ -231,7 +231,7 @@ externals:
     # "oci://ghcr.io/nvidia/nvrc/nvrc-pr" and version to its head sha
     # (published by adding the "publish-nvrc-from-pr" label there). The
     # check-nvrc-is-released static check blocks merging that.
-    version: "v0.1.7"
+    version: "v0.1.9"
     url: "https://github.com/NVIDIA/nvrc/releases/download/"
 
   nvidia:
