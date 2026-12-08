@@ -142,21 +142,25 @@ deployment mode) and the default Kata `RuntimeClass` resources on your cluster.
 > **Warning:** When installing with `kata-deploy` on a node where CRI-O ran
 > before the installation, reboot the node before starting Kata workloads.
 > `kata-deploy` configures CRI-O with `overlay.skip_mount_home=true`, but
-> restarting CRI-O and kubelet does not change an existing private
-> `/var/lib/containers/storage/overlay` mount. Without a reboot, Kata pods can
-> fail to start with an error such as `the file sh was not found`.
+> restarting CRI-O and kubelet does not change an existing private storage
+> overlay mount. Without a reboot, Kata pods can fail to start with an error
+> such as `the file sh was not found`.
 >
-> To confirm the condition, run:
+> To confirm the condition, set `overlay_home` to the overlay directory under
+> CRI-O's configured `graphroot`. The default `graphroot` is
+> `/var/lib/containers/storage`; if yours differs, use
+> `<graphroot>/overlay` instead.
 >
 > ```bash
-> $ findmnt -o TARGET,PROPAGATION --mountpoint /var/lib/containers/storage/overlay
+> $ overlay_home=/var/lib/containers/storage/overlay
+> $ findmnt -o TARGET,PROPAGATION --mountpoint "${overlay_home}"
 > ```
 >
 > The preferred recovery is to reboot the node. As an alternative, make the
 > mount shared before creating new Kata containers:
 >
 > ```bash
-> $ sudo mount --make-shared /var/lib/containers/storage/overlay
+> $ sudo mount --make-shared "${overlay_home}"
 > ```
 
 To see everything you can configure:
