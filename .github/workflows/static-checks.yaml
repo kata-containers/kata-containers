@@ -16,7 +16,7 @@ concurrency:
 name: Static checks
 jobs:
   skipper:
-    uses: ./.github/workflows/gatekeeper-skipper.yaml
+    uses: $/.github/workflows/gatekeeper-skipper.yaml
     with:
       commit-hash: ${{ github.event.pull_request.head.sha }}
       target-branch: ${{ github.event.pull_request.base.ref }}
@@ -51,7 +51,7 @@ jobs:
   build-checks:
     needs: skipper
     if: ${{ needs.skipper.outputs.skip_static != 'yes' }}
-    uses: ./.github/workflows/build-checks.yaml
+    uses: $/.github/workflows/build-checks.yaml
     with:
       instance: ubuntu-24.04
 
@@ -249,7 +249,7 @@ jobs:
   govulncheck:
     needs: skipper
     if: ${{ needs.skipper.outputs.skip_static != 'yes' }}
-    uses: ./.github/workflows/govulncheck.yaml
+    uses: $/.github/workflows/govulncheck.yaml
 
   codegen:
     name: codegen

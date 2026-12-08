@@ -35,7 +35,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/release-amd64.yaml
+    uses: $/.github/workflows/release-amd64.yaml
     with:
       target-arch: amd64
     secrets:
@@ -49,7 +49,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/release-arm64.yaml
+    uses: $/.github/workflows/release-arm64.yaml
     with:
       target-arch: arm64
     secrets:
@@ -63,7 +63,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/release-s390x.yaml
+    uses: $/.github/workflows/release-s390x.yaml
     with:
       target-arch: s390x
     secrets:
@@ -76,7 +76,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/release-ppc64le.yaml
+    uses: $/.github/workflows/release-ppc64le.yaml
     with:
       target-arch: ppc64le
     secrets:
@@ -88,7 +88,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/release-kata-images.yaml
+    uses: $/.github/workflows/release-kata-images.yaml
     secrets:
       QUAY_DEPLOYER_PASSWORD: ${{ secrets.QUAY_DEPLOYER_PASSWORD }}
 

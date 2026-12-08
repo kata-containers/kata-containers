@@ -489,7 +489,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/build-kata-tools-tarball.yaml
+    uses: $/.github/workflows/build-kata-tools-tarball.yaml
     with:
       arch: amd64
       runner: ubuntu-24.04
