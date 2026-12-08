@@ -286,6 +286,11 @@ impl TomlConfig {
                     "agent.mem_agent_memcg_eviction_run_aging_count_min",
                     kv
                 );
+                mem_agent_kv_insert!(
+                    cfg.mem_agent.memcg_eviction_batch_pages,
+                    "agent.mem_agent_memcg_eviction_batch_pages",
+                    kv
+                );
 
                 mem_agent_kv_insert!(
                     cfg.mem_agent.compact_disable,

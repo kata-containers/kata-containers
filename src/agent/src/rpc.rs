@@ -928,6 +928,7 @@ fn mem_agent_memcgconfig_to_memcg_optionconfig(
             period_psi_percent_limit: mc.period_psi_percent_limit.map(|x| x as u8),
             eviction_psi_percent_limit: mc.eviction_psi_percent_limit.map(|x| x as u8),
             eviction_run_aging_count_min: mc.eviction_run_aging_count_min,
+            eviction_batch_pages: mc.eviction_batch_pages,
         },
         ..Default::default()
     }
