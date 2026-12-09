@@ -4,13 +4,14 @@ OpenShift CI
 This directory contains scripts used by
 [the OpenShift CI](https://github.com/openshift/release/tree/master/ci-operator/config/kata-containers/kata-containers)
 pipelines to monitor selected functional tests on OpenShift.
-There several pipelines available, history and logs can be accessed here:
+Several pipelines are available; their public history and logs can be accessed here:
 
-* [main](https://prow.ci.openshift.org/job-history/gs/origin-ci-test/logs/periodic-ci-kata-containers-kata-containers-main-e2e-tests)
-* [main-1](https://prow.ci.openshift.org/job-history/gs/origin-ci-test/logs/periodic-ci-kata-containers-kata-containers-main-minus1-e2e-tests)
-* [main-2](https://prow.ci.openshift.org/job-history/gs/origin-ci-test/logs/periodic-ci-kata-containers-kata-containers-main-minus2-e2e-tests)
-* [main-3](https://prow.ci.openshift.org/job-history/gs/origin-ci-test/logs/periodic-ci-kata-containers-kata-containers-main-minus3-e2e-tests)
-* [peer-pods](https://prow.ci.openshift.org/job-history/gs/origin-ci-test/logs/periodic-ci-kata-containers-kata-containers-main-peer-pods-e2e-tests)
+* [main](https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-kata-containers-kata-containers-main-e2e-tests)
+* [main-1](https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-kata-containers-kata-containers-main-minus1-e2e-tests)
+* [main-2](https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-kata-containers-kata-containers-main-minus2-e2e-tests)
+* [main-3](https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-kata-containers-kata-containers-main-minus3-e2e-tests)
+* [runtimers](https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-kata-containers-kata-containers-main-runtimers-e2e-tests) (Rust runtime)
+* [peer-pods](https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-kata-containers-kata-containers-main-peer-pods-e2e-tests)
 
 
 Running openshift-tests on OCP with kata-containers manually
