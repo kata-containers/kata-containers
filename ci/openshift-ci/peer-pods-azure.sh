@@ -179,33 +179,16 @@ if [[ -z "${CAA_IMAGE}" ]]; then
 	CAA_IMAGE="quay.io/confidential-containers/cloud-api-adaptor"
 fi
 
-# Get latest PP image
-#
-# We use the latest *released* podvm image and run it as a confidential VM
-# (DISABLECVM="false"). All published CoCo image definitions advertise
-# "SecurityType=ConfidentialVmSupported", which can only boot as a CVM - CAA
-# always requests TrustedLaunch for non-CVMs, so the released images can not be
-# used with DISABLECVM="true" (Azure rejects them with a BadRequest). The nightly
-# gallery is no longer updated, therefore we default to the maintained release
-# line and simply pick its newest version.
-#
-# You can list the (no longer updated) CI images by:
-#     az sig image-version list-community --location "eastus" --public-gallery-name "cocopodvm-d0e4f35f-5530-4b9c-8596-112487cdea85" --gallery-image-definition "podvm_image0" --output table
-# or the release images by:
-#     az sig image-version list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --gallery-image-definition "peerpod-podvm-fedora" --output table
-# or the release debug images by:
-#     az sig image-version list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --gallery-image-definition "peerpod-podvm-fedora-debug" --output table
-#
-# Note there are other flavours of the released images, you can list them by:
-#     az sig image-definition list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --output table
+# Use the newest published Ubuntu PodVM image. Its TrustedLaunchSupported definition
+# supports non-confidential VMs, and its agent handles current guest-pull metadata.
 if [[ -z "${PP_IMAGE_ID}" ]]; then
 	PP_GALLERY="cococommunity-42d8482d-92cd-415b-b332-7648bd978eff"
-	PP_IMAGE_DEF="peerpod-podvm-fedora"
+	PP_IMAGE_DEF="peerpod-podvm"
 	PP_IMAGE_VER=$(az sig image-version list-community \
 	  --location "${PP_REGION}" \
 	  --public-gallery-name "${PP_GALLERY}" \
 	  --gallery-image-definition "${PP_IMAGE_DEF}" \
-	  --query "sort_by([].{v:name,d:publishedDate}, &d)[-1].v" --output tsv)
+	  --query "sort_by(@, &publishedDate)[-1].name" --output tsv)
 	PP_IMAGE_ID="/CommunityGalleries/${PP_GALLERY}/Images/${PP_IMAGE_DEF}/Versions/${PP_IMAGE_VER}"
 fi
 
@@ -245,7 +228,7 @@ kubectl create secret generic my-provider-creds \
        --from-literal=AZURE_CLIENT_ID="${AZURE_CLIENT_ID}" \
        --from-literal=AZURE_CLIENT_SECRET="${AZURE_CLIENT_SECRET}" \
        --from-literal=AZURE_TENANT_ID="${AZURE_TENANT_ID}"
-helm install peerpods . -f providers/azure.yaml --set secrets.mode=reference --set secrets.existingSecretName=my-provider-creds --set providerConfigs.azure.AZURE_SUBSCRIPTION_ID="${AZURE_SUBSCRIPTION_ID}" --set providerConfigs.azure.AZURE_REGION="${PP_REGION}" --set providerConfigs.azure.AZURE_INSTANCE_SIZE="Standard_DC2as_v5" --set providerConfigs.azure.AZURE_RESOURCE_GROUP="${PP_RESOURCE_GROUP}" --set providerConfigs.azure.AZURE_SUBNET_ID="${PP_SUBNET_ID}" --set providerConfigs.azure.AZURE_IMAGE_ID="${PP_IMAGE_ID}" --set providerConfigs.azure.DISABLECVM="false" --set providerConfigs.azure.PEERPODS_LIMIT_PER_NODE="50" --dependency-update -n confidential-containers-system --create-namespace --wait
+helm install peerpods . -f providers/azure.yaml --set secrets.mode=reference --set secrets.existingSecretName=my-provider-creds --set providerConfigs.azure.AZURE_SUBSCRIPTION_ID="${AZURE_SUBSCRIPTION_ID}" --set providerConfigs.azure.AZURE_REGION="${PP_REGION}" --set providerConfigs.azure.AZURE_INSTANCE_SIZE="Standard_D2as_v5" --set providerConfigs.azure.AZURE_RESOURCE_GROUP="${PP_RESOURCE_GROUP}" --set providerConfigs.azure.AZURE_SUBNET_ID="${PP_SUBNET_ID}" --set providerConfigs.azure.AZURE_IMAGE_ID="${PP_IMAGE_ID}" --set providerConfigs.azure.DISABLECVM="true" --set providerConfigs.azure.PEERPODS_LIMIT_PER_NODE="50" --dependency-update -n confidential-containers-system --create-namespace --wait
 popd	# charts
 popd	# git_sparse_clone CAA
 
