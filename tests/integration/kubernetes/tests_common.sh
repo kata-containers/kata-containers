@@ -565,6 +565,28 @@ install_genpolicy_drop_ins() {
 	elif is_k3s_or_rke2 || is_nvidia_gpu_platform || is_snp_hypervisor "${KATA_HYPERVISOR}" || is_tdx_hypervisor "${KATA_HYPERVISOR}" || [[ -n "${CONTAINER_ENGINE_VERSION:-}" ]] || is_arm64_host; then
 		cp "${examples_dir}/20-oci-1.3.0-drop-in.json" "${settings_d}/"
 	fi
+
+	# 30-* host-pulled EROFS layers, each bound to its dm-verity root hash
+	if [[ "${SNAPSHOTTER:-}" == "erofs" && "${EROFS_DMVERITY:-}" == "dmverity" ]]; then
+		install_host_erofs_dm_verity_drop_in "${settings_d}" "${examples_dir}"
+	fi
+}
+
+install_host_erofs_dm_verity_drop_in() {
+	local -r settings_d="$1"
+	local -r examples_dir="$2"
+	local pause_image
+
+	# The policy binds the pause image's layers too, so it must be containerd's sandbox image.
+	pause_image=$(sudo containerd config dump | \
+		sed -nE "s/^[[:space:]]*sandbox(_image)?[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" | head -1)
+	[[ -n "${pause_image}" ]] || die "Cannot find containerd's sandbox image"
+
+	info "Binding image layers to their dm-verity root hashes (pause image ${pause_image})"
+	cp "${examples_dir}/30-host-erofs-dm-verity-drop-in.json" "${settings_d}/"
+	jq -n --arg pause_image "${pause_image}" '[
+		{"op": "replace", "path": "/cluster_config/pause_container_image", "value": $pause_image}
+	]' > "${settings_d}/30-host-erofs-dm-verity-pause-image-drop-in.json"
 }
 
 # If auto-generated policy testing is enabled, make a copy of the genpolicy settings
