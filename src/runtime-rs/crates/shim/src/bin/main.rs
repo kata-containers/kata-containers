@@ -6,13 +6,14 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
+    io::{Read, Write},
     path::PathBuf,
 };
 
 use anyhow::{anyhow, Context, Result};
 use containerd_shim_protos::{
     protobuf::Message,
+    sandbox_api::SandboxCheckpointCapabilities,
     types::introspection::{RuntimeInfo, RuntimeVersion},
 };
 use nix::{
@@ -30,6 +31,7 @@ const ENV_TOKIO_RUNTIME_WORKER_THREADS: &str = "TOKIO_RUNTIME_WORKER_THREADS";
 // types should not be handled by the mount manager.
 // To include prepare mount types, use "/*" suffix, such as "format/*"
 pub const RUNTIME_ALLOW_MOUNTS: &str = "containerd.io/runtime-allow-mounts";
+const RUNTIME_STAGED_RESTORE: &str = "io.containerd.pod-restore.staged";
 
 #[derive(Debug)]
 enum Action {
@@ -39,6 +41,9 @@ enum Action {
     Help,
     Version,
     Info,
+    FactoryInit,
+    FactoryDestroy,
+    FactoryStatus,
 }
 
 fn parse_args(args: &[OsString]) -> Result<Action> {
@@ -73,6 +78,12 @@ fn parse_args(args: &[OsString]) -> Result<Action> {
         Ok(Action::Start(shim_args))
     } else if rest_args[0] == "delete" {
         Ok(Action::Delete(shim_args))
+    } else if rest_args.as_slice() == ["factory", "init"] {
+        Ok(Action::FactoryInit)
+    } else if rest_args.as_slice() == ["factory", "destroy"] {
+        Ok(Action::FactoryDestroy)
+    } else if rest_args.as_slice() == ["factory", "status"] {
+        Ok(Action::FactoryStatus)
     } else {
         Err(anyhow!(Error::InvalidArgument))
     }
@@ -105,6 +116,12 @@ fn show_help(cmd: &OsStr) {
         path to publish binary (used for publishing events) (default "containerd")
   --version
         show the runtime version detail and exit
+  factory init
+        create a VM factory template
+  factory status
+        validate the configured VM factory template
+  factory destroy
+        unmount and remove the configured VM factory template
 "#
     );
 }
@@ -131,6 +148,22 @@ fn show_version(err: Option<anyhow::Error>) {
 }
 
 fn show_info() -> Result<()> {
+    runtimes::virt_container::register_hypervisor_plugins();
+    let mut input = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut input)
+        .context("read runtime options")?;
+    let options = if input.is_empty() {
+        None
+    } else {
+        Some(
+            containerd_shim_protos::protobuf::well_known_types::any::Any::parse_from_bytes(&input)
+                .context("decode runtime options Any")?,
+        )
+    };
+    let supported = common::config::pod_checkpoint_profile_supported(
+        options.as_ref().map(|options| options.value.as_slice()),
+    );
     let mut version = RuntimeVersion::new();
     version.version = config::RUNTIME_VERSION.to_string();
     version.revision = config::RUNTIME_GIT_COMMIT.to_string();
@@ -138,10 +171,22 @@ fn show_info() -> Result<()> {
     let mut info = RuntimeInfo::new();
     info.name = config::CONTAINERD_RUNTIME_NAME.to_string();
     info.version = Some(version).into();
+    info.sandbox_checkpoint_capabilities = Some(SandboxCheckpointCapabilities {
+        checkpoint: supported,
+        restore: supported,
+        prepare_restore: supported,
+        deferred_start: supported,
+        operation_cancellation: supported,
+        checkpoint_storage_isolation: supported,
+        ..Default::default()
+    })
+    .into();
     info.annotations.insert(
         RUNTIME_ALLOW_MOUNTS.to_string(),
         "mkdir/*,format/*,erofs".to_string(),
     );
+    info.annotations
+        .insert(RUNTIME_STAGED_RESTORE.to_string(), "true".to_string());
 
     let data = info
         .write_to_bytes()
@@ -165,6 +210,14 @@ fn get_tokio_runtime() -> Result<tokio::runtime::Runtime> {
         .build()
         .context("prepare tokio runtime")?;
     Ok(rt)
+}
+
+fn init_factory_runtime() -> Result<kata_types::config::TomlConfig> {
+    <runtimes::virt_container::VirtContainer as common::RuntimeHandler>::init()
+        .context("initialize VM factory runtime")?;
+    common::config::load_runtime_config(&std::collections::HashMap::new(), None)
+        .map(|(config, _)| config)
+        .context("load factory configuration")
 }
 
 fn real_main() -> Result<()> {
@@ -195,6 +248,27 @@ fn real_main() -> Result<()> {
         Action::Help => show_help(&args[0]),
         Action::Version => show_version(None),
         Action::Info => show_info().context("show info")?,
+        Action::FactoryInit => {
+            let config = init_factory_runtime()?;
+            let rt = get_tokio_runtime().context("get tokio runtime")?;
+            rt.block_on(runtimes::virt_container::factory::init_factory_command(
+                config,
+            ))?;
+        }
+        Action::FactoryDestroy => {
+            let config = init_factory_runtime()?;
+            let rt = get_tokio_runtime().context("get tokio runtime")?;
+            rt.block_on(runtimes::virt_container::factory::destroy_factory_command(
+                config,
+            ))?;
+        }
+        Action::FactoryStatus => {
+            let config = init_factory_runtime()?;
+            let rt = get_tokio_runtime().context("get tokio runtime")?;
+            rt.block_on(runtimes::virt_container::factory::status_factory_command(
+                config,
+            ))?;
+        }
     }
     Ok(())
 }

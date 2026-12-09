@@ -167,8 +167,8 @@ cgroups = { features = ["oci"], package = "cgroups-rs", version = "0.5.1" }
 clap = { features = ["derive"], version = "4.5.40" }
 const_format = "0.2.30"
 container-device-interface = "1.1.1"
-containerd-shim = { features = ["async"], version = "0.11.0" }
-containerd-shim-protos = { features = ["async"], version = "0.11.0" }
+containerd-shim = { features = ["async"], version = "0.12.0" }
+containerd-shim-protos = { features = ["async"], version = "0.12.0" }
 crossbeam-channel = "0.5.6"
 derive-where = "1.7.0"
 device_tree = "1.1.0"
@@ -229,6 +229,7 @@ regex = "1.12.4"
 rlimit = "0.7.0"
 rstest = "0.26.1"
 rtnetlink = "0.23.0"
+ring = "0.17.14"
 scan_fmt = "0.2.6"
 scopeguard = "1.0.0"
 semver = "1.0"
@@ -259,7 +260,7 @@ toml = "1.1.2"
 tracing = "0.1.44"
 tracing-opentelemetry = { default-features = false, version = "0.33.0" }
 tracing-subscriber = "0.3.20"
-ttrpc = "0.9.0"
+ttrpc = "0.10.0"
 url = "2.5.4"
 vhost-rs = { package = "vhost", version = "0.15.0" }
 which = "4.3.0"
@@ -278,3 +279,4 @@ opt-level = "z"
 # depend on it, such as containerd-shim.
 [patch.crates-io]
 cgroups-rs = { git = "https://github.com/kata-containers/cgroups-rs", rev = "a830f86e33acec2f2fba2b8edb17cdc059d33cd2" }
+containerd-shim-protos = { git = "https://github.com/Apokleos/rust-extensions.git", rev = "ac953066d3100512e434d0541049cbc46319c236" }

@@ -29,7 +29,10 @@ use std::sync::Arc;
 use agent::{kata::KataAgent, Agent, AGENT_KATA};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use common::{message::Message, types::SandboxConfig, RuntimeHandler, RuntimeInstance};
+use common::{
+    message::Message, types::SandboxConfig, CheckpointRestoreRuntime, RuntimeHandler,
+    RuntimeInstance,
+};
 use hypervisor::Hypervisor;
 #[cfg(has_dragonball)]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
@@ -59,7 +62,12 @@ use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
 #[cfg(has_openvmm)]
 use kata_types::config::OpenVmmConfig;
 
-use crate::factory::{matching_template_path, template_device_state_path};
+use crate::factory::{
+    matching_template_path,
+    template::{Template, TemplateIdentity},
+    template_device_state_path,
+    vm::VmConfig,
+};
 use persist::sandbox_persist::Persist;
 use resource::cpu_mem::initial_size::InitialSizeManager;
 use resource::ResourceManager;
@@ -72,49 +80,51 @@ unsafe impl Sync for VirtContainer {}
 #[derive(Debug)]
 pub struct VirtContainer {}
 
+/// Registers the hypervisor configuration plugins compiled into this runtime.
+pub fn register_hypervisor_plugins() {
+    #[cfg(has_dragonball)]
+    {
+        let dragonball_config = Arc::new(DragonballConfig::new());
+        register_hypervisor_plugin("dragonball", dragonball_config);
+    }
+
+    #[cfg(has_firecracker)]
+    {
+        let firecracker_config = Arc::new(FirecrackerConfig::new());
+        register_hypervisor_plugin("firecracker", firecracker_config);
+    }
+
+    #[cfg(feature = "qemu")]
+    {
+        let qemu_config = Arc::new(QemuConfig::new());
+        register_hypervisor_plugin("qemu", qemu_config);
+    }
+
+    #[cfg(has_cloud_hypervisor)]
+    {
+        let ch_config = Arc::new(CloudHypervisorConfig::new());
+        register_hypervisor_plugin(HYPERVISOR_NAME_CH, ch_config);
+    }
+
+    #[cfg(feature = "remote")]
+    {
+        let remote_config = Arc::new(RemoteConfig::new());
+        register_hypervisor_plugin("remote", remote_config);
+    }
+
+    #[cfg(has_openvmm)]
+    {
+        let openvmm_config = Arc::new(OpenVmmConfig::new());
+        register_hypervisor_plugin(HYPERVISOR_NAME_OPENVMM, openvmm_config);
+    }
+}
+
 #[async_trait]
 impl RuntimeHandler for VirtContainer {
     fn init() -> Result<()> {
-        // Before start logging with virt-container, regist it
         logging::register_subsystem_logger("runtimes", "virt-container");
 
-        // register
-        #[cfg(has_dragonball)]
-        {
-            let dragonball_config = Arc::new(DragonballConfig::new());
-            register_hypervisor_plugin("dragonball", dragonball_config);
-        }
-
-        #[cfg(has_firecracker)]
-        {
-            let firecracker_config = Arc::new(FirecrackerConfig::new());
-            register_hypervisor_plugin("firecracker", firecracker_config);
-        }
-
-        #[cfg(feature = "qemu")]
-        {
-            let qemu_config = Arc::new(QemuConfig::new());
-            register_hypervisor_plugin("qemu", qemu_config);
-        }
-
-        #[cfg(has_cloud_hypervisor)]
-        {
-            let ch_config = Arc::new(CloudHypervisorConfig::new());
-            register_hypervisor_plugin(HYPERVISOR_NAME_CH, ch_config);
-        }
-
-        #[cfg(feature = "remote")]
-        {
-            let remote_config = Arc::new(RemoteConfig::new());
-            register_hypervisor_plugin("remote", remote_config);
-        }
-
-        #[cfg(has_openvmm)]
-        {
-            let openvmm_config = Arc::new(OpenVmmConfig::new());
-            register_hypervisor_plugin(HYPERVISOR_NAME_OPENVMM, openvmm_config);
-        }
-
+        register_hypervisor_plugins();
         Ok(())
     }
 
@@ -149,7 +159,7 @@ impl RuntimeHandler for VirtContainer {
             None
         };
 
-        let (hypervisor, agent) = if let Some(path) = template_path {
+        let (hypervisor, agent, template_identity) = if let Some(path) = template_path {
             build_vm_from_template(&config, &path)
                 .await
                 .context("build vm from template")?
@@ -157,6 +167,7 @@ impl RuntimeHandler for VirtContainer {
             (
                 new_hypervisor(&config).await.context("new hypervisor")?,
                 new_agent(&config).context("new agent")? as Arc<dyn agent::Agent>,
+                None,
             )
         };
 
@@ -190,6 +201,7 @@ impl RuntimeHandler for VirtContainer {
             resource_manager.clone(),
             sandbox_config,
             factory,
+            template_identity,
         )
         .await
         .context("new virt sandbox")?;
@@ -199,19 +211,26 @@ impl RuntimeHandler for VirtContainer {
             .save()
             .await
             .context("save the initial sandbox state")?;
-        let container_manager = container_manager::VirtContainerManager::new(
-            sid,
-            pid,
-            agent,
-            hypervisor,
-            resource_manager,
-            sandbox.oom_notifier(),
-            sandbox_annotations,
-        )
-        .with_sandbox_files(sandbox_files);
+        let sandbox = Arc::new(sandbox);
+        let container_manager = Arc::new(
+            container_manager::VirtContainerManager::new(
+                sid,
+                pid,
+                agent,
+                hypervisor,
+                resource_manager,
+                sandbox.oom_notifier(),
+                sandbox_annotations,
+            )
+            .with_sandbox_files(sandbox_files),
+        );
         Ok(RuntimeInstance {
-            sandbox: Arc::new(sandbox),
-            container_manager: Arc::new(container_manager),
+            sandbox: sandbox.clone(),
+            container_manager: container_manager.clone(),
+            checkpoint_restore: Some(CheckpointRestoreRuntime {
+                sandbox,
+                container_manager,
+            }),
         })
     }
 
@@ -224,7 +243,24 @@ impl RuntimeHandler for VirtContainer {
 async fn build_vm_from_template(
     config: &TomlConfig,
     path: &Path,
-) -> Result<(Arc<dyn Hypervisor>, Arc<dyn Agent>)> {
+) -> Result<(
+    Arc<dyn Hypervisor>,
+    Arc<dyn Agent>,
+    Option<TemplateIdentity>,
+)> {
+    let template = Template::fetch(VmConfig::new(config), path.to_path_buf())
+        .context("validate VM template metadata")?;
+    let template_identity = template.identity()?.clone();
+    let toml_config = config_for_template(config, path)?;
+    let hypervisor = new_hypervisor(&toml_config)
+        .await
+        .context("new hypervisor")?;
+    let agent = new_agent(&toml_config).context("new agent")? as Arc<dyn agent::Agent>;
+
+    Ok((hypervisor, agent, Some(template_identity)))
+}
+
+fn config_for_template(config: &TomlConfig, path: &Path) -> Result<TomlConfig> {
     let mut toml_config = config.clone();
     let hypervisor_name = toml_config.runtime.hypervisor_name.clone();
     if let Some(h) = toml_config.hypervisor.get_mut(&hypervisor_name) {
@@ -237,12 +273,8 @@ async fn build_vm_from_template(
     } else {
         return Err(anyhow!("hypervisor '{}' not found", hypervisor_name));
     }
-    let hypervisor = new_hypervisor(&toml_config)
-        .await
-        .context("new hypervisor")?;
-    let agent = new_agent(&toml_config).context("new agent")? as Arc<dyn agent::Agent>;
 
-    Ok((hypervisor, agent))
+    Ok(toml_config)
 }
 
 async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>> {
@@ -351,6 +383,39 @@ agent_name="kata"
 
         let res = new_agent(&toml_config);
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn test_config_for_template_uses_supplied_config() {
+        let mut config = TomlConfig::default();
+        config.runtime.hypervisor_name = HYPERVISOR_QEMU.to_string();
+
+        let mut hypervisor = kata_types::config::Hypervisor::default();
+        hypervisor.factory.template_path = "/tmp/canonical-template".to_string();
+        hypervisor.device_info.default_bridges = 7;
+        hypervisor.vm_template.boot_to_be_template = true;
+        config
+            .hypervisor
+            .insert(HYPERVISOR_QEMU.to_string(), hypervisor);
+
+        let template_config =
+            config_for_template(&config, Path::new("/tmp/canonical-template")).unwrap();
+        let original = &config.hypervisor[HYPERVISOR_QEMU];
+        let derived = &template_config.hypervisor[HYPERVISOR_QEMU];
+
+        assert!(original.vm_template.boot_to_be_template);
+        assert!(!original.vm_template.boot_from_template);
+        assert!(derived.vm_template.boot_from_template);
+        assert!(!derived.vm_template.boot_to_be_template);
+        assert_eq!(derived.device_info.default_bridges, 7);
+        assert_eq!(
+            derived.vm_template.memory_path,
+            "/tmp/canonical-template/memory"
+        );
+        assert_eq!(
+            derived.vm_template.device_state_path,
+            "/tmp/canonical-template/state"
+        );
     }
 
     #[tokio::test]

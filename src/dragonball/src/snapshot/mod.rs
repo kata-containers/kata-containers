@@ -11,7 +11,7 @@
 //! - a *state file* (JSON, produced from [`MicrovmState`]) holding vCPU,
 //!   device and VM metadata state, and
 //! - a *memory file* holding the guest RAM contents (managed by the address
-//!   space manager, not this module).
+//!   space manager, with file encoding provided by [`memory`]).
 //!
 //! # Compatibility policy
 //!
@@ -22,6 +22,9 @@
 //! (deprecate-don't-delete). [`FORMAT_EPOCH`] is bumped only on a genuinely
 //! incompatible change, causing old snapshots to be refused loudly instead of
 //! being misinterpreted.
+
+/// Native flat and overlay memory formats and file algorithms.
+pub mod memory;
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -76,6 +79,21 @@ pub struct DeviceManagerState {
 /// state format that append-only evolution cannot absorb. On restore, an
 /// epoch mismatch causes the snapshot to be refused with a clear error.
 pub const FORMAT_EPOCH: u16 = 1;
+
+/// Boot configuration accompanying a workload snapshot.
+pub const BOOT_LAYOUT_FILE: &str = "boot-layout.json";
+
+/// Guest-visible boot sizes for the supported workload snapshot topology.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootLayout {
+    /// Number of online vCPUs.
+    pub vcpus: u8,
+    /// Maximum number of vCPUs exposed by the source topology.
+    pub max_vcpus: u8,
+    /// Initial guest memory in MiB.
+    pub memory_mb: u32,
+}
 
 /// Errors from the top-level microVM save/restore orchestration.
 #[derive(Debug, thiserror::Error)]

@@ -9,12 +9,15 @@ use common::{
     config::{load_config, load_config_from, load_config_with_path},
     message::{Action, Message},
     types::{
-        ContainerProcess, PlatformInfo, ProcessType, SandboxConfig, SandboxRequest,
-        SandboxResponse, SandboxStatusInfo, StartSandboxInfo, TaskRequest, TaskResponse,
-        DEFAULT_SHM_SIZE,
+        ContainerProcess, PlatformInfo, PrepareRestoreOptions, ProcessType, SandboxConfig,
+        SandboxRequest, SandboxResponse, SandboxStatusInfo, StartSandboxInfo, TaskRequest,
+        TaskResponse, DEFAULT_SHM_SIZE,
     },
     RuntimeHandler, RuntimeInstance, Sandbox, SandboxNetworkEnv,
 };
+
+#[cfg(test)]
+use common::config::load_runtime_config;
 
 use containerd_shim_protos::events::task::{TaskCreate, TaskDelete, TaskStart};
 use hypervisor::utils::{
@@ -50,8 +53,7 @@ use runtime_spec as spec;
 use shim_interface::shim_mgmt::ERR_NO_SHIM_SERVER;
 use std::{
     collections::HashMap,
-    env,
-    ops::Deref,
+    env, fs as sync_fs,
     os::unix::fs::chown,
     path::{Path, PathBuf},
     sync::Arc,
@@ -72,6 +74,8 @@ use wasm_container::WasmContainer;
 use crate::{shim_mgmt::server::MgmtServer, tracer::KataTracer};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+mod checkpoint_restore;
 
 fn convert_string_to_slog_level(string_level: &str) -> slog::Level {
     match string_level {
@@ -98,6 +102,7 @@ struct RuntimeHandlerManagerInner {
     msg_sender: Sender<Message>,
     kata_tracer: Arc<Mutex<KataTracer>>,
     runtime_instance: Option<Arc<RuntimeInstance>>,
+    pod_checkpoint_supported: Option<bool>,
 }
 
 impl std::fmt::Debug for RuntimeHandlerManagerInner {
@@ -117,6 +122,7 @@ impl RuntimeHandlerManagerInner {
             msg_sender,
             kata_tracer: Arc::new(Mutex::new(tracer)),
             runtime_instance: None,
+            pod_checkpoint_supported: None,
         })
     }
 
@@ -170,6 +176,8 @@ impl RuntimeHandlerManagerInner {
         let created_netns = CreatedNetnsGuard::new(&sandbox_config.network_env);
         let (mut config, config_path) =
             load_config_with_path(&sandbox_config.annotations, options).context("load config")?;
+        self.pod_checkpoint_supported =
+            Some(common::config::pod_checkpoint_config_supported(&config));
         sandbox_config.config_path = Some(config_path);
 
         // Computed before the hypervisor config is borrowed: it only reads
@@ -377,6 +385,8 @@ pub enum CleanupOutcome {
 
 pub struct RuntimeHandlerManager {
     inner: Arc<RwLock<RuntimeHandlerManagerInner>>,
+    sandbox_operation_guard: Arc<RwLock<()>>,
+    prepared_restore: Arc<RwLock<Option<(SandboxConfig, PrepareRestoreOptions)>>>,
 }
 
 // todo: a more detailed impl for fmt::Debug
@@ -387,12 +397,107 @@ impl std::fmt::Debug for RuntimeHandlerManager {
 }
 
 impl RuntimeHandlerManager {
+    pub async fn pod_checkpoint_supported(&self) -> Option<bool> {
+        self.inner.read().await.pod_checkpoint_supported
+    }
+
     pub fn new(id: &str, msg_sender: Sender<Message>) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(RwLock::new(RuntimeHandlerManagerInner::new(
                 id, msg_sender,
             )?)),
+            sandbox_operation_guard: Arc::new(RwLock::new(())),
+            prepared_restore: Arc::new(RwLock::new(None)),
         })
+    }
+
+    fn operation_fence_path(&self, operation_id: &str) -> Result<PathBuf> {
+        verify_id(operation_id).context("verify Pod operation id")?;
+        let sandbox_id = self
+            .inner
+            .try_read()
+            .map_err(|_| anyhow!("sandbox id is busy"))?
+            .id
+            .clone();
+        verify_id(&sandbox_id).context("verify sandbox id")?;
+        Ok(PathBuf::from(prefix_with_rootless_dir(KATA_PATH))
+            .join(".pod-operation-fences")
+            .join(sandbox_id)
+            .join(operation_id))
+    }
+
+    fn check_operation_fence(&self, operation_id: &str) -> Result<()> {
+        let path = self.operation_fence_path(operation_id)?;
+        if path.try_exists()? {
+            return Err(anyhow!("Pod operation {operation_id} has been fenced"));
+        }
+        Ok(())
+    }
+
+    fn persist_operation_fence(path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("invalid Pod operation path"))?;
+        sync_fs::create_dir_all(parent).context("create Pod operation fence directory")?;
+        match sync_fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file.sync_all().context("sync Pod operation fence")?,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).context("create Pod operation fence"),
+        }
+        sync_fs::File::open(parent)?
+            .sync_all()
+            .context("sync Pod operation fence directory")
+    }
+
+    pub async fn finish_pod_operation(
+        &self,
+        sandbox_id: &str,
+        operation_id: &str,
+        cancel_restore: bool,
+    ) -> Result<()> {
+        let current_id = self.inner.read().await.id.clone();
+        if sandbox_id != current_id {
+            return Err(anyhow!("Pod operation sandbox id does not match shim"));
+        }
+        let path = self.operation_fence_path(operation_id)?;
+        self.finish_pod_operation_at(&path, cancel_restore).await
+    }
+
+    async fn finish_pod_operation_at(&self, path: &Path, cancel_restore: bool) -> Result<()> {
+        Self::persist_operation_fence(path)?;
+        let _guard = self.sandbox_operation_guard.write().await;
+        if cancel_restore {
+            if let Ok(instance) = self.get_runtime_instance().await {
+                let stop = instance.sandbox.stop().await;
+                let cleanup = instance.sandbox.cleanup().await;
+                let shutdown = instance.sandbox.shutdown().await;
+                stop.context("stop cancelled restore")?;
+                cleanup.context("clean up cancelled restore")?;
+                shutdown.context("shut down cancelled restore")?;
+            } else {
+                let sender = self.inner.read().await.msg_sender.clone();
+                sender
+                    .send(Message::new(Action::Shutdown))
+                    .await
+                    .context("shut down uninitialized restore shim")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_operation_fences(&self, sandbox_id: &str) -> Result<()> {
+        let path = PathBuf::from(prefix_with_rootless_dir(KATA_PATH))
+            .join(".pod-operation-fences")
+            .join(sandbox_id);
+        Self::remove_operation_fences_at(&path)
+    }
+
+    fn remove_operation_fences_at(path: &Path) -> Result<()> {
+        remove_dir_all_if_exists(path).context("remove Pod operation fences")
     }
 
     /// Clean up after a shim that is gone. The outcome tells the caller
@@ -412,6 +517,7 @@ impl RuntimeHandlerManager {
                 "no runtime directory for task, skipping sandbox cleanup";
                 "task_id" => &inner.id,
             );
+            self.remove_operation_fences(&inner.id)?;
             return Ok(CleanupOutcome::Done);
         }
         let sender = inner.msg_sender.clone();
@@ -469,10 +575,11 @@ impl RuntimeHandlerManager {
                     return Ok(CleanupOutcome::Skipped);
                 }
                 if sandbox_state.is_bootstrap() {
-                    return cleanup_bootstrap(&inner.id, &sandbox_state, sandbox_args.toml_config)
+                    cleanup_bootstrap(&inner.id, &sandbox_state, sandbox_args.toml_config)
                         .await
-                        .context("failed to clean up the sandbox setup")
-                        .map(|()| CleanupOutcome::Done);
+                        .context("failed to clean up the sandbox setup")?;
+                    self.remove_operation_fences(&inner.id)?;
+                    return Ok(CleanupOutcome::Done);
                 }
                 let sandbox = VirtSandbox::restore(sandbox_args, sandbox_state)
                     .await
@@ -491,6 +598,7 @@ impl RuntimeHandlerManager {
             }
         }
 
+        self.remove_operation_fences(&inner.id)?;
         Ok(CleanupOutcome::Done)
     }
 
@@ -705,23 +813,111 @@ impl RuntimeHandlerManager {
 
     #[instrument(skip_all, parent = self.trace_parent().await.unwrap_or_else(Span::none))]
     pub async fn handler_sandbox_message(&self, req: SandboxRequest) -> Result<SandboxResponse> {
-        if let SandboxRequest::CreateSandbox(sandbox_config) = req {
-            let config = sandbox_config.deref().clone();
+        if let SandboxRequest::CreateSandbox(request) = req {
+            let _operation_guard = self.sandbox_operation_guard.read().await;
+            let config = request.sandbox_config.clone();
+            if let Some(prepare) = &request.prepare_restore {
+                self.check_operation_fence(&prepare.operation_id)?;
+                *self.prepared_restore.write().await = Some((config.clone(), prepare.clone()));
+            }
 
             self.sandbox_init_runtime_instance(config)
                 .await
                 .context("init sandboxed runtime")?;
 
-            Ok(SandboxResponse::CreateSandbox)
-        } else {
-            self.handler_sandbox_request(req)
+            if let Some(prepare_restore) = &request.prepare_restore {
+                let instance = self
+                    .get_runtime_instance()
+                    .await
+                    .context("get runtime instance for restore preparation")?;
+                let checkpoint_restore = instance.checkpoint_restore.as_ref().ok_or_else(|| {
+                    anyhow!("sandbox restore preparation is unsupported by this runtime")
+                })?;
+                checkpoint_restore
+                    .sandbox
+                    .prepare_restore_sandbox(prepare_restore)
+                    .await
+                    .context("prepare sandbox restore intent")?;
+            }
+
+            return Ok(SandboxResponse::CreateSandbox);
+        }
+
+        // Checkpoint and restore require a stable task inventory, so they are
+        // exclusive with lifecycle mutations. Observer requests do not take
+        // the gate: WaitSandbox is intentionally long-lived and would
+        // otherwise block every checkpoint until the VM exits.
+        let is_observer = matches!(
+            &req,
+            SandboxRequest::Platform(_)
+                | SandboxRequest::WaitSandbox(_)
+                | SandboxRequest::SandboxStatus(_)
+                | SandboxRequest::Ping(_)
+        );
+        if is_observer {
+            return self
+                .handler_sandbox_request(req)
                 .await
-                .context("handler request")
+                .context("handler request");
+        }
+
+        let is_ckpt_restore = matches!(
+            &req,
+            SandboxRequest::CheckpointSandbox(_) | SandboxRequest::RestoreSandbox(_)
+        );
+        if !is_ckpt_restore {
+            let _operation_guard = self.sandbox_operation_guard.read().await;
+            return self
+                .handler_sandbox_request(req)
+                .await
+                .context("handler request");
+        }
+
+        let operation_timeout = match &req {
+            SandboxRequest::RestoreSandbox(req) => req.operation_timeout,
+            SandboxRequest::CheckpointSandbox(req) => req.operation_timeout,
+            _ => unreachable!("checkpoint/restore request classification changed"),
+        };
+        let (_operation_guard, operation_timeout) = checkpoint_restore::acquire_operation_guard(
+            &self.sandbox_operation_guard,
+            operation_timeout,
+        )
+        .await?;
+        match req {
+            SandboxRequest::RestoreSandbox(mut req) => {
+                self.check_operation_fence(&req.operation_id)?;
+                req.operation_timeout = operation_timeout;
+                self.handle_restore_sandbox(req).await
+            }
+            SandboxRequest::CheckpointSandbox(mut req) => {
+                self.check_operation_fence(&req.operation_id)?;
+                req.operation_timeout = operation_timeout;
+                self.handle_checkpoint_sandbox(req)
+                    .await
+                    .context("handler request")
+            }
+            _ => unreachable!("checkpoint/restore request classification changed"),
         }
     }
 
     #[instrument(skip_all, parent = self.trace_parent().await.unwrap_or_else(Span::none))]
     pub async fn handler_task_message(&self, req: TaskRequest) -> Result<TaskResponse> {
+        // Keep observers outside the checkpoint/restore gate. WaitProcess is intentionally excluded
+        // because it lives for the lifetime of the process and would otherwise block every checkpoint.
+        let task_is_observer = matches!(
+            &req,
+            TaskRequest::WaitProcess(_)
+                | TaskRequest::StateProcess(_)
+                | TaskRequest::StatsContainer(_)
+                | TaskRequest::Pid
+                | TaskRequest::ConnectContainer(_)
+        );
+        let _operation_guard = if task_is_observer {
+            None
+        } else {
+            Some(self.sandbox_operation_guard.read().await)
+        };
+
         if let TaskRequest::CreateContainer(container_config) = req {
             // get oci spec
             let bundler_path = format!(
@@ -888,6 +1084,10 @@ impl RuntimeHandlerManager {
 
                 Ok(SandboxResponse::ShutdownSandbox)
             }
+            SandboxRequest::CheckpointSandbox(req) => self.handle_checkpoint_sandbox(req).await,
+            SandboxRequest::RestoreSandbox(_) => Err(anyhow!(
+                "restore request reached initialized sandbox dispatcher"
+            )),
         }
     }
 
@@ -1461,6 +1661,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cancel_restore_fences_and_joins_before_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let fence = directory.path().join("sandbox").join("restore");
+        let (sender, mut receiver) = channel(1);
+        let handler = Arc::new(RuntimeHandlerManager::new("sandbox", sender).unwrap());
+        let active_operation = handler.sandbox_operation_guard.clone().write_owned().await;
+        let cancel = {
+            let handler = handler.clone();
+            let fence = fence.clone();
+            tokio::spawn(async move { handler.finish_pod_operation_at(&fence, true).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !fence.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancel must persist the fence before waiting for the operation");
+        assert!(!cancel.is_finished());
+        assert!(receiver.try_recv().is_err());
+
+        drop(active_operation);
+        cancel.await.unwrap().unwrap();
+        assert!(matches!(
+            receiver.recv().await.unwrap().action,
+            Action::Shutdown
+        ));
+        RuntimeHandlerManager::remove_operation_fences_at(fence.parent().unwrap()).unwrap();
+        assert!(!fence.exists());
+    }
+
+    #[tokio::test]
     async fn test_cleanup_rejects_invalid_sandbox_id() {
         for id in ["", "../sandbox", "/sandbox"] {
             let (sender, _receiver) = channel(1);
@@ -1857,6 +2090,7 @@ mod tests {
                 waiters: waiters_tx,
             }),
             container_manager: Arc::new(StartingContainerManager),
+            checkpoint_restore: None,
         }));
 
         let process_id = ContainerProcess::new("test-cid", exec_id).unwrap();
@@ -1898,11 +2132,13 @@ mod tests {
             config_path: path.to_string_lossy().to_string(),
             ..Default::default()
         };
-        let options = Some(options.write_to_bytes().unwrap());
+        let options = options.write_to_bytes().unwrap();
 
         init_runtime_handlers().unwrap();
-        let config = load_config(&HashMap::new(), &options).unwrap();
+        let (config, loaded_path) =
+            load_runtime_config(&HashMap::new(), Some(options.as_slice())).unwrap();
         assert_eq!(config.runtime.hypervisor_name, "qemu");
+        assert_eq!(loaded_path, path.canonicalize().unwrap());
     }
 
     fn write_qemu_config(path: &Path, hypervisor_path: &str) {

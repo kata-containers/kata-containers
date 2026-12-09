@@ -102,7 +102,23 @@ pub(crate) fn vm_config_value(config: &VmConfig) -> Result<serde_json::Value> {
         config.hypervisor_config.factory = Default::default();
     }
 
-    Ok(serde_json::to_value(config)?)
+    Ok(normalize_vm_config(serde_json::to_value(config)?))
+}
+
+fn normalize_vm_config(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(hypervisor) = value
+        .get_mut("hypervisor_config")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for field in [
+            "valid_hypervisor_paths",
+            "valid_ctlpaths",
+            "valid_jailer_paths",
+        ] {
+            hypervisor.remove(field);
+        }
+    }
+    value
 }
 
 fn validate_factory_config(mut toml_config: TomlConfig) -> Result<(TomlConfig, FactoryConfig)> {
@@ -381,5 +397,25 @@ static_sandbox_resource_mgmt = true
         fs::remove_file(large_template.template_path.join("state")).unwrap();
         assert!(matching_template_path(&large).is_err());
         assert!(matching_template_path(&default_vm).is_ok());
+    }
+
+    #[test]
+    fn template_matching_ignores_host_path_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = qemu_static_config(dir.path());
+        let (_, factory) = validate_factory_config(config.clone()).unwrap();
+        save_fixture(&factory);
+        let hypervisor = config.hypervisor.get_mut("qemu").unwrap();
+        hypervisor.valid_hypervisor_paths = vec!["/new/host/*".into()];
+        hypervisor.valid_ctlpaths = vec!["/new/control/*".into()];
+        hypervisor.valid_jailer_paths = vec!["/new/jailer/*".into()];
+        assert!(matching_template_path(&config).is_ok());
+        config
+            .hypervisor
+            .get_mut("qemu")
+            .unwrap()
+            .cpu_info
+            .default_maxvcpus += 1;
+        assert!(matching_template_path(&config).is_err());
     }
 }
