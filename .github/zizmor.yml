@@ -6,3 +6,7 @@ rules:
   # allow-unsafe-pr-checkout: true, which this audit flags.
   unsafe-checkout:
     disable: true
+  # The registry credentials are repository level secrets, and the
+  # publishing jobs are not set up with a dedicated environment for them.
+  secrets-outside-env:
+    disable: true
