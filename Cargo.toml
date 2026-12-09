@@ -220,7 +220,7 @@ nydus-rafs = "0.4.1"
 nydus-storage = "0.7.2"
 oci-spec = { features = ["runtime"], version = "0.10.0" }
 opentelemetry = { features = ["rt-tokio"], version = "0.17.0" }
-pathrs = "0.2.4"
+pathrs = "0.2.7"
 procfs = "0.12.0"
 prometheus = { features = ["process"], version = "0.14.0" }
 protobuf = "3.7.2"
