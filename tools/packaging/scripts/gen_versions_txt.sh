@@ -43,7 +43,7 @@ gen_version_file() {
 	qemu_vanilla_branch=$(get_from_kata_deps ".assets.hypervisor.qemu.version")
 	# Use version as a branch ref when it exists, otherwise treat it as a tag.
 	qemu_vanilla_ref="refs/heads/${qemu_vanilla_branch}"
-	if ! (git ls-remote --heads "https://github.com/qemu/qemu.git" | grep -q "refs/heads/${qemu_vanilla_branch}"); then
+	if ! grep -q "refs/heads/${qemu_vanilla_branch}" < <(git ls-remote --heads "https://github.com/qemu/qemu.git"); then
 		qemu_vanilla_ref="refs/tags/${qemu_vanilla_branch}^{}"
 	fi
 	qemu_vanilla_version=$(curl -s -L "https://raw.githubusercontent.com/qemu/qemu/${qemu_vanilla_branch}/VERSION")

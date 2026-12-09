@@ -116,6 +116,18 @@ not forwarded unless listed below.
 Additional containerd annotation patterns can be enabled globally or for one
 shim:
 
+!!! note "Regular expressions and glob patterns"
+    Kata's `enable_annotations` entries are regular expressions matched against
+    the annotation name after `io.katacontainers.config.hypervisor.`. For example,
+    `enable_iommu` also matches `enable_iommu_platform`; `^enable_iommu$` matches
+    only `enable_iommu`.
+
+    Containerd's annotation filters, including `extraPodAnnotations`, use glob
+    patterns on the full key instead. Do not copy regular expressions into
+    `extraPodAnnotations`. Use an exact key such as
+    `io.katacontainers.config.hypervisor.enable_iommu`, or an appropriate glob
+    pattern.
+
 ```yaml title="values.yaml"
 containerd:
   extraPodAnnotations:
@@ -330,7 +342,8 @@ k8sDistribution: k8s   # k8s | k3s | rke2 | k0s | microk8s
 
 Any other value means the default location, `/etc/containerd/` — so `kubeadm` and
 `vanilla` are as good as `k8s`. Set `containerd.configDir` instead if your
-containerd matches none of the presets.
+containerd matches none of the presets or keeps its configuration in a
+non-standard directory.
 
 !!! warning "A wrong value stops the install before changing the node"
 

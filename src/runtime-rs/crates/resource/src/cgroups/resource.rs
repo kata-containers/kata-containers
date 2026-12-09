@@ -34,9 +34,14 @@ pub struct CgroupsResource {
 }
 
 impl CgroupsResource {
-    pub fn new(sid: &str, toml_config: &TomlConfig) -> Result<Self> {
-        let cgroup_config = CgroupConfig::new(sid, toml_config)?;
-        let inner = CgroupsResourceInner::new(&cgroup_config)?;
+    pub fn new(
+        sid: &str,
+        toml_config: &TomlConfig,
+        attach_runtime: bool,
+        cgroup_parent: Option<&str>,
+    ) -> Result<Self> {
+        let cgroup_config = CgroupConfig::new(sid, toml_config, cgroup_parent)?;
+        let inner = CgroupsResourceInner::new(&cgroup_config, attach_runtime)?;
         let inner = Arc::new(RwLock::new(inner));
 
         Ok(Self {
@@ -84,7 +89,6 @@ impl Persist for CgroupsResource {
             path: Some(self.cgroup_config.path.clone()),
             overhead_path: Some(self.cgroup_config.overhead_path.clone()),
             sandbox_cgroup_only: self.cgroup_config.sandbox_cgroup_only,
-            enable_vcpus_pinning: self.cgroup_config.enable_vcpus_pinning,
         })
     }
 

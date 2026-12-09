@@ -110,6 +110,18 @@ pub enum CheckSubCommand {
 
 #[derive(Parser, Debug)]
 pub struct FactoryArgs {
+    /// Use an explicit runtime configuration for this template.
+    #[arg(long, global = true)]
+    pub config: Option<std::path::PathBuf>,
+
+    /// Effective vCPUs for this pool template, including guest overhead.
+    #[arg(long = "cpus", value_name = "CPUS", global = true)]
+    pub cpus_override: Option<f32>,
+
+    /// Effective memory in MiB for this pool template, including guest overhead.
+    #[arg(long = "memory-mib", value_name = "MEMORY_MIB", global = true, value_parser = clap::value_parser!(u32).range(1..))]
+    pub memory_override_mib: Option<u32>,
+
     #[command(subcommand)]
     pub command: FactorySubCommand,
 }

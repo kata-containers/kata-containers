@@ -29,7 +29,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 
-	cri "github.com/containerd/containerd/pkg/cri/annotations"
+	cri "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	crio "github.com/cri-o/cri-o/pkg/annotations"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
@@ -1784,6 +1784,16 @@ func (s *Sandbox) stopVM(ctx context.Context) error {
 	return s.hypervisor.StopVM(ctx, s.disableVMShutdown)
 }
 
+// stopVMForDeadAgent forcibly stops the VM without asking the unavailable
+// agent to perform guest-side sandbox cleanup first.
+func (s *Sandbox) stopVMForDeadAgent(ctx context.Context) error {
+	span, ctx := katatrace.Trace(ctx, s.Logger(), "stopVMForDeadAgent", sandboxTracingTags, map[string]string{"sandbox_id": s.id})
+	defer span.End()
+
+	s.Logger().Warn("agent is dead, stopping VM before device cleanup")
+	return s.hypervisor.StopVM(ctx, false)
+}
+
 func (s *Sandbox) addContainer(c *Container) error {
 	if _, ok := s.containers[c.id]; ok {
 		return fmt.Errorf("Duplicated container: %s", c.id)
@@ -1901,6 +1911,15 @@ func (s *Sandbox) StopContainer(ctx context.Context, containerID string, force b
 	c, err := s.findContainer(containerID)
 	if err != nil {
 		return nil, err
+	}
+
+	// Once the agent has been declared dead there is no guest-side cleanup
+	// left to preserve. Stop the VM before detaching devices so teardown does
+	// not wait for cooperative hot-unplug events from an unresponsive guest.
+	if force && s.agent.isDead() {
+		if err := s.stopVMForDeadAgent(ctx); err != nil {
+			s.Logger().WithError(err).Warn("failed to stop VM before forced container cleanup")
+		}
 	}
 
 	// Stop it.
@@ -2216,14 +2235,28 @@ func (s *Sandbox) Stop(ctx context.Context, force bool) error {
 		return err
 	}
 
+	vmStopped := false
+	if s.agent.isDead() {
+		if err := s.stopVMForDeadAgent(ctx); err != nil {
+			if !force {
+				return err
+			}
+			s.Logger().WithError(err).Warn("failed to stop VM before forced sandbox cleanup")
+		} else {
+			vmStopped = true
+		}
+	}
+
 	for _, c := range s.containers {
 		if err := c.stop(ctx, force); err != nil {
 			return err
 		}
 	}
 
-	if err := s.stopVM(ctx); err != nil && !force {
-		return err
+	if !vmStopped {
+		if err := s.stopVM(ctx); err != nil && !force {
+			return err
+		}
 	}
 
 	// shutdown console watcher if exists
@@ -2273,8 +2306,20 @@ const maxBlockIndex = 65535
 // the BlockIndexMap and marks it as used. This index is used to maintain the
 // index at which a block device is assigned to a container in the sandbox.
 func (s *Sandbox) getAndSetSandboxBlockIndex() (int, error) {
+	return allocateSandboxBlockIndex(s, false)
+}
+
+func allocateSandboxBlockIndex(s *Sandbox, readOnly bool) (int, error) {
+	first, last := 0, maxBlockIndex
+	if s.config != nil && s.config.HypervisorType == FirecrackerHypervisor {
+		var err error
+		first, last, err = firecrackerBlockIndexRange(s.config.HypervisorConfig.BlockDeviceReadOnlySlots, readOnly)
+		if err != nil {
+			return -1, err
+		}
+	}
 	currentIndex := -1
-	for i := 0; i < maxBlockIndex; i++ {
+	for i := first; i < last; i++ {
 		if _, ok := s.state.BlockIndexMap[i]; !ok {
 			currentIndex = i
 			break
@@ -2418,8 +2463,8 @@ func (s *Sandbox) HotplugRemoveDevice(ctx context.Context, device api.Device, de
 
 // GetAndSetSandboxBlockIndex is used for getting and setting virtio-block indexes
 // Sandbox implement DeviceReceiver interface from device/api/interface.go
-func (s *Sandbox) GetAndSetSandboxBlockIndex() (int, error) {
-	return s.getAndSetSandboxBlockIndex()
+func (s *Sandbox) GetAndSetSandboxBlockIndex(readOnly bool) (int, error) {
+	return allocateSandboxBlockIndex(s, readOnly)
 }
 
 // UnsetSandboxBlockIndex unsets block indexes

@@ -113,20 +113,20 @@ dbs-snapshot = { path = "src/dragonball/crates/dbs_snapshot" }
 dbs-upcall = { path = "src/dragonball/crates/dbs_upcall" }
 dbs-utils = { path = "src/dragonball/crates/dbs_utils" }
 dbs-virtio-devices = { path = "src/dragonball/crates/dbs_virtio_devices" }
-dragonball = { path = "src/dragonball" }
+dragonball = { default-features = false, path = "src/dragonball" }
 
 # Local dependencies from runtime-rs
 agent = { path = "src/runtime-rs/crates/agent" }
 ch-config = { path = "src/runtime-rs/crates/hypervisor/ch-config" }
 common = { path = "src/runtime-rs/crates/runtimes/common" }
-hypervisor = { path = "src/runtime-rs/crates/hypervisor" }
+hypervisor = { default-features = false, path = "src/runtime-rs/crates/hypervisor" }
 linux_container = { path = "src/runtime-rs/crates/runtimes/linux_container" }
 persist = { path = "src/runtime-rs/crates/persist" }
 resource = { path = "src/runtime-rs/crates/resource" }
-runtimes = { path = "src/runtime-rs/crates/runtimes" }
-service = { path = "src/runtime-rs/crates/service" }
+runtimes = { default-features = false, path = "src/runtime-rs/crates/runtimes" }
+service = { default-features = false, path = "src/runtime-rs/crates/service" }
 tests_utils = { path = "src/runtime-rs/tests/utils" }
-virt_container = { path = "src/runtime-rs/crates/runtimes/virt_container" }
+virt_container = { default-features = false, path = "src/runtime-rs/crates/runtimes/virt_container" }
 wasm_container = { path = "src/runtime-rs/crates/runtimes/wasm_container" }
 
 # Local dependencies from `src/lib`
@@ -134,7 +134,7 @@ kata-sys-util = { path = "src/libs/kata-sys-util" }
 kata-types = { features = ["safe-path"], path = "src/libs/kata-types" }
 logging = { path = "src/libs/logging" }
 mem-agent = { path = "src/libs/mem-agent" }
-pcilibs-rs = { git = "https://github.com/kata-containers/pcilibs-rs", rev = "f6831fa878ec315ab477ccb88fbf8ec6cbd4cdca" }
+pcilibs-rs = "0.2.1"
 pod-resources-rs = { path = "src/libs/pod-resources-rs" }
 protocols = { features = ["async"], path = "src/libs/protocols" }
 runtime-spec = { path = "src/libs/runtime-spec" }
@@ -162,6 +162,7 @@ bytes = "1.0"
 capctl = "0.2.0"
 caps = "0.5.3"
 cfg-if = "1.0.0"
+cfg_aliases = "0.2.1"
 cgroups = { features = ["oci"], package = "cgroups-rs", version = "0.5.1" }
 clap = { features = ["derive"], version = "4.5.40" }
 const_format = "0.2.30"
@@ -169,7 +170,7 @@ container-device-interface = "1.1.1"
 containerd-shim = { features = ["async"], version = "0.11.0" }
 containerd-shim-protos = { features = ["async"], version = "0.11.0" }
 crossbeam-channel = "0.5.6"
-derivative = "2.2.0"
+derive-where = "1.7.0"
 device_tree = "1.1.0"
 devicemapper = { git = "https://github.com/stratis-storage/devicemapper-rs", rev = "078e70ceecf0d08eb0c800626827c9bc0a9a8adc" }
 epoll = "=4.3.1"
@@ -219,12 +220,12 @@ nydus-rafs = "0.4.1"
 nydus-storage = "0.7.2"
 oci-spec = { features = ["runtime"], version = "0.10.0" }
 opentelemetry = { features = ["rt-tokio"], version = "0.17.0" }
-pathrs = "0.2.4"
+pathrs = "0.2.7"
 procfs = "0.12.0"
 prometheus = { features = ["process"], version = "0.14.0" }
 protobuf = "3.7.2"
 rand = "0.10.1"
-regex = "1.10.5"
+regex = "1.12.4"
 rlimit = "0.7.0"
 rstest = "0.26.1"
 rtnetlink = "0.23.0"
@@ -251,12 +252,12 @@ tempfile = "3.19.1"
 thiserror = "2.0.18"
 threadpool = "1"
 timerfd = "1.2.0"
-tokio = "1.46.1"
+tokio = "1.54"
 tokio-util = "0.7.17"
 tokio-vsock = "0.3.4"
 toml = "1.1.2"
 tracing = "0.1.44"
-tracing-opentelemetry = "0.18.0"
+tracing-opentelemetry = { default-features = false, version = "0.33.0" }
 tracing-subscriber = "0.3.20"
 ttrpc = "0.9.0"
 url = "2.5.4"
@@ -276,4 +277,4 @@ opt-level = "z"
 # Until a cgroups-rs release has these changes, also for the crates that
 # depend on it, such as containerd-shim.
 [patch.crates-io]
-cgroups-rs = { git = "https://github.com/kata-containers/cgroups-rs", rev = "4eb91bc293ec27b0ca33c2c796c1a675d5bf1f0a" }
+cgroups-rs = { git = "https://github.com/kata-containers/cgroups-rs", rev = "a830f86e33acec2f2fba2b8edb17cdc059d33cd2" }

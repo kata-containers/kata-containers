@@ -28,6 +28,7 @@ use tokio::sync::{OnceCell, RwLock};
 use tracing::instrument;
 
 use kata_sys_util::{hooks::HookStates, netns::NetnsGuard};
+use kata_types::annotations::KATA_ANNO_CFG_RUNTIME_ENVD;
 
 use crate::container_manager::is_termination_signal;
 use crate::oom::CrioOomNotifier;
@@ -43,6 +44,8 @@ pub struct VirtContainerManager {
     hypervisor: Arc<dyn Hypervisor>,
     vmm_master_tid: OnceCell<u32>,
     oom_notifier: Arc<CrioOomNotifier>,
+    sandbox_annotations: HashMap<String, String>,
+    sandbox_files: Vec<&'static str>,
 }
 
 impl std::fmt::Debug for VirtContainerManager {
@@ -69,6 +72,7 @@ impl VirtContainerManager {
         hypervisor: Arc<dyn Hypervisor>,
         resource_manager: Arc<ResourceManager>,
         oom_notifier: Arc<CrioOomNotifier>,
+        sandbox_annotations: HashMap<String, String>,
     ) -> Self {
         Self {
             sid: sid.to_string(),
@@ -79,7 +83,14 @@ impl VirtContainerManager {
             hypervisor,
             vmm_master_tid: OnceCell::new(),
             oom_notifier,
+            sandbox_annotations,
+            sandbox_files: Vec::new(),
         }
+    }
+
+    pub fn with_sandbox_files(mut self, sandbox_files: Vec<&'static str>) -> Self {
+        self.sandbox_files = sandbox_files;
+        self
     }
 
     async fn get_vmm_master_tid(&self) -> Result<u32> {
@@ -93,7 +104,7 @@ impl VirtContainerManager {
 #[async_trait]
 impl ContainerManager for VirtContainerManager {
     #[instrument]
-    async fn create_container(&self, config: ContainerConfig, spec: oci::Spec) -> Result<PID> {
+    async fn create_container(&self, config: ContainerConfig, mut spec: oci::Spec) -> Result<PID> {
         let vmm_master_tid = self.get_vmm_master_tid().await?;
 
         let mut container = Container::new(
@@ -132,12 +143,16 @@ impl ContainerManager for VirtContainerManager {
             }
         }
 
+        let mut containers = self.containers.write().await;
         self.oom_notifier
             .track(&config.container_id, &config.bundle, &spec)
             .await;
-
-        let mut containers = self.containers.write().await;
-        if let Err(e) = container.create(spec).await {
+        let envd_request = self
+            .sandbox_annotations
+            .get(KATA_ANNO_CFG_RUNTIME_ENVD)
+            .map(String::as_str);
+        crate::envd::inject_if_enabled(&mut spec, envd_request);
+        if let Err(e) = container.create(spec, &self.sandbox_files).await {
             if let Err(inner_e) = container.cleanup().await {
                 warn!(sl!(), "failed to cleanup container {:?}", inner_e);
             }

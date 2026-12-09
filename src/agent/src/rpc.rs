@@ -29,7 +29,7 @@ use ttrpc::{
     r#async::{Server as TtrpcServer, TtrpcContext},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cgroups::FreezerState;
 use oci::{Hooks, LinuxNamespace, Spec};
 use oci_spec::runtime as oci;
@@ -82,7 +82,9 @@ use crate::features::get_build_features;
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
-use crate::network::setup_guest_dns;
+use crate::network::{
+    copy_sandbox_files, remove_sandbox_files, setup_guest_dns, setup_guest_hostname,
+};
 use crate::passfd_io;
 use crate::pci;
 use crate::random;
@@ -355,6 +357,9 @@ impl AgentService {
         let mut s = self.sandbox.lock().await;
         s.container_mounts.insert(cid.clone(), m);
 
+        if use_sandbox_pidns {
+            s.ensure_shared_pidns().await?;
+        }
         update_container_namespaces(&s, &mut oci, use_sandbox_pidns)?;
 
         // Append guest hooks
@@ -362,9 +367,10 @@ impl AgentService {
 
         // write spec to bundle path, hooks might
         // read ocispec
-        let olddir = setup_bundle(&cid, &mut oci)?;
+        let (olddir, sandbox_files) = setup_bundle(&cid, &mut oci)?;
         // restore the cwd for kata-agent process.
         defer!(unistd::chdir(&olddir).unwrap());
+        let sandbox_files = scopeguard::guard(sandbox_files, |files| remove_sandbox_files(&files));
 
         // determine which cgroup driver to take and then assign to use_systemd_cgroup
         // systemd: "[slice]:[prefix]:[name]"
@@ -428,6 +434,7 @@ impl AgentService {
         s.update_shared_pidns(&ctr)?;
         s.setup_shared_mounts(&ctr, &req.shared_mounts)?;
         s.add_container(ctr);
+        scopeguard::ScopeGuard::into_inner(sandbox_files);
         info!(sl(), "created container!");
 
         Ok(())
@@ -464,17 +471,21 @@ impl AgentService {
         req: protocols::agent::RemoveContainerRequest,
     ) -> Result<()> {
         let cid = req.container_id;
-
-        // Drop the host guest mapping for this container so we can reuse the
-        // PCI slots for the next containers
+        kata_sys_util::validate::verify_id(&cid)?;
 
         let mut sandbox = self.sandbox.lock().await;
         sandbox.bind_watcher.remove_container(&cid).await;
-        sandbox
-            .get_container(&cid)
-            .ok_or_else(|| anyhow!("Invalid container id"))?
-            .destroy()
-            .await?;
+        // Creation can fail before registration but after recording guest resources.
+        // Repeated removal must also tolerate an already removed container.
+        if let Some(container) = sandbox.get_container(&cid) {
+            container.destroy().await?;
+        } else {
+            warn!(
+                sl(),
+                "container is not registered, cleaning up remaining resources";
+                "container_id" => &cid,
+            );
+        }
         remove_container_resources(&mut sandbox, &cid).await?;
         Ok(())
     }
@@ -1574,6 +1585,7 @@ impl agent_ttrpc::AgentService for AgentService {
             }
         }
 
+        setup_guest_hostname(&req.hostname).map_ttrpc_err(same)?;
         setup_guest_dns(sl(), &req.dns).map_ttrpc_err(same)?;
         {
             let mut s = self.sandbox.lock().await;
@@ -2521,7 +2533,9 @@ async fn do_add_swap_path(req: &AddSwapPathRequest) -> Result<()> {
 // - config.json at /<CONTAINER_BASE>/<cid>/config.json
 // - container rootfs bind mounted at /<CONTAINER_BASE>/<cid>/rootfs
 // - modify container spec root to point to /<CONTAINER_BASE>/<cid>/rootfs
-pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<PathBuf> {
+// Returns the previous cwd and the private sandbox files created in the
+// bundle, which the caller must remove if the container is not created.
+pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<(PathBuf, Vec<PathBuf>)> {
     let spec_root = if let Some(sr) = &spec.root() {
         sr
     } else {
@@ -2556,20 +2570,26 @@ pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<PathBuf> {
     oci_root.set_readonly(spec_root.readonly());
     spec.set_root(Some(oci_root));
 
-    let _ = spec.save(
-        config_path
-            .to_str()
-            .ok_or_else(|| anyhow!("cannot convert path to unicode"))?,
-    );
+    let sandbox_files = copy_sandbox_files(spec, &bundle_path)?;
 
-    let olddir = unistd::getcwd().context("cannot getcwd")?;
-    unistd::chdir(
-        bundle_path
-            .to_str()
-            .ok_or_else(|| anyhow!("cannot convert bundle path to unicode"))?,
-    )?;
+    let enter_bundle = || -> Result<PathBuf> {
+        let _ = spec.save(
+            config_path
+                .to_str()
+                .ok_or_else(|| anyhow!("cannot convert path to unicode"))?,
+        );
 
-    Ok(olddir)
+        let olddir = unistd::getcwd().context("cannot getcwd")?;
+        unistd::chdir(
+            bundle_path
+                .to_str()
+                .ok_or_else(|| anyhow!("cannot convert bundle path to unicode"))?,
+        )?;
+        Ok(olddir)
+    };
+    let olddir = enter_bundle().inspect_err(|_| remove_sandbox_files(&sandbox_files))?;
+
+    Ok((olddir, sandbox_files))
 }
 
 fn load_kernel_module(module: &protocols::agent::KernelModule) -> Result<()> {
@@ -2662,7 +2682,9 @@ pub(crate) async fn cdh_secure_mount(
     mkfs_opts: &str,
 ) -> Result<()> {
     if !confidential_data_hub::is_cdh_client_initialized() {
-        return Ok(());
+        bail!(
+            "cannot securely mount device {device_id} at {mount_point}: CDH client not initialized"
+        );
     }
 
     let integrity = AGENT_CONFIG.secure_storage_integrity.to_string();
@@ -2864,6 +2886,122 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn test_do_remove_container_after_failed_create() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let cid = "failed-create";
+        let other_cid = "other-container";
+        let private_storage = "/test/failed-create/private";
+        let shared_storage = "/test/shared";
+        sandbox.add_sandbox_storage(private_storage, false).await;
+        sandbox.add_sandbox_storage(shared_storage, false).await;
+        let shared_state = sandbox.add_sandbox_storage(shared_storage, false).await;
+        sandbox.container_mounts.insert(
+            cid.to_string(),
+            vec![private_storage.to_string(), shared_storage.to_string()],
+        );
+        sandbox
+            .container_mounts
+            .insert(other_cid.to_string(), vec![shared_storage.to_string()]);
+        let mapping = std::collections::HashMap::from([(
+            "0000:01:00.0".parse().unwrap(),
+            "0000:00:06.0".parse().unwrap(),
+        )]);
+        sandbox.pcimap.insert(cid.to_string(), mapping);
+        sandbox.pcimap.entry(other_cid.to_string()).or_default();
+        sandbox
+            .container_verity_devices
+            .entry(cid.to_string())
+            .or_default();
+        let agent_service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+
+        for _ in 0..2 {
+            agent_service
+                .do_remove_container(protocols::agent::RemoveContainerRequest {
+                    container_id: cid.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let sandbox = agent_service.sandbox.lock().await;
+            assert!(!sandbox.containers.contains_key(cid));
+            assert!(!sandbox.container_mounts.contains_key(cid));
+            assert!(!sandbox.pcimap.contains_key(cid));
+            assert!(!sandbox.container_verity_devices.contains_key(cid));
+            assert!(!sandbox.storages.contains_key(private_storage));
+            assert!(sandbox.storages.contains_key(shared_storage));
+            assert_eq!(shared_state.ref_count().await, 1);
+            assert_eq!(
+                sandbox.container_mounts[other_cid],
+                vec![shared_storage.to_string()]
+            );
+            assert!(sandbox.pcimap.contains_key(other_cid));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_do_remove_container_rejects_invalid_id() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let agent_service = AgentService {
+            sandbox: Arc::new(Mutex::new(Sandbox::new(&logger).unwrap())),
+            init_mode: true,
+            oma: None,
+        };
+
+        for cid in ["", "../container", "/container"] {
+            let mut sandbox = agent_service.sandbox.lock().await;
+            sandbox.pcimap.entry(cid.to_string()).or_default();
+            drop(sandbox);
+
+            agent_service
+                .do_remove_container(protocols::agent::RemoveContainerRequest {
+                    container_id: cid.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("invalid container id was accepted");
+            assert!(agent_service.sandbox.lock().await.pcimap.contains_key(cid));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_do_remove_container_preserves_destroy_error() {
+        skip_if_not_root!();
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (mut container, _root) = create_linuxcontainer();
+        let cid = container.id.clone();
+        container.config.spec.as_mut().unwrap().set_root(None);
+        sandbox.add_container(container);
+        sandbox.pcimap.entry(cid.clone()).or_default();
+        let agent_service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+
+        let err = agent_service
+            .do_remove_container(protocols::agent::RemoveContainerRequest {
+                container_id: cid.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("container destruction error was hidden");
+        assert!(err.to_string().contains("oci.root is none"));
+        let sandbox = agent_service.sandbox.lock().await;
+        assert!(sandbox.containers.contains_key(&cid));
+        assert!(sandbox.pcimap.contains_key(&cid));
+        sandbox.containers[&cid].cgroup_manager.destroy().unwrap();
     }
 
     #[tokio::test]

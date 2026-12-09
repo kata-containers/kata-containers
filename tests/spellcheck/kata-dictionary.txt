@@ -3,12 +3,14 @@
 # Project-Specific Terms
 devkit
 Dragonball
+envd
 genpolicy
 kata
 katacontainers
 libcontainer
 osbuilder
 rootfs
+rootfses
 shimv2
 SPDK
 upcall
@@ -146,6 +148,7 @@ unbootable
 userspace
 eBPF
 dwarves
+openvmm
 passthroughfd
 passfd
 sendfd
@@ -172,3 +175,7 @@ libc
 Ziyue
 fdisk
 fsprogs
+ORAS
+chrony
+inotify
+paravirtual

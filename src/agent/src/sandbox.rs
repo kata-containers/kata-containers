@@ -40,7 +40,7 @@ use tracing::instrument;
 
 use crate::linux_abi::*;
 use crate::mount::{get_mount_fs_type, TYPE_ROOTFS};
-use crate::namespace::Namespace;
+use crate::namespace::{Namespace, PidNamespaceKeeper};
 use crate::netlink::Handle;
 use crate::network::Network;
 use crate::pci;
@@ -65,6 +65,7 @@ type UeventWatcher = (Box<dyn UeventMatcher>, oneshot::Sender<Uevent>);
 pub struct StorageState {
     count: Arc<AtomicU32>,
     device: Arc<dyn StorageDevice>,
+    initialized: bool,
 
     /// Whether the storage is shared across multiple containers (e.g.
     /// block-based emptyDirs). Shared storages should not be cleaned up
@@ -84,6 +85,7 @@ impl StorageState {
         StorageState {
             count: Arc::new(AtomicU32::new(1)),
             device: Arc::new(StorageDeviceGeneric::default()),
+            initialized: false,
             shared,
         }
     }
@@ -127,6 +129,7 @@ pub struct Sandbox {
     pub shared_utsns: Namespace,
     pub shared_ipcns: Namespace,
     pub sandbox_pidns: Option<Namespace>,
+    pidns_keeper: Option<PidNamespaceKeeper>,
     pub storages: HashMap<String, StorageState>,
     pub running: bool,
     pub no_pivot_root: bool,
@@ -162,6 +165,7 @@ impl Sandbox {
             shared_utsns: Namespace::new(&logger),
             shared_ipcns: Namespace::new(&logger),
             sandbox_pidns: None,
+            pidns_keeper: None,
             storages: HashMap::new(),
             running: false,
             no_pivot_root: fs_type.eq(TYPE_ROOTFS),
@@ -208,6 +212,7 @@ impl Sandbox {
             Some(existing) => {
                 let state = StorageState {
                     device,
+                    initialized: true,
                     ..existing.clone()
                 };
                 // Safe to unwrap() because we have just ensured existence of entry via get().
@@ -219,9 +224,11 @@ impl Sandbox {
 
     /// Decrease reference count and destroy the storage object if reference count reaches zero.
     ///
-    /// For shared storages (e.g., emptyDir volumes), cleanup is skipped even when refcount
-    /// reaches zero. The storage entry is kept in the map so subsequent containers can reuse
-    /// the already-mounted storage. Actual cleanup happens when the sandbox is destroyed.
+    /// For initialized shared storages (e.g., emptyDir volumes), cleanup is skipped even
+    /// when refcount reaches zero. The storage entry is kept in the map so subsequent
+    /// containers can reuse the already-mounted storage. Uninitialized entries are removed
+    /// so failed device creation can be retried. Actual cleanup of initialized shared storage
+    /// happens when the sandbox is destroyed.
     ///
     /// Returns `Ok(true)` if the reference count has reached zero and the storage object has been
     /// removed.
@@ -231,7 +238,7 @@ impl Sandbox {
             None => Err(anyhow!("Sandbox storage with path {} not found", path)),
             Some(state) => {
                 if state.dec_and_test_ref_count().await {
-                    if state.is_shared() {
+                    if state.is_shared() && state.initialized {
                         state.count.store(1, Ordering::Release);
                         return Ok(false);
                     }
@@ -263,6 +270,23 @@ impl Sandbox {
             .context("setup persistent UTS namespace")?;
 
         Ok(true)
+    }
+
+    #[instrument]
+    pub async fn ensure_shared_pidns(&mut self) -> Result<()> {
+        // The task API supplies an infra container. Sandbox API does not, so
+        // its first shared-PID workload must not become the namespace owner:
+        // that workload may be a short-lived init container.
+        if self.sandbox_pidns.is_none() && self.containers.is_empty() {
+            let keeper = PidNamespaceKeeper::start()
+                .await
+                .context("start shared PID namespace keeper")?;
+            let mut namespace = Namespace::new(&self.logger).get_pid();
+            namespace.path = keeper.path();
+            self.sandbox_pidns = Some(namespace);
+            self.pidns_keeper = Some(keeper);
+        }
+        Ok(())
     }
 
     #[instrument]
@@ -339,10 +363,22 @@ impl Sandbox {
 
     #[instrument]
     pub async fn destroy(&mut self) -> Result<()> {
+        let mut result = Ok(());
         for ctr in self.containers.values_mut() {
-            ctr.destroy().await?;
+            if let Err(error) = ctr.destroy().await {
+                warn!(self.logger, "failed to destroy container"; "container" => &ctr.id, "error" => %error);
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
         }
-        Ok(())
+        if let Some(mut keeper) = self.pidns_keeper.take() {
+            if let Err(error) = keeper.stop() {
+                warn!(self.logger, "failed to stop shared PID namespace keeper"; "error" => %error);
+            }
+            self.sandbox_pidns = None;
+        }
+        result
     }
 
     #[instrument]
@@ -773,6 +809,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_failed_shared_sandbox_storage() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let root = tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+
+        sandbox.add_sandbox_storage(path, true).await;
+        assert!(sandbox.remove_sandbox_storage(path).await.unwrap());
+        assert!(!sandbox.storages.contains_key(path));
+
+        let state = sandbox.add_sandbox_storage(path, true).await;
+        assert_eq!(state.ref_count().await, 1);
+        // Successful handlers can return a device with an empty path.
+        let device = Arc::new(StorageDeviceGeneric::new(String::new()));
+        assert!(sandbox.update_sandbox_storage(path, device).is_ok());
+        assert!(!sandbox.remove_sandbox_storage(path).await.unwrap());
+        let state = sandbox.add_sandbox_storage(path, true).await;
+        assert_eq!(state.ref_count().await, 2);
+        assert_eq!(state.path(), Some(""));
+    }
+
+    #[tokio::test]
     #[serial]
     async fn unset_and_remove_sandbox_storage() {
         skip_if_not_root!();
@@ -1043,6 +1101,32 @@ mod tests {
         let mut s = Sandbox::new(&logger).unwrap();
         let ret = s.destroy().await;
         assert!(ret.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn destroy_stops_keeper_after_container_cleanup_error() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (keeper, pid) = PidNamespaceKeeper::test_keeper_with_pid();
+        let mut namespace = Namespace::new(&logger).get_pid();
+        namespace.path = keeper.path();
+        sandbox.sandbox_pidns = Some(namespace);
+        sandbox.pidns_keeper = Some(keeper);
+        let (mut container, _root) = create_linuxcontainer();
+        // Fail before destroy attempts any cgroup or filesystem cleanup.
+        container.config.spec.as_mut().unwrap().set_root(None);
+        sandbox.containers.insert(container.id.clone(), container);
+
+        let error = sandbox.destroy().await.unwrap_err();
+        assert!(error.to_string().contains("oci.root is none"));
+        assert!(sandbox.pidns_keeper.is_none());
+        assert!(sandbox.sandbox_pidns.is_none());
+        assert!(matches!(
+            nix::sys::wait::waitpid(pid, None).unwrap(),
+            nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGKILL, _)
+        ));
     }
 
     #[tokio::test]

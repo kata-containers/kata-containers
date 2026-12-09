@@ -9,7 +9,13 @@ extern crate slog;
 
 logging::logger_with_subsystem!(sl, "virt-container");
 
+/// Exit status returned when containerd/shim is unable to determine
+/// the actual exit status of a process. This matches containerd's
+/// UnknownExitStatus constant.
+pub(crate) const UNKNOWN_EXIT_STATUS: i32 = 255;
+
 mod container_manager;
+mod envd;
 pub mod factory;
 pub mod health_check;
 pub mod oom;
@@ -25,48 +31,36 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use common::{message::Message, types::SandboxConfig, RuntimeHandler, RuntimeInstance};
 use hypervisor::Hypervisor;
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(has_firecracker)]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
+#[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
+#[cfg(feature = "remote")]
 use hypervisor::{remote::Remote, HYPERVISOR_REMOTE};
-#[cfg(all(
-    feature = "dragonball",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_dragonball)]
 use kata_types::config::DragonballConfig;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(has_firecracker)]
 use kata_types::config::FirecrackerConfig;
+#[cfg(feature = "qemu")]
+use kata_types::config::QemuConfig;
+#[cfg(feature = "remote")]
 use kata_types::config::RemoteConfig;
-use kata_types::config::{hypervisor::register_hypervisor_plugin, QemuConfig, TomlConfig};
+use kata_types::config::{hypervisor::register_hypervisor_plugin, TomlConfig};
 
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use hypervisor::ch::CloudHypervisor;
-#[cfg(all(
-    feature = "cloud-hypervisor",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_cloud_hypervisor)]
 use kata_types::config::{hypervisor::HYPERVISOR_NAME_CH, CloudHypervisorConfig};
 
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(has_openvmm)]
 use kata_types::config::OpenVmmConfig;
 
-use crate::factory::{check_template_vm_config, template_device_state_path};
+use crate::factory::{matching_template_path, template_device_state_path};
+use persist::sandbox_persist::Persist;
 use resource::cpu_mem::initial_size::InitialSizeManager;
 use resource::ResourceManager;
 use sandbox::VIRTCONTAINER;
@@ -85,40 +79,37 @@ impl RuntimeHandler for VirtContainer {
         logging::register_subsystem_logger("runtimes", "virt-container");
 
         // register
-        #[cfg(all(
-            feature = "dragonball",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_dragonball)]
         {
             let dragonball_config = Arc::new(DragonballConfig::new());
             register_hypervisor_plugin("dragonball", dragonball_config);
         }
 
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(has_firecracker)]
         {
             let firecracker_config = Arc::new(FirecrackerConfig::new());
             register_hypervisor_plugin("firecracker", firecracker_config);
         }
 
-        let qemu_config = Arc::new(QemuConfig::new());
-        register_hypervisor_plugin("qemu", qemu_config);
+        #[cfg(feature = "qemu")]
+        {
+            let qemu_config = Arc::new(QemuConfig::new());
+            register_hypervisor_plugin("qemu", qemu_config);
+        }
 
-        #[cfg(all(
-            feature = "cloud-hypervisor",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_cloud_hypervisor)]
         {
             let ch_config = Arc::new(CloudHypervisorConfig::new());
             register_hypervisor_plugin(HYPERVISOR_NAME_CH, ch_config);
         }
 
-        let remote_config = Arc::new(RemoteConfig::new());
-        register_hypervisor_plugin("remote", remote_config);
+        #[cfg(feature = "remote")]
+        {
+            let remote_config = Arc::new(RemoteConfig::new());
+            register_hypervisor_plugin("remote", remote_config);
+        }
 
-        #[cfg(all(
-            feature = "openvmm",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_openvmm)]
         {
             let openvmm_config = Arc::new(OpenVmmConfig::new());
             register_hypervisor_plugin(HYPERVISOR_NAME_OPENVMM, openvmm_config);
@@ -135,7 +126,7 @@ impl RuntimeHandler for VirtContainer {
         Arc::new(VirtContainer {})
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn new_instance(
         &self,
         sid: &str,
@@ -145,15 +136,21 @@ impl RuntimeHandler for VirtContainer {
         sandbox_config: SandboxConfig,
     ) -> Result<RuntimeInstance> {
         let mut factory = config.get_factory();
-        if factory.enable_template {
-            if let Err(e) = check_template_vm_config(&config) {
-                info!(sl!(), "cannot use VM template, booting normally: {:#}", e);
-                factory.enable_template = false;
+        let template_path = if factory.enable_template {
+            match matching_template_path(&config) {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    info!(sl!(), "cannot use VM template, booting normally: {:#}", e);
+                    factory.enable_template = false;
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
 
-        let (hypervisor, agent) = if factory.enable_template {
-            build_vm_from_template(&config)
+        let (hypervisor, agent) = if let Some(path) = template_path {
+            build_vm_from_template(&config, &path)
                 .await
                 .context("build vm from template")?
         } else {
@@ -170,11 +167,21 @@ impl RuntimeHandler for VirtContainer {
                 hypervisor.clone(),
                 config,
                 init_size_manager,
+                true,
+                sandbox_config.cgroup_parent.as_deref(),
             )
             .await?,
         );
         let pid = std::process::id();
 
+        let sandbox_annotations = sandbox_config.annotations.clone();
+        let mut sandbox_files = Vec::new();
+        if !sandbox_config.dns.is_empty() {
+            sandbox_files.push("resolv.conf");
+        }
+        if !sandbox_config.hostname.is_empty() {
+            sandbox_files.push("hostname");
+        }
         let sandbox = sandbox::VirtSandbox::new(
             sid,
             msg_sender,
@@ -186,6 +193,12 @@ impl RuntimeHandler for VirtContainer {
         )
         .await
         .context("new virt sandbox")?;
+        // The rootless VMM user, the created netns and the cgroups exist from
+        // here on, and only the state tells recovery about them.
+        sandbox
+            .save()
+            .await
+            .context("save the initial sandbox state")?;
         let container_manager = container_manager::VirtContainerManager::new(
             sid,
             pid,
@@ -193,7 +206,9 @@ impl RuntimeHandler for VirtContainer {
             hypervisor,
             resource_manager,
             sandbox.oom_notifier(),
-        );
+            sandbox_annotations,
+        )
+        .with_sandbox_files(sandbox_files);
         Ok(RuntimeInstance {
             sandbox: Arc::new(sandbox),
             container_manager: Arc::new(container_manager),
@@ -208,13 +223,13 @@ impl RuntimeHandler for VirtContainer {
 
 async fn build_vm_from_template(
     config: &TomlConfig,
+    path: &Path,
 ) -> Result<(Arc<dyn Hypervisor>, Arc<dyn Agent>)> {
     let mut toml_config = config.clone();
     let hypervisor_name = toml_config.runtime.hypervisor_name.clone();
     if let Some(h) = toml_config.hypervisor.get_mut(&hypervisor_name) {
         h.vm_template.boot_to_be_template = false;
         h.vm_template.boot_from_template = true;
-        let path = Path::new(&h.factory.template_path);
         h.vm_template.memory_path = path.join("memory").to_string_lossy().to_string();
         h.vm_template.device_state_path = template_device_state_path(&hypervisor_name, path)
             .to_string_lossy()
@@ -241,10 +256,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
     // TODO: support other hypervisor
     // issue: https://github.com/kata-containers/kata-containers/issues/4634
     match hypervisor_name.as_str() {
-        #[cfg(all(
-            feature = "dragonball",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_dragonball)]
         HYPERVISOR_DRAGONBALL => {
             let hypervisor = Dragonball::new();
             hypervisor
@@ -257,6 +269,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
             }
             Ok(Arc::new(hypervisor))
         }
+        #[cfg(feature = "qemu")]
         HYPERVISOR_QEMU => {
             let hypervisor = Qemu::new();
             hypervisor
@@ -264,7 +277,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(has_firecracker)]
         HYPERVISOR_FIRECRACKER => {
             let hypervisor = Firecracker::new();
             hypervisor
@@ -272,10 +285,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(all(
-            feature = "cloud-hypervisor",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_cloud_hypervisor)]
         HYPERVISOR_NAME_CH => {
             let hypervisor = CloudHypervisor::new();
             hypervisor
@@ -283,6 +293,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
+        #[cfg(feature = "remote")]
         HYPERVISOR_REMOTE => {
             let hypervisor = Remote::new();
             hypervisor
@@ -290,10 +301,7 @@ async fn new_hypervisor(toml_config: &TomlConfig) -> Result<Arc<dyn Hypervisor>>
                 .await;
             Ok(Arc::new(hypervisor))
         }
-        #[cfg(all(
-            feature = "openvmm",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(has_openvmm)]
         HYPERVISOR_NAME_OPENVMM => {
             let hypervisor = OpenVmm::new();
             hypervisor
@@ -345,6 +353,35 @@ agent_name="kata"
         assert!(res.is_ok());
     }
 
+    #[tokio::test]
+    async fn disabled_hypervisors_are_rejected() {
+        let supported_arch = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        let backends = [
+            ("qemu", cfg!(feature = "qemu")),
+            ("remote", cfg!(feature = "remote")),
+            (
+                "firecracker",
+                supported_arch && cfg!(feature = "firecracker"),
+            ),
+            ("clh", supported_arch && cfg!(feature = "cloud-hypervisor")),
+            ("openvmm", supported_arch && cfg!(feature = "openvmm")),
+            ("dragonball", supported_arch && cfg!(feature = "dragonball")),
+        ];
+
+        for (name, enabled) in backends {
+            if enabled {
+                continue;
+            }
+            let mut config = TomlConfig::default();
+            config.runtime.hypervisor_name = name.into();
+            config.hypervisor.insert(name.into(), Default::default());
+
+            let error = new_hypervisor(&config).await.unwrap_err();
+            assert_eq!(error.to_string(), format!("Unsupported hypervisor {name}"));
+        }
+    }
+
+    #[cfg(feature = "qemu")]
     #[tokio::test]
     async fn test_new_hypervisor() {
         VirtContainer::init().unwrap();

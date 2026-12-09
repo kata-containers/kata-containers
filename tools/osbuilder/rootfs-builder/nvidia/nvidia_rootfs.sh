@@ -161,7 +161,8 @@ nvidia_image_layout() {
 oci_artifact_fetch() {
 	local ref="${1:?oci reference required}"
 	local tag="${2:?tag required}"
-	shift 2
+	local output_dir="${3:?output directory required}"
+	shift 3
 
 	local registry="${ref%%/*}"
 	local repo="${ref#*/}"
@@ -178,7 +179,7 @@ oci_artifact_fetch() {
 			'.layers[] | select(.annotations["org.opencontainers.image.title"] == $f) | .digest' \
 			<<< "${manifest}")
 		[[ -n "${digest}" ]] || die "nvidia: ${file} not found in ${ref}:${tag}"
-		curl -fsSL -H "Authorization: Bearer ${token}" -o "${BUILD_DIR}/${file}" \
+		curl -fsSL -H "Authorization: Bearer ${token}" -o "${output_dir}/${file}" \
 			"https://${registry}/v2/${repo}/blobs/${digest}" \
 			|| die "nvidia: failed to download ${file} (${digest}) from ${ref}:${tag}"
 	done
@@ -188,23 +189,27 @@ oci_artifact_fetch() {
 # NVRC pull request published (url "oci://ghcr.io/nvidia/nvrc/nvrc-pr",
 # version "<head sha>"). That is for testing only:
 # ci/check_nvrc_is_released.sh keeps such a pin from being merged.
-setup_nvidia-nvrc() {
-	local url ver id
+setup_nvidia-nvrc() (
+	local rootfs_dir="${1:?rootfs dir required}"
+	local url ver id nvrc_dir
 	local nvrc=NVRC-${machine_arch}-unknown-linux-musl
 	local files=("${nvrc}.tar.xz" "${nvrc}.tar.xz.sig" "${nvrc}.tar.xz.cert")
 	url=$(get_package_version_from_kata_yaml "externals.nvrc.url")
 	ver=$(get_package_version_from_kata_yaml "externals.nvrc.version")
+	# Stage one already caches the installed binary using the source and version.
+	nvrc_dir=$(mktemp -d "${BUILD_DIR%/}/nvrc.XXXXXX") || return
+	trap 'rm -rf -- "${nvrc_dir}"' EXIT
 
 	# Each source has its own signing workflow, so a pull request artefact can
 	# never pass as a release.
 	if [[ "${url}" == oci://* ]]; then
 		echo "nvidia: using NVRC pull request artefacts ${url}:${ver}, NOT a release"
-		oci_artifact_fetch "${url#oci://}" "${ver}" "${files[@]}"
+		oci_artifact_fetch "${url#oci://}" "${ver}" "${nvrc_dir}" "${files[@]}"
 		id="^https://github.com/NVIDIA/nvrc/.github/workflows/publish-pr-artefacts.yaml@refs/heads/main$"
 	else
 		local file
 		for file in "${files[@]}"; do
-			curl -fsSL -o "${BUILD_DIR}/${file}" "${url}/${ver}/${file}"
+			curl -fsSL -o "${nvrc_dir}/${file}" "${url}/${ver}/${file}" || return
 		done
 		id="^https://github.com/NVIDIA/nvrc/.github/workflows/release.yaml@refs/heads/main$"
 	fi
@@ -214,12 +219,13 @@ setup_nvidia-nvrc() {
 	# Only allow artefacts built by github actions from the NVIDIA/nvrc main branch
 	cosign verify-blob                                 \
 	  --rekor-url https://rekor.sigstore.dev           \
-	  --certificate "${BUILD_DIR}/${nvrc}.tar.xz.cert" \
-	  --signature   "${BUILD_DIR}/${nvrc}.tar.xz.sig"  \
+	  --certificate "${nvrc_dir}/${nvrc}.tar.xz.cert"  \
+	  --signature   "${nvrc_dir}/${nvrc}.tar.xz.sig"   \
 	  --certificate-identity-regexp "${id}"            \
 	  --certificate-oidc-issuer "${oidc}"              \
-	  "${BUILD_DIR}/${nvrc}.tar.xz"
-}
+	  "${nvrc_dir}/${nvrc}.tar.xz" || return
+	tar -xvf "${nvrc_dir}/${nvrc}.tar.xz" -C "${rootfs_dir}/bin/"
+)
 
 # Install the NVIDIA package set into a supplied Ubuntu rootfs using the same
 # CUDA/tools repositories and pins for all NVIDIA image layouts.
@@ -234,11 +240,7 @@ install_nvidia_driver_packages() {
 	chmod +x "${rootfs_dir}/nvidia_chroot.sh"
 
 	if [[ "${install_nvrc}" == "yes" ]]; then
-		local nvrc="NVRC-${machine_arch}-unknown-linux-musl"
-		if [[ ! -e "${BUILD_DIR}/${nvrc}.tar.xz" ]]; then
-			setup_nvidia-nvrc
-		fi
-		tar -xvf "${BUILD_DIR}/${nvrc}.tar.xz" -C "${rootfs_dir}/bin/"
+		setup_nvidia-nvrc "${rootfs_dir}"
 	fi
 
 	install_nvidia_kernel_modules "${rootfs_dir}"
@@ -288,6 +290,7 @@ nvidia_stage_one_fingerprint() {
 		get_package_version_from_kata_yaml "externals.nvidia.ctk.version"
 		get_package_version_from_kata_yaml "externals.nvidia.dcgm.version"
 		get_package_version_from_kata_yaml "externals.nvidia.dcgm.exporter.version"
+		get_package_version_from_kata_yaml "externals.nvrc.url"
 		get_package_version_from_kata_yaml "externals.nvrc.version"
 		get_package_version_from_kata_yaml "assets.image.architecture.${machine_arch}.nvidia-gpu.version"
 		get_package_version_from_kata_yaml "externals.nvidia.cuda.repo.${machine_arch}.url"
@@ -559,7 +562,7 @@ compress_rootfs() {
 	# For some unobvious reason libc has executable bit set
 	# clean this up otherwise the find -executable will not work correctly
 	find . -type f -name "*.so.*" | while IFS= read -r file; do
-		if ! file "${file}" | grep -q ELF; then
+		if ! grep -q ELF < <(file "${file}"); then
 			echo "nvidia: skip stripping file: ${file} ($(file -b "${file}"))"
 			continue
 		fi
@@ -573,7 +576,7 @@ compress_rootfs() {
 			echo "nvidia: skip compressing executable (special permissions): ${file} ($(file -b "${file}"))"
 			continue
 		fi
-		if ! file "${file}" | grep -q ELF; then
+		if ! grep -q ELF < <(file "${file}"); then
 			echo "nvidia: skip compressing executable (not ELF): ${file} ($(file -b "${file}"))"
 			continue
 		fi
@@ -659,15 +662,12 @@ coco_guest_components() {
 	info "nvidia: installing the confidential containers guest components tarball"
 
 	local -r coco_bin_dir="usr/local/bin"
-	local -r etc_dir="etc"
 	local -r pause_dir="pause_bundle"
 
 	mkdir -p "${coco_bin_dir}"
 	cp -a "${stage_one}/${coco_bin_dir}"/attestation-agent-nv  "${coco_bin_dir}/attestation-agent"
 	cp -a "${stage_one}/${coco_bin_dir}"/api-server-rest       "${coco_bin_dir}/."
 	cp -a "${stage_one}/${coco_bin_dir}"/confidential-data-hub "${coco_bin_dir}/."
-
-	cp -a "${stage_one}/${etc_dir}"/ocicrypt_config.json "${etc_dir}/."
 
 	mkdir -p "${pause_dir}/rootfs"
 	cp -a "${stage_one}/${pause_dir}"/config.json  "${pause_dir}/."
@@ -727,6 +727,13 @@ assemble_nvidia_gpu_extension() {
 	extension="$(mktemp -d "${BUILD_DIR}/.nvidia-gpu-extension.XXXX")"
 	mkdir -p "${extension}/bin" "${extension}/sbin" "${extension}/${extlib}" \
 		 "${extension}/usr/share/nvidia" "${extension}/lib/firmware" "${extension}/lib/modules"
+	# nvidia-ctk adds the nvidia-persistenced socket to the CDI spec only when
+	# it exists below <driver-root>/run or <driver-root>/var/run. The daemon's
+	# /var/run/nvidia-persistenced is compiled in and the extension is
+	# read-only, so NVRC binds that directory onto this empty mount point
+	# before it generates the spec. NVRC releases with that bind power off
+	# the VM when this directory is missing.
+	mkdir -p "${extension}/run/nvidia-persistenced"
 
 	if nvidia_stack_has compute; then
 		local lib
@@ -999,7 +1006,7 @@ setup_nvidia_gpu_rootfs_stage_two() {
 	layout="$(nvidia_image_layout)"
 
 	# If devkit flag is set, skip chisseling, use stage_one
-	if echo "${stack}" | grep -q '\<devkit\>'; then
+	if grep -q '\<devkit\>' <<< "${stack}"; then
 		echo "nvidia: devkit mode enabled - skip chisseling"
 
 		tar -C "${stage_two}" -xf "${stage_one}".tar.zst

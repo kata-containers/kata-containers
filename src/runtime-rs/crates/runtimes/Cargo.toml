@@ -14,6 +14,7 @@ tempfile = { workspace = true }
 
 [dependencies]
 anyhow = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 containerd-shim-protos = { workspace = true }
 http-body-util = { workspace = true }
@@ -23,16 +24,19 @@ lazy_static = { workspace = true }
 netns-rs = { workspace = true }
 nix = { workspace = true }
 oci-spec = { workspace = true }
-opentelemetry = { features = [
-  "rt-tokio",
-  "rt-tokio-current-thread",
+opentelemetry = { default-features = false, features = [
   "trace",
-], version = "0.18.0" }
-opentelemetry-jaeger = { features = [
-  "collector_client",
-  "hyper_collector_client",
-  "rt-tokio",
-], version = "0.17.0" }
+], version = "0.32.0" }
+opentelemetry-otlp = { default-features = false, features = [
+  "grpc-tonic",
+  "internal-logs",
+  "tls-ring",
+  "tls-roots",
+  "trace",
+], version = "0.32.0" }
+opentelemetry_sdk = { default-features = false, features = [
+  "trace",
+], version = "0.32.1" }
 procfs = "0.12.0"
 prometheus = { features = ["process"], version = "0.14.0" }
 serde_json = { workspace = true }
@@ -62,11 +66,14 @@ virt_container = { optional = true, workspace = true }
 wasm_container = { optional = true, workspace = true }
 
 [features]
-default = ["virt"]
+default = ["cloud-hypervisor", "firecracker", "qemu", "remote", "virt"]
 linux = ["linux_container"]
 virt = ["virt_container"]
 wasm = ["wasm_container"]
 
 cloud-hypervisor = ["virt_container/cloud-hypervisor"]
 dragonball = ["virt_container/dragonball"]
+firecracker = ["virt_container/firecracker"]
 openvmm = ["virt_container/openvmm"]
+qemu = ["virt_container/qemu"]
+remote = ["virt_container/remote"]
