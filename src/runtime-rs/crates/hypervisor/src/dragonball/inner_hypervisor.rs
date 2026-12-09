@@ -5,16 +5,22 @@
 //
 
 use std::collections::{HashMap, HashSet};
+use std::convert::TryFrom;
 use std::iter::FromIterator;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Ok, Result};
+use dragonball::api::v1::SnapshotMemoryMode;
+use dragonball::snapshot::{BootLayout, BOOT_LAYOUT_FILE};
 use dragonball::ALL_THREADS;
 use kata_types::capabilities::Capabilities;
 
 use super::inner::DragonballInner;
+use crate::device::DeviceType;
 use crate::dragonball::seccomp::get_seccomp_filter;
 use crate::utils::{self, get_hvsock_path, get_jailer_root, get_sandbox_path};
-use crate::{VcpuThreadIds, VmmState};
+use crate::{VcpuThreadIds, VmResourceTopology, VmRestoreOptions, VmSaveResult, VmmState};
 
 impl DragonballInner {
     pub(crate) async fn prepare_vm(
@@ -106,11 +112,129 @@ impl DragonballInner {
                 .save_microvm(
                     template.device_state_path.clone(),
                     template.memory_path.clone(),
+                    SnapshotMemoryMode::PersistentPath,
+                    false,
+                    false,
                 )
-                .context("save microvm")
+                .context("save microvm")?;
+            Ok(())
         }
         #[cfg(not(target_arch = "x86_64"))]
         Err(anyhow!("save_vm is not supported on this architecture"))
+    }
+
+    pub(crate) async fn checkpoint_vm_state_to(
+        &self,
+        state_dir: &Path,
+        _timeout: Option<Duration>,
+    ) -> Result<VmSaveResult> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let resource_topology = self.current_resource_topology()?;
+            let started = Instant::now();
+            let state_partial = state_dir.join("state.partial");
+            let memory_partial = state_dir.join("memory.partial");
+            let state_path = state_dir.join("state");
+            let save_at = Instant::now();
+            let memory = self
+                .vmm_instance
+                .save_microvm(
+                    state_partial.to_string_lossy().to_string(),
+                    memory_partial.to_string_lossy().to_string(),
+                    SnapshotMemoryMode::TransientUnlinked,
+                    // Queue TRANSPORT_RESET only after the vCPUs are paused,
+                    // and carry it in the workload snapshot.
+                    true,
+                    !self.config.vm_template.boot_from_template,
+                )
+                .context("save workload microvm")?;
+            let memory = memory.ok_or_else(|| {
+                anyhow!("transient Dragonball workload save returned no memory file")
+            })?;
+            let save_elapsed = save_at.elapsed();
+            let sync_at = Instant::now();
+            std::fs::File::open(&state_partial)?.sync_all()?;
+            let state_sync_elapsed = sync_at.elapsed();
+            let publish_at = Instant::now();
+            std::fs::rename(&state_partial, &state_path)?;
+            std::fs::File::open(state_dir)?.sync_all()?;
+            debug!(
+                sl!(),
+                "Dragonball checkpoint persistence phases completed";
+                "stage" => "native-artifact-publish",
+                "save_microvm_us" => save_elapsed.as_micros(),
+                "state_sync_us" => state_sync_elapsed.as_micros(),
+                "rename_dir_sync_us" => publish_at.elapsed().as_micros(),
+                "elapsed_us" => started.elapsed().as_micros(),
+            );
+            Ok(VmSaveResult {
+                transient_memory: Some(memory.file),
+                memory_base: memory.base,
+                delta_ranges: memory.delta_ranges,
+                resource_topology: Some(resource_topology),
+            })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Err(anyhow!(
+            "workload checkpoint/restore is not supported on this architecture"
+        ))
+    }
+
+    pub(crate) fn configure_restore(&mut self, restore: Option<VmRestoreOptions>) -> Result<()> {
+        let Some(restore) = restore else {
+            self.restore_path = None;
+            return Ok(());
+        };
+        let VmRestoreOptions {
+            state_path,
+            network_macs,
+            resource_topology,
+        } = restore;
+        info!(
+            sl!(),
+            "configure Dragonball workload restore";
+            "template_enabled" => self.config.vm_template.boot_from_template,
+        );
+        let networks = self
+            .pending_devices
+            .iter()
+            .filter(|device| matches!(device, DeviceType::Network(_)))
+            .count();
+        if networks != network_macs.len() {
+            return Err(anyhow!(
+                "restored network inventory has {} devices, checkpoint has {}",
+                networks,
+                network_macs.len()
+            ));
+        }
+        if !self.config.vm_template.boot_from_template {
+            let data = std::fs::read(state_path.join(BOOT_LAYOUT_FILE))
+                .context("read Dragonball workload boot layout")?;
+            let layout: BootLayout =
+                serde_json::from_slice(&data).context("decode Dragonball workload boot layout")?;
+            if layout.vcpus == 0
+                || layout.vcpus > layout.max_vcpus
+                || u32::from(layout.vcpus) != resource_topology.vcpus
+                || layout.memory_mb == 0
+                || layout.memory_mb != resource_topology.memory_mb
+            {
+                return Err(anyhow!(
+                    "Dragonball boot layout disagrees with checkpoint topology"
+                ));
+            }
+            let host_memory_mb = nix::sys::sysinfo::sysinfo()?.ram_total() / (1024 * 1024);
+            if u64::from(layout.memory_mb) > host_memory_mb {
+                return Err(anyhow!(
+                    "Dragonball checkpoint requires {} MiB, target host has {host_memory_mb} MiB",
+                    layout.memory_mb
+                ));
+            }
+            self.config.cpu_info.default_vcpus = f32::from(layout.vcpus);
+            self.config.cpu_info.default_maxvcpus = u32::from(layout.max_vcpus);
+            self.config.memory_info.default_memory = layout.memory_mb;
+        }
+        self.restore_path = Some(state_path);
+        Ok(())
     }
 
     pub(crate) async fn get_agent_socket(&self) -> Result<String> {
@@ -150,6 +274,19 @@ impl DragonballInner {
         }
         info!(sl!(), "get thread ids {:?}", vcpu_thread_ids);
         Ok(vcpu_thread_ids)
+    }
+
+    pub(crate) fn current_resource_topology(&self) -> Result<VmResourceTopology> {
+        let vcpus = u32::try_from(self.vmm_instance.get_vcpu_tids().len())
+            .context("too many vCPUs in checkpoint topology")?;
+        let memory_mb = self
+            .config
+            .memory_info
+            .default_memory
+            .checked_add(self.mem_hotplug_size_mb)
+            .context("checkpoint memory topology overflow")?;
+
+        Ok(VmResourceTopology { vcpus, memory_mb })
     }
 
     pub(crate) async fn cleanup(&self) -> Result<()> {
@@ -194,5 +331,111 @@ impl DragonballInner {
 
     pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
         Ok(self.capabilities.clone())
+    }
+}
+
+#[cfg(test)]
+mod restore_network_tests {
+    use super::*;
+    use crate::{Address, NetworkConfig, NetworkDevice, VIRTIO_BLOCK_MMIO};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn restore_boot_layout_overrides_target_defaults() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut inner = DragonballInner::new(sender);
+        inner.config.cpu_info.default_vcpus = 4.0;
+        inner.config.cpu_info.default_maxvcpus = 8;
+        inner.config.memory_info.default_memory = 2048;
+        inner.config.memory_info.default_maxmemory = 768;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let layout = state_dir.path().join(BOOT_LAYOUT_FILE);
+        let options = || VmRestoreOptions {
+            state_path: state_dir.path().to_path_buf(),
+            network_macs: vec![],
+            resource_topology: VmResourceTopology {
+                vcpus: 2,
+                memory_mb: 1024,
+            },
+        };
+
+        assert!(inner.configure_restore(Some(options())).is_err());
+        assert!(inner.restore_path.is_none());
+        assert_eq!(inner.config.memory_info.default_memory, 2048);
+
+        std::fs::write(&layout, br#"{"vcpus":2,"max_vcpus":4,"memory_mb":512}"#).unwrap();
+        assert!(inner.configure_restore(Some(options())).is_err());
+        assert_eq!(inner.config.cpu_info.default_maxvcpus, 8);
+
+        std::fs::write(&layout, br#"{"vcpus":2,"max_vcpus":4,"memory_mb":1024}"#).unwrap();
+        inner.configure_restore(Some(options())).unwrap();
+        assert_eq!(inner.config.cpu_info.default_vcpus, 2.0);
+        assert_eq!(inner.config.cpu_info.default_maxvcpus, 4);
+        assert_eq!(inner.config.memory_info.default_memory, 1024);
+        assert_eq!(inner.config.memory_info.default_maxmemory, 768);
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_registered_network_mac() {
+        for (devices, expected) in [(0, 0), (1, 1), (0, 1), (1, 0), (2, 1)] {
+            let (sender, _receiver) = mpsc::channel(1);
+            let mut inner = DragonballInner::new(sender);
+            inner.config.vm_template.boot_from_template = true;
+            inner.config.shared_fs.shared_fs = None;
+            inner.config.blockdev_info.block_device_driver = VIRTIO_BLOCK_MMIO.into();
+            inner.config.boot_info.vm_rootfs_driver = VIRTIO_BLOCK_MMIO.into();
+            inner.config.network_info.disable_vhost_net = true;
+            inner.config.machine_info.entropy_source.clear();
+            inner.config.device_info.reclaim_guest_freed_memory = false;
+            let mac = [2, 0, 0, 0, 0, 1];
+            for index in 0..devices {
+                inner
+                    .add_device(DeviceType::Network(NetworkDevice {
+                        device_id: format!("net-{index}"),
+                        config: NetworkConfig {
+                            host_dev_name: format!("tap-{index}"),
+                            guest_mac: Some(Address(mac)),
+                            ..Default::default()
+                        },
+                    }))
+                    .await
+                    .unwrap();
+            }
+            let state_dir = tempfile::tempdir().unwrap();
+            let state_path = state_dir.path().to_path_buf();
+            let result = inner.configure_restore(Some(VmRestoreOptions {
+                state_path: state_path.clone(),
+                network_macs: vec![mac; expected],
+                resource_topology: VmResourceTopology {
+                    vcpus: 1,
+                    memory_mb: 512,
+                },
+            }));
+            if devices == expected {
+                result.unwrap();
+                assert_eq!(inner.restore_path, Some(state_path));
+                inner.config.shared_fs.shared_fs = Some("virtio-fs".into());
+                inner.configure_restore(None).unwrap();
+                assert!(inner.restore_path.is_none());
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restored network inventory"));
+                assert!(inner.restore_path.is_none());
+            }
+            for device in &inner.pending_devices {
+                let DeviceType::Network(network) = device else {
+                    panic!("expected network device");
+                };
+                assert_eq!(network.config.guest_mac.as_ref().unwrap().0, mac);
+                let backend = crate::dragonball::build_dragonball_network_config(
+                    &inner.config,
+                    &network.config,
+                );
+                assert_eq!(backend.guest_mac.unwrap().get_bytes(), &mac);
+            }
+        }
     }
 }

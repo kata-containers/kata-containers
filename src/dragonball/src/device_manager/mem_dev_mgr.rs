@@ -151,6 +151,11 @@ pub struct MemDeviceMgr {
 }
 
 impl MemDeviceMgr {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn has_devices(&self) -> bool {
+        !self.info_list.is_empty()
+    }
+
     /// Inserts `mem_cfg` in the virtio-mem device configuration list.
     /// If an entry with the same id already exists, it will attempt to update
     /// the existing entry.

@@ -16,6 +16,7 @@ use tracing::instrument;
 
 use crate::error::{Result, StartMicroVmError, StopMicrovmError};
 use crate::event_manager::EventManager;
+use crate::snapshot::memory::MemoryRange;
 use crate::tracer::{DragonballTracer, TraceError, TraceInfo};
 use crate::vm::{CpuTopology, KernelConfigInfo, VmConfigInfo};
 use crate::vmm::Vmm;
@@ -173,6 +174,17 @@ pub enum VmmActionError {
     RemoveHostDevice(#[source] VcpuManagerError),
 }
 
+/// Selects the lifetime of snapshot memory storage.
+/// The returned SnapshotMemory::delta_ranges determines whether transient
+/// storage contains full memory or a delta.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotMemoryMode {
+    /// Preserve the named memory file and close it before resuming the VM.
+    PersistentPath,
+    /// Create a memfd and return its owned handle without closing it.
+    TransientUnlinked,
+}
+
 /// This enum represents the public interface of the VMM. Each action contains various
 /// bits of information (ids, paths, etc.).
 #[derive(Clone, Debug, PartialEq)]
@@ -210,8 +222,13 @@ pub enum VmmAction {
         state_path: String,
         /// Path of the guest memory file to write.
         mem_path: String,
+        /// Whether memory remains path-backed or is returned as an unlinked
+        /// owned file for post-resume processing.
+        memory_mode: SnapshotMemoryMode,
         /// Whether the saved guest must acknowledge a vsock transport reset.
         reset_vsock_transport: bool,
+        /// Save the native boot layout for a workload restore.
+        save_boot_layout: bool,
     },
 
     /// Launch the microVM by restoring it from a snapshot instead of cold
@@ -339,12 +356,31 @@ pub enum VmmAction {
     RemoveHostDevice(String),
 }
 
+/// Guest-memory staging data and the backing from which its delta was captured.
+///
+/// Full memory has neither a base nor delta ranges and can be restored alone.
+/// A delta has both: apply exactly the listed ranges over the base, including
+/// zero bytes. An empty range list inherits the entire base. A delta file
+/// cannot be passed directly to the full-memory restore path.
+#[derive(Debug)]
+pub struct SnapshotMemory {
+    /// Unlinked staging file containing full memory or exact delta ranges.
+    pub file: File,
+    /// The actual restored mapping's backing; present exactly when delta_ranges is Some.
+    pub base: Option<Arc<File>>,
+    /// None for full memory; Some (possibly empty) for a delta with a base.
+    /// Ranges include pages overwritten with zeros; file holes do not identify them.
+    pub delta_ranges: Option<Vec<MemoryRange>>,
+}
+
 /// The enum represents the response sent by the VMM in case of success. The response is either
 /// empty, when no data needs to be sent, or an internal VMM structure.
 #[derive(Debug)]
 pub enum VmmData {
     /// No data is sent on the channel.
     Empty,
+    /// Unlinked guest-memory staging file owned by the response receiver.
+    SnapshotMemoryFile(SnapshotMemory),
     /// The microVM configuration represented by `VmConfigInfo`.
     MachineConfiguration(Box<VmConfigInfo>),
     /// Prometheus Metrics represented by String.
@@ -416,8 +452,17 @@ impl VmmService {
             VmmAction::SaveMicrovm {
                 state_path,
                 mem_path,
+                memory_mode,
                 reset_vsock_transport,
-            } => self.save_microvm(vmm, state_path, mem_path, reset_vsock_transport),
+                save_boot_layout,
+            } => self.save_microvm(
+                vmm,
+                state_path,
+                mem_path,
+                memory_mode,
+                reset_vsock_transport,
+                save_boot_layout,
+            ),
             #[cfg(target_arch = "x86_64")]
             VmmAction::StartMicroVmFromSnapshot {
                 state_path,
@@ -633,16 +678,71 @@ impl VmmService {
         vmm: &mut Vmm,
         state_path: String,
         mem_path: String,
+        memory_mode: SnapshotMemoryMode,
         reset_vsock_transport: bool,
+        save_boot_layout: bool,
     ) -> VmmRequestResult {
+        use crate::snapshot::{BootLayout, SnapshotError, BOOT_LAYOUT_FILE};
+        use std::convert::TryFrom;
+
         let vm = vmm.get_vm_mut().ok_or(VmmActionError::InvalidVMID)?;
-        vm.save_microvm(
-            std::path::Path::new(&state_path),
-            std::path::Path::new(&mem_path),
-            reset_vsock_transport,
-        )
-        .map(|_| VmmData::Empty)
-        .map_err(VmmActionError::SaveMicrovm)
+        let state_path = std::path::Path::new(&state_path);
+        let mut save = || {
+            let layout = if save_boot_layout {
+                #[cfg(feature = "virtio-mem")]
+                if vm.device_manager().mem_manager.has_devices() {
+                    return Err(SnapshotError::InvalidState(
+                        "workload snapshots do not support virtio-mem".into(),
+                    ));
+                }
+                #[cfg(feature = "virtio-balloon")]
+                if vm.device_manager().balloon_manager.has_devices() {
+                    return Err(SnapshotError::InvalidState(
+                        "workload snapshots do not support virtio-balloon".into(),
+                    ));
+                }
+                let boot = &self.machine_config;
+                let live = vm.vm_config();
+                let cpu = &boot.cpu_topology;
+                if live.vcpu_count != boot.vcpu_count
+                    || boot.vcpu_count == 0
+                    || boot.vcpu_count > boot.max_vcpu_count
+                    || cpu.threads_per_core != 1
+                    || cpu.dies_per_socket != 1
+                    || cpu.sockets != 1
+                    || cpu.cores_per_die != boot.max_vcpu_count
+                    || live.mem_size_mib != boot.mem_size_mib
+                {
+                    return Err(SnapshotError::InvalidState(
+                        "workload snapshot cannot reconstruct the running VM boot layout".into(),
+                    ));
+                }
+                Some(BootLayout {
+                    vcpus: boot.vcpu_count,
+                    max_vcpus: boot.max_vcpu_count,
+                    memory_mb: u32::try_from(boot.mem_size_mib).map_err(|_| {
+                        SnapshotError::InvalidState("workload snapshot memory size overflow".into())
+                    })?,
+                })
+            } else {
+                None
+            };
+            let memory = vm.save_microvm(
+                state_path,
+                std::path::Path::new(&mem_path),
+                memory_mode,
+                reset_vsock_transport,
+            )?;
+            if let Some(layout) = layout {
+                let file = std::fs::File::create(state_path.with_file_name(BOOT_LAYOUT_FILE))?;
+                serde_json::to_writer(&file, &layout).map_err(std::io::Error::other)?;
+            }
+            Ok(match memory {
+                Some(file) => VmmData::SnapshotMemoryFile(file),
+                None => VmmData::Empty,
+            })
+        };
+        save().map_err(VmmActionError::SaveMicrovm)
     }
 
     #[cfg(target_arch = "x86_64")]

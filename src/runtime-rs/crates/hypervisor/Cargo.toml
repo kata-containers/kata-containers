@@ -43,6 +43,7 @@ ttrpc = { features = ["async"], workspace = true }
 virtio-bindings = { workspace = true }
 vmm-sys-util = "0.15.0"
 # Local dependencies
+dbs-snapshot = { workspace = true }
 kata-sys-util = { workspace = true }
 kata-types = { workspace = true }
 logging = { workspace = true }
