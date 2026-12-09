@@ -66,6 +66,11 @@ hash, so the system running `genpolicy` needs:
   that use them.
 - `veritysetup` from `cryptsetup`.
 
+`mkfs.erofs` must run as root, as containerd runs it: since erofs-utils 1.9, it
+gives the root directory of a layer whose tar has no `./` entry the uid and gid
+of its caller, so running it as another user changes those layers' root hashes.
+Running `genpolicy` as root does this.
+
 The nodes' containerd must present image layers the way `genpolicy` models them:
 
 - EROFS differ: `mkfs_options = ["-T0", "--mkfs-time", "--sort=none"]`,
