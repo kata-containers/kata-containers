@@ -21,7 +21,10 @@ ln -s ../bin/kata-agent "${rootfs}/usr/sbin/init"
 # Incompressible, so that the erofs image size follows the payload size.
 head -c $((95 * 1024 * 1024 + 300 * 1024)) /dev/urandom > "${rootfs}/payload"
 
+# Not inherited from the image build this may run before.
 export AGENT_INIT=yes MEASURED_ROOTFS=yes BUILD_VARIANT=test
+export SELINUX=no SKIP_DAX_HEADER=no SKIP_ROOTFS_CHECK=no
+unset USE_DOCKER USE_PODMAN
 image="${work}/image.img"
 bash "${builder}" -f erofs -o "${image}" "${rootfs}"
 

@@ -158,6 +158,18 @@ build_with_container() {
 		fi
 	fi
 
+	# Check, with the tools of the container, that a measured erofs image
+	# verifies against its root hash file, before building one.
+	# The builder arguments are passed separately, so that the command text
+	# holds no file names.
+	local -a build_args=("/osbuilder/${script_name}" -o "/image/${image_name}" /rootfs)
+	# shellcheck disable=SC2016
+	local build_command='bash "$@"'
+	if [[ "${MEASURED_ROOTFS}" == "yes" && "${fs_type}" == "erofs" ]]; then
+		# shellcheck disable=SC2016
+		build_command='bash /osbuilder/tests/measured_erofs.sh && bash "$@"'
+	fi
+
 	#Make sure we use a compatible runtime to build rootfs
 	# In case Clear Containers Runtime is installed we dont want to hit issue:
 	#https://github.com/clearcontainers/runtime/issues/828
@@ -190,7 +202,7 @@ build_with_container() {
 		   ${selinuxfs} \
 		   ${shared_files} \
 		   "${container_image_name}" \
-		   bash "/osbuilder/${script_name}" -o "/image/${image_name}" /rootfs
+		   bash -c "${build_command}" bash "${build_args[@]}"
 }
 
 check_rootfs() {
