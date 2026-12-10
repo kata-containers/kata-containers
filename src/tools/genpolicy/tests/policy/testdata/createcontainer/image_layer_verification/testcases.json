@@ -572,6 +572,123 @@
           "value": "X-kata.dmverity.no-superblock=true"
         }
       ]
+    },
+    {
+      "description": "all declared layers on a virtio-scsi disk",
+      "allowed": true,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/1/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/2/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/2/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/3/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/3/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/4/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/4/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/5/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/5/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/6/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/6/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/7/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/7/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/8/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/8/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/9/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/9/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/10/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/10/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/11/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/11/source",
+          "value": "0:3"
+        }
+      ]
     }
   ]
 }
