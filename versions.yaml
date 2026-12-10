@@ -221,6 +221,13 @@ assets:
     url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/"
     version: "v6.18.62"
 
+  kernel-pvm-experimental:
+    description: "Linux kernel with PVM guest support"
+    url: "https://github.com/virt-pvm/linux.git"
+    version: "v6.18.62"
+    # From the pvm-guest-6.18-for-kata branch.
+    ref: "6ab477cb008c22f82a833246c404b3d5be1cde36"
+
 externals:
   description: "Third-party projects used by the system"
 

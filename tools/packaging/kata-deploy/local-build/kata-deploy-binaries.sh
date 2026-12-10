@@ -144,6 +144,7 @@ options:
 	kernel-dragonball-experimental
 	kernel-experimental
 	kernel-nvidia-gpu
+	kernel-pvm-experimental
 	nydus
 	pause-image
 	ovmf
@@ -1305,6 +1306,10 @@ install_cached_kernel_tarball_component() {
 	latest_artefact="${kernel_version}-${kernel_kata_config_version}-$(get_last_modification "$(dirname "${kernel_builder}")")"
 	latest_builder_image="$(get_kernel_image_name)"
 
+	if [[ -n "${kernel_ref}" ]]; then
+		latest_artefact+="-${kernel_ref}"
+	fi
+
 	# The nvidia kernel tarball ships the out-of-tree driver modules, so
 	# the driver (version and source) must key its cache too - otherwise a
 	# driver bump serves modules built from the previous driver.
@@ -1424,6 +1429,16 @@ install_kernel_dragonball_experimental() {
 		"assets.kernel-dragonball-experimental" \
 		"kernel-dragonball-experimental" \
 		"-e -t dragonball"
+}
+
+install_kernel_pvm_experimental() {
+	local kernel_name="$1"
+
+	[[ "${ARCH}" == "x86_64" ]] || die "${kernel_name} only supports x86_64"
+	install_kernel_helper \
+		"assets.kernel-pvm-experimental" \
+		"${kernel_name}" \
+		"-b ${kernel_name#kernel-}"
 }
 
 install_kernel_nvidia_gpu_dragonball_experimental() {
@@ -2134,6 +2149,8 @@ handle_build() {
 	kernel-debug) install_kernel_debug ;;
 
 	kernel-dragonball-experimental) install_kernel_dragonball_experimental ;;
+
+	kernel-pvm-experimental) install_kernel_pvm_experimental "${build_target}" ;;
 
 	kernel-nvidia-gpu-dragonball-experimental) install_kernel_nvidia_gpu_dragonball_experimental ;;
 
