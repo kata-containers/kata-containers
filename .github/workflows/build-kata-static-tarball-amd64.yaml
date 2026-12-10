@@ -54,6 +54,7 @@ jobs:
           - kernel
           - kernel-debug
           - kernel-dragonball-experimental
+          - kernel-dragonball-pvm-experimental
           - kernel-nvidia-gpu
           - kernel-pvm-experimental
           - nydus
@@ -71,6 +72,8 @@ jobs:
         stage:
           - ${{ inputs.stage }}
         exclude:
+          - asset: kernel-dragonball-pvm-experimental
+            stage: release
           - asset: kernel-pvm-experimental
             stage: release
     concurrency:
