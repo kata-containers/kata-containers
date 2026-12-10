@@ -14,7 +14,11 @@ import (
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
 	"github.com/containerd/containerd/api/types/task"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/typeurl/v2"
+	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
 	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
+	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/compatoci"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/vcmock"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -430,5 +434,662 @@ func TestDeleteDoesNotActOnReplacedContainer(t *testing.T) {
 	defer s.mu.Unlock()
 	if s.containers[old.id] != replacement {
 		t.Fatal("Delete removed the replacement container")
+	}
+}
+
+func TestCreateDoesNotRaceContainerTeardown(t *testing.T) {
+	teardownStarted := make(chan struct{})
+	releaseTeardown := make(chan struct{})
+	createEntered := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case <-releaseTeardown:
+		default:
+			close(releaseTeardown)
+		}
+	}()
+
+	// Simulate virtcontainers.Sandbox.containers: StopContainer -> Sandbox.Save
+	// iterates the map while CreateContainer -> addContainer writes to it.
+	sandboxContainers := map[string]struct{}{
+		"init-container": {},
+	}
+
+	sandbox := &vcmock.Sandbox{
+		MockID: testSandboxID,
+		WaitProcessFunc: func(containerID, processID string) (int32, error) {
+			return 0, nil
+		},
+		StopContainerFunc: func(contID string, force bool) (vc.VCContainer, error) {
+			close(teardownStarted)
+			<-releaseTeardown
+			for range sandboxContainers {
+			}
+			return &vcmock.Container{}, nil
+		},
+		CreateContainerFunc: func(conf vc.ContainerConfig) (vc.VCContainer, error) {
+			select {
+			case createEntered <- struct{}{}:
+			default:
+			}
+			sandboxContainers[conf.ID] = struct{}{}
+			return &vcmock.Container{}, nil
+		},
+	}
+
+	tmpdir, bundlePath, ociConfigFile := ktu.SetupOCIConfigFile(t)
+	runtimeConfig, err := newTestRuntimeConfig(tmpdir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec, err := compatoci.ParseConfigJSON(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Annotations = map[string]string{
+		testContainerTypeAnnotation: testContainerTypeContainer,
+		testSandboxIDAnnotation:     testSandboxID,
+	}
+	if err := ktu.WriteOCIConfigFile(spec, ociConfigFile); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := newTestService(testSandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.cancel()
+	s.sandbox = sandbox
+	s.config = &runtimeConfig
+
+	exitIOch := make(chan struct{})
+	close(exitIOch)
+	initCont := &container{
+		id:       "init-container",
+		cType:    vc.PodContainer,
+		spec:     &specs.Spec{},
+		status:   task.Status_RUNNING,
+		exitIOch: exitIOch,
+		exitCh:   make(chan uint32, 1),
+	}
+	s.containers[initCont.id] = initCont
+
+	waitDone := make(chan error, 1)
+	go func() {
+		_, err := wait(context.Background(), s, initCont, "")
+		waitDone <- err
+	}()
+
+	select {
+	case <-teardownStarted:
+	case <-time.After(time.Second):
+		t.Fatal("init container teardown did not start")
+	}
+
+	// While wait() is tearing down the exited init container via
+	// s.sandbox.StopContainer, containerd creates the next container in the
+	// same pod sandbox. Create must not enter the non-thread-safe
+	// virtcontainers.Sandbox concurrently with StopContainer.
+	createStarted := make(chan struct{})
+	createDone := make(chan error, 1)
+	go func() {
+		close(createStarted)
+		ctx := namespaces.WithNamespace(context.Background(), "UnitTest")
+		_, err := s.Create(ctx, &taskAPI.CreateTaskRequest{
+			ID:       testContainerID,
+			Bundle:   bundlePath,
+			Terminal: true,
+		})
+		createDone <- err
+	}()
+	<-createStarted
+
+	select {
+	case <-createEntered:
+		close(releaseTeardown)
+		<-waitDone
+		<-createDone
+		t.Fatal("CreateContainer ran concurrently with StopContainer during container teardown")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(releaseTeardown)
+
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not finish after teardown was released")
+	}
+
+	select {
+	case err := <-createDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Create did not finish after teardown was released")
+	}
+}
+
+func TestCreateTimeoutHoldsTeardownLockUntilWorkerCompletes(t *testing.T) {
+	createStarted := make(chan struct{})
+	releaseCreate := make(chan struct{})
+	stopEntered := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case <-releaseCreate:
+		default:
+			close(releaseCreate)
+		}
+	}()
+
+	sandboxContainers := map[string]struct{}{
+		"init-container": {},
+	}
+
+	sandbox := &vcmock.Sandbox{
+		MockID: testSandboxID,
+		WaitProcessFunc: func(containerID, processID string) (int32, error) {
+			return 0, nil
+		},
+		CreateContainerFunc: func(conf vc.ContainerConfig) (vc.VCContainer, error) {
+			close(createStarted)
+			<-releaseCreate
+			sandboxContainers[conf.ID] = struct{}{}
+			return &vcmock.Container{}, nil
+		},
+		StopContainerFunc: func(contID string, force bool) (vc.VCContainer, error) {
+			select {
+			case stopEntered <- struct{}{}:
+			default:
+			}
+			for range sandboxContainers {
+			}
+			return &vcmock.Container{}, nil
+		},
+	}
+
+	tmpdir, bundlePath, ociConfigFile := ktu.SetupOCIConfigFile(t)
+	runtimeConfig, err := newTestRuntimeConfig(tmpdir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec, err := compatoci.ParseConfigJSON(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Annotations = map[string]string{
+		testContainerTypeAnnotation: testContainerTypeContainer,
+		testSandboxIDAnnotation:     testSandboxID,
+	}
+	if err := ktu.WriteOCIConfigFile(spec, ociConfigFile); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := newTestService(testSandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.cancel()
+	s.sandbox = sandbox
+	s.config = &runtimeConfig
+
+	exitIOch := make(chan struct{})
+	close(exitIOch)
+	initCont := &container{
+		id:       "init-container",
+		cType:    vc.PodContainer,
+		spec:     &specs.Spec{},
+		status:   task.Status_RUNNING,
+		exitIOch: exitIOch,
+		exitCh:   make(chan uint32, 1),
+	}
+	s.containers[initCont.id] = initCont
+
+	createCtx, cancelCreate := context.WithCancel(namespaces.WithNamespace(context.Background(), "UnitTest"))
+	defer cancelCreate()
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, err := s.Create(createCtx, &taskAPI.CreateTaskRequest{
+			ID:       testContainerID,
+			Bundle:   bundlePath,
+			Terminal: true,
+		})
+		createDone <- err
+	}()
+
+	select {
+	case <-createStarted:
+	case <-time.After(time.Second):
+		t.Fatal("create worker did not enter CreateContainer")
+	}
+
+	// Cancel the caller's request context while create() is still running.
+	cancelCreate()
+
+	select {
+	case err := <-createDone:
+		if err == nil {
+			t.Fatal("expected Create to return a timeout error after context cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Create did not return after context cancellation")
+	}
+
+	// s.mu must be released on timeout so management RPCs and sibling exit
+	// publication stay responsive while the worker is still running.
+	connectDone := make(chan error, 1)
+	go func() {
+		_, err := s.Connect(context.Background(), &taskAPI.ConnectRequest{ID: initCont.id})
+		connectDone <- err
+	}()
+	select {
+	case err := <-connectDone:
+		if err != nil {
+			t.Fatalf("Connect failed after Create timeout: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("s.mu remained locked after Create timeout")
+	}
+
+	// teardownMu must remain held independently of s.mu until the create worker
+	// completes.
+	if s.teardownMu.TryLock() {
+		s.teardownMu.Unlock()
+		t.Fatal("teardownMu was released before create worker completed")
+	}
+
+	// A sibling container exiting now must be able to publish its exit status
+	// under s.mu, but must still wait on teardownMu for the in-flight create
+	// worker to finish before calling StopContainer.
+	waitDone := make(chan error, 1)
+	go func() {
+		_, err := wait(context.Background(), s, initCont, "")
+		waitDone <- err
+	}()
+
+	select {
+	case <-initCont.exitCh:
+	case <-time.After(time.Second):
+		t.Fatal("sibling wait() did not publish exit status after Create timeout")
+	}
+
+	select {
+	case <-stopEntered:
+		close(releaseCreate)
+		<-waitDone
+		t.Fatal("StopContainer ran concurrently with in-flight create worker after Create timeout")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(releaseCreate)
+
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not finish after create worker completed")
+	}
+
+	select {
+	case <-stopEntered:
+	default:
+		t.Fatal("StopContainer never ran after create worker completed")
+	}
+}
+
+func TestCreateCanceledWhileWaitingForContainerTeardown(t *testing.T) {
+	teardownStarted := make(chan struct{})
+	releaseTeardown := make(chan struct{})
+	createEntered := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case <-releaseTeardown:
+		default:
+			close(releaseTeardown)
+		}
+	}()
+
+	sandbox := &vcmock.Sandbox{
+		MockID: testSandboxID,
+		WaitProcessFunc: func(containerID, processID string) (int32, error) {
+			return 0, nil
+		},
+		StopContainerFunc: func(contID string, force bool) (vc.VCContainer, error) {
+			close(teardownStarted)
+			<-releaseTeardown
+			return &vcmock.Container{}, nil
+		},
+		CreateContainerFunc: func(conf vc.ContainerConfig) (vc.VCContainer, error) {
+			select {
+			case createEntered <- struct{}{}:
+			default:
+			}
+			return &vcmock.Container{}, nil
+		},
+	}
+
+	tmpdir, bundlePath, ociConfigFile := ktu.SetupOCIConfigFile(t)
+	runtimeConfig, err := newTestRuntimeConfig(tmpdir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec, err := compatoci.ParseConfigJSON(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Annotations = map[string]string{
+		testContainerTypeAnnotation: testContainerTypeContainer,
+		testSandboxIDAnnotation:     testSandboxID,
+	}
+	if err := ktu.WriteOCIConfigFile(spec, ociConfigFile); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := newTestService(testSandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.cancel()
+	s.sandbox = sandbox
+	s.config = &runtimeConfig
+
+	exitIOch := make(chan struct{})
+	close(exitIOch)
+	initCont := &container{
+		id:       "init-container",
+		cType:    vc.PodContainer,
+		spec:     &specs.Spec{},
+		status:   task.Status_RUNNING,
+		exitIOch: exitIOch,
+		exitCh:   make(chan uint32, 1),
+	}
+	s.containers[initCont.id] = initCont
+
+	waitDone := make(chan error, 1)
+	go func() {
+		_, err := wait(context.Background(), s, initCont, "")
+		waitDone <- err
+	}()
+
+	select {
+	case <-teardownStarted:
+	case <-time.After(time.Second):
+		t.Fatal("init container teardown did not start")
+	}
+
+	createCtx, cancelCreate := context.WithCancel(namespaces.WithNamespace(context.Background(), "UnitTest"))
+	defer cancelCreate()
+
+	createStarted := make(chan struct{})
+	createDone := make(chan error, 1)
+	go func() {
+		close(createStarted)
+		_, err := s.Create(createCtx, &taskAPI.CreateTaskRequest{
+			ID:       testContainerID,
+			Bundle:   bundlePath,
+			Terminal: true,
+		})
+		createDone <- err
+	}()
+	<-createStarted
+
+	// Let Create enter the teardownMu wait, then cancel its request context
+	// while teardown is still running.
+	time.Sleep(50 * time.Millisecond)
+	cancelCreate()
+
+	select {
+	case err := <-createDone:
+		if err == nil {
+			t.Fatal("expected Create to fail when canceled while waiting for teardown")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Create remained blocked on teardownMu after request context cancellation")
+	}
+
+	close(releaseTeardown)
+
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not finish after teardown was released")
+	}
+
+	// Ensure the aborted lock waiter releases teardownMu cleanly once teardown
+	// completes, and that no create worker ran for the canceled request.
+	deadline := time.Now().Add(time.Second)
+	for {
+		if s.teardownMu.TryLock() {
+			s.teardownMu.Unlock()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("teardownMu remained locked after aborted Create wait")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case <-createEntered:
+		t.Fatal("CreateContainer ran for an already-canceled Create request")
+	default:
+	}
+}
+
+func TestLifecycleRPCsWaitForContainerTeardown(t *testing.T) {
+	resourcesAny, err := typeurl.MarshalAnyToProto(&specs.LinuxResources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name  string
+		setup func(*vcmock.Sandbox, chan<- struct{})
+		call  func(*service, string) error
+	}{
+		{
+			name: "Start",
+			setup: func(sb *vcmock.Sandbox, entered chan<- struct{}) {
+				sb.StartContainerFunc = func(contID string) (vc.VCContainer, error) {
+					entered <- struct{}{}
+					return &vcmock.Container{}, nil
+				}
+			},
+			call: func(s *service, id string) error {
+				_, err := s.Start(context.Background(), &taskAPI.StartRequest{ID: id})
+				return err
+			},
+		},
+		{
+			name: "Pause",
+			setup: func(sb *vcmock.Sandbox, entered chan<- struct{}) {
+				sb.PauseContainerFunc = func(contID string) error {
+					entered <- struct{}{}
+					return nil
+				}
+			},
+			call: func(s *service, id string) error {
+				_, err := s.Pause(context.Background(), &taskAPI.PauseRequest{ID: id})
+				return err
+			},
+		},
+		{
+			name: "Resume",
+			setup: func(sb *vcmock.Sandbox, entered chan<- struct{}) {
+				sb.ResumeContainerFunc = func(contID string) error {
+					entered <- struct{}{}
+					return nil
+				}
+			},
+			call: func(s *service, id string) error {
+				_, err := s.Resume(context.Background(), &taskAPI.ResumeRequest{ID: id})
+				return err
+			},
+		},
+		{
+			name: "Update",
+			setup: func(sb *vcmock.Sandbox, entered chan<- struct{}) {
+				sb.UpdateContainerFunc = func(containerID string, resources specs.LinuxResources) error {
+					entered <- struct{}{}
+					return nil
+				}
+			},
+			call: func(s *service, id string) error {
+				_, err := s.Update(context.Background(), &taskAPI.UpdateTaskRequest{
+					ID:        id,
+					Resources: resourcesAny,
+				})
+				return err
+			},
+		},
+		{
+			name: "ResizePty",
+			setup: func(sb *vcmock.Sandbox, entered chan<- struct{}) {
+				sb.WinsizeProcessFunc = func(containerID, processID string, height, width uint32) error {
+					entered <- struct{}{}
+					return nil
+				}
+			},
+			call: func(s *service, id string) error {
+				_, err := s.ResizePty(context.Background(), &taskAPI.ResizePtyRequest{
+					ID:     id,
+					Height: 24,
+					Width:  80,
+				})
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			teardownStarted := make(chan struct{})
+			releaseTeardown := make(chan struct{})
+			rpcEntered := make(chan struct{}, 1)
+			defer func() {
+				select {
+				case <-releaseTeardown:
+				default:
+					close(releaseTeardown)
+				}
+			}()
+
+			// Block WaitProcess for the sibling container (used by Start's
+			// spawned wait goroutine) so it doesn't race with test cleanup.
+			stopSiblingWait := make(chan struct{})
+			defer close(stopSiblingWait)
+
+			sandbox := &vcmock.Sandbox{
+				MockID: testSandboxID,
+				WaitProcessFunc: func(containerID, processID string) (int32, error) {
+					if containerID == "sibling" {
+						<-stopSiblingWait
+					}
+					return 0, nil
+				},
+				StopContainerFunc: func(contID string, force bool) (vc.VCContainer, error) {
+					if contID == "init-container" {
+						close(teardownStarted)
+						<-releaseTeardown
+					}
+					return &vcmock.Container{}, nil
+				},
+			}
+			tc.setup(sandbox, rpcEntered)
+
+			s, err := newTestService(testSandboxID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.cancel()
+			s.sandbox = sandbox
+
+			exitIOch := make(chan struct{})
+			close(exitIOch)
+			initCont := &container{
+				id:       "init-container",
+				cType:    vc.PodContainer,
+				spec:     &specs.Spec{},
+				status:   task.Status_RUNNING,
+				exitIOch: exitIOch,
+				exitCh:   make(chan uint32, 1),
+			}
+			sibling := &container{
+				id:          "sibling",
+				cType:       vc.PodContainer,
+				spec:        &specs.Spec{},
+				status:      task.Status_CREATED,
+				exitIOch:    make(chan struct{}),
+				stdinCloser: make(chan struct{}),
+				exitCh:      make(chan uint32, 1),
+			}
+			s.containers[initCont.id] = initCont
+			s.containers[sibling.id] = sibling
+
+			waitDone := make(chan error, 1)
+			go func() {
+				_, err := wait(context.Background(), s, initCont, "")
+				waitDone <- err
+			}()
+
+			select {
+			case <-teardownStarted:
+			case <-time.After(time.Second):
+				t.Fatal("init container teardown did not start")
+			}
+
+			rpcStarted := make(chan struct{})
+			rpcDone := make(chan error, 1)
+			go func() {
+				close(rpcStarted)
+				rpcDone <- tc.call(s, sibling.id)
+			}()
+			<-rpcStarted
+
+			select {
+			case <-rpcEntered:
+				t.Fatalf("%s entered virtcontainers concurrently with StopContainer", tc.name)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			close(releaseTeardown)
+
+			select {
+			case err := <-waitDone:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("wait did not finish after teardown was released")
+			}
+
+			select {
+			case err := <-rpcDone:
+				if err != nil {
+					t.Fatalf("%s failed after teardown completed: %v", tc.name, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not finish after teardown was released", tc.name)
+			}
+
+			select {
+			case <-rpcEntered:
+			default:
+				t.Fatalf("%s never called into sandbox after teardown completed", tc.name)
+			}
+		})
 	}
 }
