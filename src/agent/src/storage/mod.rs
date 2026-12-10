@@ -274,17 +274,69 @@ pub async fn add_storages(
     cid: Option<String>,
     is_pod_sandbox: bool,
 ) -> Result<Vec<String>> {
+    add_storages_with_hardening(
+        logger,
+        storages,
+        sandbox,
+        cid,
+        is_pod_sandbox,
+        crate::AGENT_CONFIG.guest_device_hardening,
+    )
+    .await
+}
+
+async fn add_storages_with_hardening(
+    logger: Logger,
+    storages: Vec<Storage>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: Option<String>,
+    is_pod_sandbox: bool,
+    hardened: bool,
+) -> Result<Vec<String>> {
+    for storage in &storages {
+        block_handler::validate_pmem_storage(storage, hardened)?;
+    }
+    let mut acquired = Vec::new();
+    let result = setup_storages(
+        &logger,
+        &storages,
+        sandbox,
+        &cid,
+        is_pod_sandbox,
+        hardened,
+        &mut acquired,
+    )
+    .await;
+    if result.is_err() {
+        for path in acquired.iter().rev() {
+            if let Err(error) = sandbox.lock().await.remove_sandbox_storage(path).await {
+                error!(logger, "failed to roll back storage reference"; "mount-point" => path, "error" => ?error);
+            }
+        }
+    }
+    result
+}
+
+async fn setup_storages(
+    logger: &Logger,
+    storages: &[Storage],
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: &Option<String>,
+    is_pod_sandbox: bool,
+    hardened: bool,
+    acquired: &mut Vec<String>,
+) -> Result<Vec<String>> {
     let mut mount_list = Vec::new();
     let mut processed_mount_points = HashSet::new();
 
-    for storage in &storages {
+    for storage in storages {
         // Try multi-layer storage handling first
         if let Some(result) = handle_multi_layer_storage(
-            &logger,
+            logger,
             storage,
-            &storages,
+            storages,
             sandbox,
-            &cid,
+            cid,
             &processed_mount_points,
         )
         .await?
@@ -307,8 +359,9 @@ pub async fn add_storages(
 
                 // Only update device for the first occurrence
                 if state.ref_count().await == 1 {
-                    update_storage_device(sandbox, mp, result.device.clone(), &logger).await?;
+                    update_storage_device(sandbox, mp, result.device.clone(), logger).await?;
                 }
+                acquired.push(mp.clone());
             }
 
             // Add the primary mount point to the list first, followed by
@@ -347,12 +400,31 @@ pub async fn add_storages(
         let path = storage.mount_point.clone();
         // Wait before reserving storage so cancellation cannot leave a placeholder.
         let _setup_lock = lock_storage_target(&path).await?;
+        if hardened {
+            if let Some(state) = sandbox.lock().await.storages.get(&path) {
+                let required = storage.driver == kata_types::device::DRIVER_NVDIMM_TYPE;
+                match state.path().filter(|path| !path.is_empty()) {
+                    Some(mounted) => block_handler::validate_pmem_mount(
+                        storage,
+                        mounted,
+                        required,
+                        hardened,
+                        Path::new("/sys"),
+                    )?,
+                    None if required => {
+                        return Err(anyhow!("reused pmem storage has no mount path"))
+                    }
+                    None => {}
+                }
+            }
+        }
         let state = sandbox
             .lock()
             .await
             .add_sandbox_storage(&path, storage.shared)
             .await;
         if state.ref_count().await > 1 {
+            acquired.push(path.clone());
             if let Some(p) = state.path() {
                 if !p.is_empty() {
                     mount_list.push(p.to_string());
@@ -367,7 +439,7 @@ pub async fn add_storages(
             let logger =
                 logger.new(o!("subsystem" => "storage", "storage-type" => storage.driver.clone()));
             let mut ctx = StorageContext {
-                cid: &cid,
+                cid,
                 is_pod_sandbox,
                 logger: &logger,
                 sandbox,
@@ -382,7 +454,8 @@ pub async fn add_storages(
 
         match device {
             Ok(device) => {
-                update_storage_device(sandbox, &path, device.clone(), &logger).await?;
+                update_storage_device(sandbox, &path, device.clone(), logger).await?;
+                acquired.push(path.clone());
                 if let Some(p) = device.path() {
                     if !p.is_empty() {
                         mount_list.push(p.to_string());
@@ -409,7 +482,29 @@ pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
 
 #[instrument]
 pub(crate) fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<String> {
+    common_storage_handler_with_hardening(
+        logger,
+        storage,
+        crate::AGENT_CONFIG.guest_device_hardening,
+    )
+}
+
+fn common_storage_handler_with_hardening(
+    logger: &Logger,
+    storage: &Storage,
+    hardened: bool,
+) -> Result<String> {
+    let pmem = block_handler::validate_pmem_source(storage, hardened)?;
     let mount = mount_storage(logger, storage)?;
+    if hardened {
+        block_handler::validate_pmem_mount(
+            storage,
+            &storage.mount_point,
+            pmem,
+            hardened,
+            Path::new("/sys"),
+        )?;
+    }
     set_ownership(logger, storage)?;
     scopeguard::ScopeGuard::into_inner(mount);
     Ok(storage.mount_point.clone())
@@ -726,6 +821,243 @@ mod tests {
     use test_utils::{
         skip_if_not_root, skip_loop_by_user, skip_loop_if_not_root, skip_loop_if_root, TestUserType,
     };
+
+    #[tokio::test]
+    async fn hardened_pmem_reuse_checks_options_and_actual_mount() {
+        skip_if_not_root!();
+        const TEST_NAME: &str =
+            "storage::tests::hardened_pmem_reuse_checks_options_and_actual_mount";
+        if std::env::var("KATA_PMEM_TEST_PROCESS").as_deref() != Ok(TEST_NAME) {
+            use std::os::unix::process::CommandExt;
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env("KATA_PMEM_TEST_PROCESS", TEST_NAME);
+            // SAFETY: only namespace syscalls run after fork. Isolate before
+            // exec so /proc/mounts and test threads share the same namespace.
+            unsafe {
+                command.pre_exec(|| {
+                    nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS)?;
+                    nix::mount::mount(
+                        None::<&str>,
+                        "/",
+                        None::<&str>,
+                        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+                        None::<&str>,
+                    )?;
+                    Ok(())
+                });
+            }
+            let status = command.status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let mut storage = Storage {
+            driver: kata_types::device::DRIVER_NVDIMM_TYPE.into(),
+            mount_point: path.into(),
+            options: vec!["ro".into()],
+            shared: true,
+            ..Default::default()
+        };
+        let state = sandbox.lock().await.add_sandbox_storage(path, true).await;
+        assert!(sandbox
+            .lock()
+            .await
+            .update_sandbox_storage(path, new_device(path.into()).unwrap())
+            .is_ok());
+
+        for options in [vec![], vec!["ro".into(), "rw".into()]] {
+            storage.options = options;
+            let error = add_storages_with_hardening(
+                logger.clone(),
+                vec![storage.clone()],
+                &sandbox,
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("pmem storage must"));
+            assert_eq!(state.ref_count().await, 1);
+        }
+        storage.options = vec!["ro".into()];
+        let earlier = tempdir().unwrap();
+        let earlier_path = earlier.path().to_str().unwrap();
+        let earlier_state = sandbox
+            .lock()
+            .await
+            .add_sandbox_storage(earlier_path, false)
+            .await;
+        assert!(sandbox
+            .lock()
+            .await
+            .update_sandbox_storage(earlier_path, new_device(earlier_path.into()).unwrap())
+            .is_ok());
+        let earlier_storage = Storage {
+            driver: "local".into(),
+            mount_point: earlier_path.into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(add_storages_with_hardening(
+                logger.clone(),
+                vec![earlier_storage.clone(), storage.clone()],
+                &sandbox,
+                None,
+                false,
+                true
+            )
+            .await
+            .is_err());
+            assert_eq!(earlier_state.ref_count().await, 1);
+            assert_eq!(state.ref_count().await, 1);
+        }
+        assert!(add_storages_with_hardening(
+            logger.clone(),
+            vec![storage.clone()],
+            &sandbox,
+            None,
+            false,
+            true
+        )
+        .await
+        .is_err());
+        assert_eq!(state.ref_count().await, 1);
+
+        nix::mount::mount(
+            Some("tmpfs"),
+            root.path(),
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        assert!(add_storages_with_hardening(
+            logger.clone(),
+            vec![storage.clone()],
+            &sandbox,
+            None,
+            false,
+            true
+        )
+        .await
+        .is_err());
+        assert_eq!(state.ref_count().await, 1);
+        add_storages_with_hardening(
+            logger.clone(),
+            vec![storage.clone()],
+            &sandbox,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.ref_count().await, 2);
+
+        nix::mount::mount(
+            None::<&str>,
+            root.path(),
+            None::<&str>,
+            MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        assert_eq!(
+            add_storages_with_hardening(logger, vec![storage.clone()], &sandbox, None, false, true)
+                .await
+                .unwrap(),
+            vec![path]
+        );
+        assert_eq!(state.ref_count().await, 3);
+        nix::mount::umount2(root.path(), nix::mount::MntFlags::MNT_DETACH).unwrap();
+
+        let acquired = tempdir().unwrap();
+        let acquired_path = acquired.path().join("mount");
+        let acquired_storage = Storage {
+            driver: "local".into(),
+            mount_point: acquired_path.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        // A newly acquired local storage reference must also disappear on failure.
+        storage.mount_point = "/missing-pmem-mount".into();
+        sandbox
+            .lock()
+            .await
+            .add_sandbox_storage(&storage.mount_point, false)
+            .await;
+        let error = add_storages_with_hardening(
+            slog::Logger::root(slog::Discard, o!()),
+            vec![acquired_storage.clone(), storage],
+            &sandbox,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("reused pmem storage has no mount path"));
+        assert!(
+            acquired_path.is_dir(),
+            "the earlier local handler must have run"
+        );
+        assert!(!sandbox
+            .lock()
+            .await
+            .storages
+            .contains_key(&acquired_storage.mount_point));
+    }
+
+    #[test]
+    fn pmem_validation_keeps_mount_rollback_ownership() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source).unwrap();
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_NVDIMM_TYPE.into(),
+            source: source.to_str().unwrap().into(),
+            mount_point: target.to_str().unwrap().into(),
+            fstype: "bind".into(),
+            options: vec!["ro".into(), "bind".into()],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let error = common_storage_handler_with_hardening(&logger, &storage, true).unwrap_err();
+            assert!(
+                error.to_string().contains("not mounted read-only"),
+                "{:#}",
+                error
+            );
+            assert!(!is_mounted(&storage.mount_point).unwrap());
+        }
+        nix::mount::mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        let guard =
+            mount_rollback_guard(&logger, Some(storage.mount_point.clone()), MsFlags::empty());
+        assert!(common_storage_handler_with_hardening(&logger, &storage, true).is_err());
+        assert!(
+            is_mounted(&storage.mount_point).unwrap(),
+            "pre-existing mount must survive"
+        );
+        drop(guard);
+        assert!(!is_mounted(&storage.mount_point).unwrap());
+    }
 
     #[tokio::test]
     async fn test_failed_shared_storage_retry() {

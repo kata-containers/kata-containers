@@ -305,17 +305,32 @@ handling, including existing `/dev` bind mounts.
 
 The rootfs and workload mounts are recursively `nodev`, including nested
 mounts in bind-mounted volumes. Only private `/dev` tmpfs and `/dev/pts`
-`devpts` mounts permit device nodes. Sysfs mounts and bind aliases of sysfs
-are recursively read-only. Requested `dev` or `rw` options cannot undo these
+`devpts` mounts permit device nodes. Sysfs mounts and bind aliases of sysfs,
+including sysfs beneath a bind-mounted directory of another filesystem,
+are recursively read-only. Finalizing OCI read-only paths preserves these
+device restrictions. Requested `dev` or `rw` options cannot undo these
 restrictions, and existing `nosuid`, `noexec` and read-only flags are preserved.
 This requires Linux `mount_setattr` support (5.12 or later); unsupported kernels
 fail container setup rather than silently using weaker protection.
 
 OCI block devices and device-DAX character devices are rejected when hardening
 is enabled. Character device identity comes from its major/minor sysfs
-subsystem, not its requested pathname. An unresolved subsystem fails setup.
+subsystem, not its requested pathname. If the per-device subsystem is absent,
+NVIDIA devices can instead be identified by their character major registered
+in `/proc/devices` as `nvidia`, `nvidiactl`, `nvidia-frontend`, `nvidia-uvm`
+or `nvidia-caps`. Other unresolved identities fail setup.
 Ordinary devices such as GPUs remain available through explicit OCI requests.
 Disabled or exempt containers retain legacy device handling.
+
+The global setting also requires pmem storage requests to be read-only,
+evaluating `ro` and `rw` in order. Device identity is checked independently
+of the requested storage driver, including partitions and device-mapper
+backing devices. Formatting or encrypting pmem is rejected before mutation.
+Reused pmem must actually be mounted read-only, not merely requested that way.
+Post-mount validation retains rollback ownership, and a failed storage
+request releases references acquired earlier in that request.
+Per-container exemptions do not bypass these shared-storage checks; disabling
+the global setting restores legacy pmem handling.
 
 Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
 restore legacy handling without adding capabilities or devices. Kubernetes
@@ -323,6 +338,10 @@ privileged mode does not imply an exemption. Anyone allowed to set the
 annotation can bypass these restrictions; an exempt container can weaken
 isolation for the whole guest VM. Generated guest policy requires the exact
 authorized exemption value.
+
+Administrators must also restrict guest boot configuration controls,
+including `io.katacontainers.config.hypervisor.kernel_params`: a later
+`agent.guest_device_hardening=false` parameter disables hardening VM-wide.
 
 These controls trust the guest kernel, agent and guest hooks. They do not
 revoke device descriptors or writable mappings supplied by trusted guest

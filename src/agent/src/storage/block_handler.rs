@@ -5,8 +5,9 @@
 //
 
 use crate::linux_abi::pcipath_from_dev_tree_path;
+use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,6 +44,121 @@ const MKFS_EXT4: &str = "mkfs.ext4";
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
 
+pub(crate) fn validate_pmem_storage(storage: &Storage, hardened: bool) -> Result<()> {
+    validate_pmem_options(storage, hardened && storage.driver == DRIVER_NVDIMM_TYPE)
+}
+
+fn validate_pmem_options(storage: &Storage, pmem: bool) -> Result<()> {
+    if pmem {
+        let (flags, _) = kata_sys_util::mount::parse_mount_options(&storage.options)?;
+        if !flags.contains(nix::mount::MsFlags::MS_RDONLY) {
+            return Err(anyhow!("pmem storage must be mounted read-only"));
+        }
+        let options = block_storage_driver_options(storage)?;
+        if options.has_ephemeral_encryption || options.should_create_filesystem {
+            return Err(anyhow!("pmem storage must not be formatted or encrypted"));
+        }
+    }
+    Ok(())
+}
+
+fn is_pmem_device(dev_num: &str, sysfs: &Path) -> Result<bool> {
+    let mut pending = vec![dev_num.to_string()];
+    let mut visited = HashSet::new();
+    while let Some(dev_num) = pending.pop() {
+        if dev_num.starts_with("0:") || !visited.insert(dev_num.clone()) {
+            continue;
+        }
+        let device = fs::canonicalize(sysfs.join("dev/block").join(&dev_num))
+            .with_context(|| format!("resolve block device {dev_num}"))?;
+        for ancestor in device
+            .ancestors()
+            .take_while(|path| path.starts_with(sysfs))
+        {
+            match fs::canonicalize(ancestor.join("subsystem")) {
+                Ok(subsystem) if subsystem == sysfs.join("bus/nd") => return Ok(true),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("resolve block device subsystem"),
+            }
+            match fs::read_dir(ancestor.join("slaves")) {
+                Ok(slaves) => {
+                    for slave in slaves {
+                        pending.push(
+                            fs::read_to_string(slave?.path().join("dev"))?
+                                .trim()
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("read backing block devices"),
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn path_is_pmem(path: &Path, sysfs: &Path) -> Result<bool> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("inspect storage {}", path.display()))?;
+    let dev = if metadata.file_type().is_block_device() {
+        metadata.rdev()
+    } else {
+        metadata.dev()
+    };
+    is_pmem_device(&format!("{}:{}", major(dev), minor(dev)), sysfs)
+}
+
+pub(crate) fn validate_pmem_source(storage: &Storage, hardened: bool) -> Result<bool> {
+    let pmem = hardened
+        && (storage.driver == DRIVER_NVDIMM_TYPE
+            || (Path::new(&storage.source).is_absolute()
+                && path_is_pmem(Path::new(&storage.source), Path::new("/sys"))?));
+    validate_pmem_options(storage, pmem)?;
+    Ok(pmem)
+}
+
+pub(crate) fn validate_pmem_mount(
+    storage: &Storage,
+    path: &str,
+    required: bool,
+    hardened: bool,
+    sysfs: &Path,
+) -> Result<()> {
+    let pmem = hardened && (required || path_is_pmem(Path::new(path), sysfs)?);
+    validate_pmem_options(storage, pmem)?;
+    if pmem {
+        validate_reused_pmem_mount(path)?;
+    }
+    Ok(())
+}
+
+fn validate_resolved_block_storage(
+    storage: &Storage,
+    dev_num: &str,
+    hardened: bool,
+    sysfs: &Path,
+) -> Result<()> {
+    validate_pmem_options(storage, hardened && is_pmem_device(dev_num, sysfs)?)
+}
+
+pub(crate) fn validate_reused_pmem_mount(path: &str) -> Result<()> {
+    use nix::sys::statvfs::{statvfs, FsFlags};
+    kata_sys_util::mount::get_linux_mount_info(path)
+        .with_context(|| format!("inspect reused pmem mount {path}"))?;
+    if !statvfs(path)
+        .with_context(|| format!("inspect reused pmem mount {path}"))?
+        .flags()
+        .contains(FsFlags::ST_RDONLY)
+    {
+        return Err(anyhow!(
+            "reused pmem storage {path} is not mounted read-only"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct BlockStorageDriverOptions {
     has_ephemeral_encryption: bool,
@@ -66,6 +182,12 @@ async fn handle_block_storage(
     storage: &Storage,
     dev_num: &str,
 ) -> Result<Arc<dyn StorageDevice>> {
+    validate_resolved_block_storage(
+        storage,
+        dev_num,
+        crate::AGENT_CONFIG.guest_device_hardening,
+        Path::new("/sys"),
+    )?;
     let options = block_storage_driver_options(storage)?;
 
     if options.has_ephemeral_encryption {
@@ -173,6 +295,186 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmem_mount_identity_cannot_be_hidden_by_a_driver_label() {
+        test_utils::skip_if_not_root!();
+        let sysfs = tempfile::tempdir().unwrap();
+        let nd = sysfs.path().join("bus/nd");
+        fs::create_dir_all(&nd).unwrap();
+        fs::create_dir_all(sysfs.path().join("dev/block")).unwrap();
+        std::os::unix::fs::symlink(&nd, sysfs.path().join("subsystem")).unwrap();
+        std::os::unix::fs::symlink(sysfs.path(), sysfs.path().join("dev/block/511:0")).unwrap();
+        let node = sysfs.path().join("renamed-device");
+        nix::sys::stat::mknod(
+            &node,
+            nix::sys::stat::SFlag::S_IFBLK,
+            nix::sys::stat::Mode::S_IRUSR,
+            nix::sys::stat::makedev(511, 0),
+        )
+        .unwrap();
+        let target = sysfs.path().join("mount");
+        fs::File::create(&target).unwrap();
+        nix::mount::mount(
+            Some(&node),
+            &target,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        let guard = mount_rollback_guard(
+            &slog::Logger::root(slog::Discard, o!()),
+            Some(target.to_str().unwrap().into()),
+            nix::mount::MsFlags::empty(),
+        );
+        let mut storage = Storage {
+            driver: DRIVER_BLK_PCI_TYPE.into(),
+            options: vec!["ro".into()],
+            ..Default::default()
+        };
+        assert!(validate_pmem_mount(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            true,
+            sysfs.path()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not mounted read-only"));
+        validate_pmem_mount(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            false,
+            sysfs.path(),
+        )
+        .unwrap();
+        nix::mount::mount(
+            None::<&str>,
+            &target,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND
+                | nix::mount::MsFlags::MS_REMOUNT
+                | nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        validate_pmem_mount(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            true,
+            sysfs.path(),
+        )
+        .unwrap();
+        storage.options = vec!["rw".into()];
+        assert!(validate_pmem_mount(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            true,
+            sysfs.path()
+        )
+        .is_err());
+        drop(guard);
+    }
+
+    #[test]
+    fn pmem_identity_follows_partitions_and_device_mapper_backing_devices() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let sysfs = sysfs.path();
+        let nd = sysfs.join("bus/nd");
+        let namespace = sysfs.join("devices/namespace");
+        let disk = namespace.join("block/renamed-disk");
+        let partition = disk.join("partition");
+        let ordinary = sysfs.join("devices/ordinary");
+        let mapper = sysfs.join("devices/mapper");
+        let mapper_partition = mapper.join("partition");
+        for path in [
+            &nd,
+            &partition,
+            &ordinary,
+            &mapper.join("slaves"),
+            &mapper_partition,
+            &sysfs.join("dev/block"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        std::os::unix::fs::symlink(&nd, namespace.join("subsystem")).unwrap();
+        fs::write(partition.join("dev"), "259:3\n").unwrap();
+        fs::write(mapper.join("dev"), "253:0\n").unwrap();
+        for (number, target) in [
+            ("259:2", &disk),
+            ("259:3", &partition),
+            ("8:0", &ordinary),
+            ("253:0", &mapper),
+            ("259:4", &mapper_partition),
+        ] {
+            std::os::unix::fs::symlink(target, sysfs.join("dev/block").join(number)).unwrap();
+        }
+        std::os::unix::fs::symlink(&partition, mapper.join("slaves/backing")).unwrap();
+        std::os::unix::fs::symlink(&mapper, mapper.join("slaves/cycle")).unwrap();
+        for number in ["259:2", "259:3", "253:0", "259:4"] {
+            assert!(is_pmem_device(number, sysfs).unwrap());
+            for options in [vec![], vec!["ro", "rw"], vec!["rw", "ro"]] {
+                let readonly = options.last() == Some(&"ro");
+                let storage = Storage {
+                    driver: DRIVER_BLK_PCI_TYPE.into(),
+                    source: "/dev/not-named-pmem".into(),
+                    options: options.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    validate_resolved_block_storage(&storage, number, true, sysfs).is_ok(),
+                    readonly
+                );
+                validate_resolved_block_storage(&storage, number, false, sysfs).unwrap();
+                if readonly {
+                    let storage = Storage {
+                        driver_options: vec![KATA_BLOCK_VOLUME_CREATE_FS.into()],
+                        ..storage
+                    };
+                    assert!(
+                        validate_resolved_block_storage(&storage, number, true, sysfs)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("formatted")
+                    );
+                }
+            }
+        }
+        assert!(!is_pmem_device("8:0", sysfs).unwrap());
+        assert!(!is_pmem_device("0:23", sysfs).unwrap());
+        assert!(is_pmem_device("259:99", sysfs).is_err());
+        fs::remove_file(mapper.join("slaves/backing")).unwrap();
+        assert!(!is_pmem_device("253:0", sysfs).unwrap());
+    }
+
+    #[test]
+    fn pmem_requires_effective_readonly_options_only_when_enabled() {
+        for driver in [DRIVER_NVDIMM_TYPE, DRIVER_BLK_PCI_TYPE] {
+            for hardened in [false, true] {
+                for (options, readonly) in [
+                    (vec![], false),
+                    (vec!["rw"], false),
+                    (vec!["ro", "rw"], false),
+                    (vec!["rw", "ro", "dax"], true),
+                ] {
+                    let storage = Storage {
+                        driver: driver.into(),
+                        options: options.into_iter().map(String::from).collect(),
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        validate_pmem_storage(&storage, hardened).is_ok(),
+                        !hardened || driver != DRIVER_NVDIMM_TYPE || readonly
+                    );
+                }
+            }
+        }
+    }
 
     struct TestSecureMountService;
 
@@ -528,6 +830,7 @@ impl StorageHandler for PmemHandler {
         storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
+        validate_pmem_storage(&storage, crate::AGENT_CONFIG.guest_device_hardening)?;
         // Retrieve the device for pmem storage
         wait_for_pmem_device(ctx.sandbox, &storage.source).await?;
 
