@@ -101,7 +101,18 @@ PUBLISH_COMPONENT_TARBALLS = \
 	kata-deploy-binary-tarball \
 	nydus-snapshotter-for-coco-guest-pull-tarball
 
+ifneq ($(filter $(ARCH),x86_64 aarch64),)
+NVGPU_VMM_TARBALLS = ovmf-tarball qemu-no-shared-fs-tarball qemu-tarball
+NVGPU_ROOTFS_TARBALLS = \
+	rootfs-image-nvidia-gpu-tarball \
+	rootfs-image-nvidia-tarball \
+	rootfs-image-nvidia-gpu-extension-tarball \
+	rootfs-image-coco-extension-tarball
+
 ifeq ($(ARCH), x86_64)
+NVGPU_VMM_TARBALLS += ovmf-sev-tarball ovmf-tdx-tarball qemu-snp-experimental-tarball qemu-tdx-experimental-tarball
+NVGPU_ROOTFS_TARBALLS += rootfs-image-nvidia-gpu-confidential-tarball
+endif
 
 NVGPU_BASE_TARBALLS = \
 	agent-tarball \
@@ -110,31 +121,11 @@ NVGPU_BASE_TARBALLS = \
 	$(PUBLISH_COMPONENT_TARBALLS) \
 	kata-ctl-tarball \
 	kernel-nvidia-gpu-tarball \
-	ovmf-sev-tarball \
-	ovmf-tdx-tarball \
-	ovmf-tarball \
 	pause-image-tarball \
-	qemu-no-shared-fs-tarball \
-	qemu-snp-experimental-tarball \
-	qemu-tdx-experimental-tarball \
-	qemu-tarball \
 	virtiofsd-tarball \
+	$(NVGPU_VMM_TARBALLS) \
 	serial-targets
-else ifeq ($(ARCH), aarch64)
-NVGPU_BASE_TARBALLS = \
-	agent-tarball \
-	busybox-tarball \
-	coco-guest-components-tarball \
-	$(PUBLISH_COMPONENT_TARBALLS) \
-	kata-ctl-tarball \
-	kernel-nvidia-gpu-tarball \
-	ovmf-tarball \
-	pause-image-tarball \
-	qemu-no-shared-fs-tarball \
-	qemu-tarball \
-	virtiofsd-tarball \
-	serial-targets
-endif
+
 # Include kata-deploy static payload tarballs so `make kata-deploy-publish`
 # can consume a single nvgpu bundle without rebuilding extra components.
 NVGPU_FINAL_TARBALL_INPUTS = \
@@ -142,29 +133,16 @@ NVGPU_FINAL_TARBALL_INPUTS = \
 	kata-deploy-static-nydus-snapshotter-for-coco-guest-pull.tar.zst \
 	kata-static-kata-ctl.tar.zst \
 	kata-static-kernel-nvidia-gpu.tar.zst \
-	kata-static-ovmf-sev.tar.zst \
-	kata-static-ovmf-tdx.tar.zst \
-	kata-static-ovmf.tar.zst \
 	kata-static-pause-image.tar.zst \
-	kata-static-qemu-no-shared-fs.tar.zst \
-	kata-static-qemu-snp-experimental.tar.zst \
-	kata-static-qemu-tdx-experimental.tar.zst \
-	kata-static-qemu.tar.zst \
 	kata-static-virtiofsd.tar.zst \
-	kata-static-rootfs-image-nvidia-gpu.tar.zst \
-	kata-static-rootfs-image-nvidia-gpu-confidential.tar.zst \
-	kata-static-rootfs-image-nvidia.tar.zst \
-	kata-static-rootfs-image-nvidia-gpu-extension.tar.zst \
-	kata-static-rootfs-image-coco-extension.tar.zst \
+	$(patsubst %-tarball,kata-static-%.tar.zst,$(NVGPU_VMM_TARBALLS) $(NVGPU_ROOTFS_TARBALLS)) \
 	kata-static-shim-v2-go.tar.zst \
 	kata-static-shim-v2-rust.tar.zst
 
-
-ifneq ($(NVGPU_BASE_TARBALLS),)
 nvgpu-tarball:
 	MEASURED_ROOTFS=yes ${MAKE} -f $(MK_PATH) kata-tarball \
 		BASE_TARBALLS="$(NVGPU_BASE_TARBALLS)" \
-		BASE_SERIAL_TARBALLS="rootfs-image-nvidia-gpu-tarball rootfs-image-nvidia-gpu-confidential-tarball rootfs-image-nvidia-tarball rootfs-image-nvidia-gpu-extension-tarball rootfs-image-coco-extension-tarball" \
+		BASE_SERIAL_TARBALLS="$(NVGPU_ROOTFS_TARBALLS)" \
 		FINAL_TARBALL_INPUTS="$(NVGPU_FINAL_TARBALL_INPUTS)" \
 		FINAL_TARBALL_MERGE_MODE=passthrough \
 		DEPS=
@@ -191,16 +169,20 @@ KATA_STATIC_FINAL_TARBALL_INPUTS := $(shell $(MK_DIR)/kata-release-tarball-input
 KATA_GO_STATIC_FINAL_TARBALL_INPUTS := $(shell $(MK_DIR)/kata-release-tarball-inputs.sh kata-go-static $(ARCH) | tr '\n' ' ')
 endif
 
+# PREBUILT_ONLY=yes merges the installed prebuilt artifacts without building components.
+# The merge fails if a required tarball is missing.
+BUILD_PREREQS := $(if $(filter yes,$(PREBUILT_ONLY)),,all-parallel)
+
 ifneq ($(KATA_STATIC_FINAL_TARBALL_INPUTS),)
 kata-tarball: FINAL_TARBALL_INPUTS=$(KATA_STATIC_FINAL_TARBALL_INPUTS)
 kata-tarball: FINAL_TARBALL_NAME=kata-static.tar.zst
-kata-tarball: | all-parallel
+kata-tarball: | $(BUILD_PREREQS)
 	$(MAKE) -f $(MK_PATH) merge-builds \
 		FINAL_TARBALL_NAME="$(FINAL_TARBALL_NAME)" \
 		FINAL_TARBALL_INPUTS="$(FINAL_TARBALL_INPUTS)" \
 		FINAL_TARBALL_MERGE_MODE="$(FINAL_TARBALL_MERGE_MODE)"
 else
-kata-tarball: | all-parallel merge-builds
+kata-tarball: | $(BUILD_PREREQS) merge-builds
 endif
 
 ifneq ($(KATA_GO_STATIC_FINAL_TARBALL_INPUTS),)
@@ -422,7 +404,7 @@ FINAL_TARBALL_MERGE_MODE ?= merge
 
 merge-builds:
 	$(MK_DIR)/kata-deploy-merge-builds.sh \
-		build \
+		"$(if $(filter yes,$(PREBUILT_ONLY)),$(MK_DIR)/build,build)" \
 		"$(MK_DIR)/../../../../versions.yaml" \
 		"$(FINAL_TARBALL_NAME)" \
 		"$(FINAL_TARBALL_INPUTS)" \
