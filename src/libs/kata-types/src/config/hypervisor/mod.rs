@@ -1512,6 +1512,11 @@ pub struct SharedFsInfo {
     #[serde(default)]
     pub virtio_fs_daemon: String,
 
+    /// Pass a shim-created listener to standalone virtiofsd with `--fd`.
+    /// Defaults to daemon-side socket creation.
+    #[serde(default)]
+    pub virtio_fs_use_listener_fd: bool,
+
     /// List of valid annotation values for the `virtiofsd` daemon.
     ///
     /// If not set, the default is an empty list, meaning all annotations are rejected.
