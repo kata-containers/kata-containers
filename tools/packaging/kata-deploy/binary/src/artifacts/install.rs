@@ -2022,6 +2022,12 @@ fn generate_kernel_params_drop_in(
         additional_params.push("nvrc.dcgm=on".to_string());
     }
 
+    // Likewise for nvidia-imex, which only NVIDIA-built NVLink domains (GBxxx,
+    // NVxxx) use; NVRC creates the IMEX channel when it starts the daemon.
+    if config.nvrc_enable_imex.iter().any(|s| s == shim) {
+        additional_params.push("nvrc.imex=on".to_string());
+    }
+
     // Guest debug kernel cmdline params (debug variant runtimes only)
     if include_debug_params {
         additional_params.push("agent.log=debug".to_string());
@@ -2725,6 +2731,7 @@ pub(crate) mod tests {
             agent_https_proxy: None,
             agent_no_proxy: None,
             nvrc_enable_dcgm: vec![],
+            nvrc_enable_imex: vec![],
             pull_type_mapping_for_arch: None,
             installation_prefix: None,
             multi_install_suffix: None,
@@ -2790,6 +2797,25 @@ pub(crate) mod tests {
         // nothing else to say it writes no drop-in at all.
         let other = generate_kernel_params_drop_in(&config, "qemu-nvidia-gpu-tdx", false).unwrap();
         assert!(other.is_empty());
+    }
+
+    #[test]
+    fn test_generate_kernel_params_drop_in_imex_only_for_listed_shims() {
+        let mut config = kernel_params_config();
+        config.shims_for_arch = vec![
+            "qemu-nvidia-gpu-runtime-rs".to_string(),
+            "qemu-nvidia-gpu".to_string(),
+        ];
+        config.nvrc_enable_imex = vec!["qemu-nvidia-gpu-runtime-rs".to_string()];
+
+        let enabled =
+            generate_kernel_params_drop_in(&config, "qemu-nvidia-gpu-runtime-rs", true).unwrap();
+        assert!(enabled.contains("nvrc.imex=on"));
+        // The debug variant keeps its own parameters next to it.
+        assert!(enabled.contains("agent.log=debug"));
+
+        let other = generate_kernel_params_drop_in(&config, "qemu-nvidia-gpu", false).unwrap();
+        assert!(!other.contains("nvrc.imex"));
     }
 
     fn install_base_config(config: &crate::config::Config, shim: &str, content: &str) -> String {

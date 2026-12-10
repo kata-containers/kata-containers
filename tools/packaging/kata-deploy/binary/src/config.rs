@@ -198,6 +198,9 @@ pub struct Config {
     /// dcgm-exporter). A set rather than a per-shim mapping: the setting is a
     /// boolean, so naming a shim here means it is on.
     pub nvrc_enable_dcgm: Vec<String>,
+    /// Shims whose guests run nvidia-imex, which provides the IMEX channels
+    /// that CUDA fabric memory needs. A set, like nvrc_enable_dcgm.
+    pub nvrc_enable_imex: Vec<String>,
     pub pull_type_mapping_for_arch: Option<String>,
     pub installation_prefix: Option<String>,
     pub multi_install_suffix: Option<String>,
@@ -318,12 +321,8 @@ impl Config {
         let agent_https_proxy = env::var("AGENT_HTTPS_PROXY").ok().filter(|s| !s.is_empty());
         let agent_no_proxy = env::var("AGENT_NO_PROXY").ok().filter(|s| !s.is_empty());
 
-        let nvrc_enable_dcgm = env::var("NVRC_ENABLE_DCGM")
-            .unwrap_or_default()
-            .split(';')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let nvrc_enable_dcgm = shim_set_from_env("NVRC_ENABLE_DCGM");
+        let nvrc_enable_imex = shim_set_from_env("NVRC_ENABLE_IMEX");
 
         let pull_type_mapping_for_arch = get_arch_var_or_base("PULL_TYPE_MAPPING", &arch);
 
@@ -516,6 +515,7 @@ impl Config {
             agent_https_proxy,
             agent_no_proxy,
             nvrc_enable_dcgm,
+            nvrc_enable_imex,
             pull_type_mapping_for_arch,
             installation_prefix,
             multi_install_suffix,
@@ -780,18 +780,38 @@ impl Config {
         Ok(())
     }
 
-    /// Installation-only: a rejected DCGM setting must not prevent cleanup.
-    pub fn validate_nvrc_enable_dcgm(&self) -> Result<()> {
-        // Only the NVIDIA GPU images carry DCGM and an NVRC to start it.
-        // Do not require membership in shims_for_arch: the chart lists every
-        // enabled shim, including ones for other architectures.
-        for shim in &self.nvrc_enable_dcgm {
-            if !shim.contains("nvidia-gpu") {
-                return Err(anyhow::anyhow!(
-                    "NVRC_ENABLE_DCGM references '{}', which is not an NVIDIA GPU shim. \
-                     DCGM only runs in the NVIDIA GPU guest images.",
-                    shim
-                ));
+    /// Installation-only: a rejected NVRC setting must not prevent cleanup.
+    pub fn validate_nvrc_settings(&self) -> Result<()> {
+        // Only the NVIDIA GPU images carry DCGM and IMEX, and an NVRC to start
+        // them. Do not require membership in shims_for_arch: the chart lists
+        // every enabled shim, including ones for other architectures. Variants
+        // take their shim's setting, so a variant name would be ignored.
+        for (var, what, shims) in [
+            ("NVRC_ENABLE_DCGM", "DCGM", &self.nvrc_enable_dcgm),
+            ("NVRC_ENABLE_IMEX", "IMEX", &self.nvrc_enable_imex),
+        ] {
+            for shim in shims {
+                if let Some(variant) = [Variant::Debug, Variant::Devkit]
+                    .into_iter()
+                    .find(|variant| shim.ends_with(&format!("-{}", variant.suffix())))
+                {
+                    return Err(anyhow::anyhow!(
+                        "{} references '{}', a {} variant. Set {} on its shim instead.",
+                        var,
+                        shim,
+                        variant.suffix(),
+                        what
+                    ));
+                }
+                if !shim.contains("nvidia-gpu") {
+                    return Err(anyhow::anyhow!(
+                        "{} references '{}', which is not an NVIDIA GPU shim. \
+                         {} only runs in the NVIDIA GPU guest images.",
+                        var,
+                        shim,
+                        what
+                    ));
+                }
             }
         }
         Ok(())
@@ -841,6 +861,7 @@ impl Config {
         info!("* AGENT_HTTPS_PROXY: {:?}", self.agent_https_proxy);
         info!("* AGENT_NO_PROXY: {:?}", self.agent_no_proxy);
         info!("* NVRC_ENABLE_DCGM: {:?}", self.nvrc_enable_dcgm);
+        info!("* NVRC_ENABLE_IMEX: {:?}", self.nvrc_enable_imex);
         info!("* PULL_TYPE_MAPPING: {:?}", self.pull_type_mapping_for_arch);
         info!("* INSTALLATION_PREFIX: {:?}", self.installation_prefix);
         info!("* MULTI_INSTALL_SUFFIX: {:?}", self.multi_install_suffix);
@@ -1230,6 +1251,17 @@ pub fn shim_handler(shim: &str, multi_install_suffix: Option<&str>) -> String {
 ///
 /// In one place because the cleanup of stale variants has to look for exactly
 /// the names the synthesis below produced, multi-install suffix and all.
+/// A ';'-separated set of shim names from an environment variable, as the
+/// chart emits for boolean per-shim settings. Unset or empty means none.
+fn shim_set_from_env(var: &str) -> Vec<String> {
+    env::var(var)
+        .unwrap_or_default()
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub fn variant_handler(shim: &str, multi_install_suffix: Option<&str>, variant: Variant) -> String {
     let suffix = variant.suffix();
     match multi_install_suffix {
@@ -1438,6 +1470,7 @@ mod tests {
             "AGENT_HTTPS_PROXY",
             "AGENT_NO_PROXY",
             "NVRC_ENABLE_DCGM",
+            "NVRC_ENABLE_IMEX",
             "SNAPSHOTTER_HANDLER_MAPPING",
             "SNAPSHOTTER_HANDLER_MAPPING_X86_64",
             "SNAPSHOTTER_HANDLER_MAPPING_AARCH64",
@@ -1946,7 +1979,7 @@ mod tests {
             config.nvrc_enable_dcgm,
             vec!["qemu-nvidia-gpu", "qemu-nvidia-gpu-snp-runtime-rs"]
         );
-        config.validate_nvrc_enable_dcgm().unwrap();
+        config.validate_nvrc_settings().unwrap();
 
         cleanup_env_vars();
     }
@@ -1973,7 +2006,7 @@ mod tests {
         set_arch_var("SHIMS", "qemu qemu-nvidia-gpu");
         std::env::set_var("NVRC_ENABLE_DCGM", "qemu");
 
-        let result = Config::from_env().unwrap().validate_nvrc_enable_dcgm();
+        let result = Config::from_env().unwrap().validate_nvrc_settings();
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -1981,6 +2014,42 @@ mod tests {
             .contains("not an NVIDIA GPU shim"));
 
         cleanup_env_vars();
+    }
+
+    #[serial]
+    #[test]
+    fn test_nvrc_enable_imex_parses_and_validates_shim_set() {
+        setup_minimal_env();
+        set_arch_var("SHIMS", "qemu qemu-nvidia-gpu-runtime-rs");
+        std::env::set_var("NVRC_ENABLE_IMEX", "qemu-nvidia-gpu-runtime-rs");
+
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.nvrc_enable_imex, vec!["qemu-nvidia-gpu-runtime-rs"]);
+        config.validate_nvrc_settings().unwrap();
+
+        std::env::set_var("NVRC_ENABLE_IMEX", "qemu-runtime-rs");
+        let result = Config::from_env().unwrap().validate_nvrc_settings();
+        cleanup_env_vars();
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("NVRC_ENABLE_IMEX"));
+        assert!(err.contains("not an NVIDIA GPU shim"));
+    }
+
+    #[serial]
+    #[test]
+    fn test_nvrc_settings_reject_variant_names() {
+        setup_minimal_env();
+        set_arch_var("SHIMS", "qemu qemu-nvidia-gpu-runtime-rs");
+        std::env::set_var("NVRC_ENABLE_IMEX", "qemu-nvidia-gpu-runtime-rs-debug");
+        let imex = Config::from_env().unwrap().validate_nvrc_settings();
+        std::env::remove_var("NVRC_ENABLE_IMEX");
+        std::env::set_var("NVRC_ENABLE_DCGM", "qemu-nvidia-gpu-runtime-rs-devkit");
+        let dcgm = Config::from_env().unwrap().validate_nvrc_settings();
+        cleanup_env_vars();
+
+        assert!(imex.unwrap_err().to_string().contains("a debug variant"));
+        assert!(dcgm.unwrap_err().to_string().contains("a devkit variant"));
     }
 
     #[serial]
