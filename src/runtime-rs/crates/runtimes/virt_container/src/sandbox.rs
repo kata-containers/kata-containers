@@ -1953,6 +1953,9 @@ impl Sandbox for VirtSandbox {
         Ok(())
     }
 
+    // The span covers the wait for teardown, not the spawned task, so spans
+    // started inside teardown do not nest under it.
+    #[instrument(name = "sandbox.shutdown", skip_all)]
     async fn shutdown(&self) -> Result<()> {
         info!(sl!(), "shutdown");
         // The RPC has a short deadline. Keep the finalizer owned by the shim
