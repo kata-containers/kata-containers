@@ -1344,9 +1344,9 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
 # A dm-verity backed EROFS image layer.
 #
 # Each image layer is its own erofs image, presented as one GPT partition of a single
-# block device. The guest device path is not predictable at policy generation time, so
-# the declaration does not name the presented storage's source or "blk" driver and
-# instead carries the marker driver "erofs-verity-layer". This body checks everything
+# block device. The guest device path and bus are not predictable at policy generation
+# time, so the declaration does not name the presented storage's source or block driver
+# and instead carries the marker driver "erofs-verity-layer". This body checks everything
 # that *is* predictable and constrains the shape of the rest.
 #
 # The security-relevant part is the option handling. The presented options must be
@@ -1358,8 +1358,7 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
 allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with erofs verity layer: start")
 
-    i_storage.driver == "blk"
-    regex.match("^[0-9a-f]{2}(/[0-9a-f]{2})?$", i_storage.source)
+    erofs_verity_layer_device(i_storage)
     i_storage.fstype == "erofs"
     i_storage.fs_group == null
     i_storage.shared == false
@@ -1378,6 +1377,17 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
 
     print("allow_storage with erofs verity layer: true")
 }
+
+# The block device holding the layer partitions, attached over virtio-blk or virtio-scsi.
+erofs_verity_layer_device(i_storage) if {
+    i_storage.driver == "blk"
+    regex.match("^[0-9a-f]{2}(/[0-9a-f]{2})?$", i_storage.source)
+}
+erofs_verity_layer_device(i_storage) if {
+    i_storage.driver == "scsi"
+    regex.match("^[0-9]+:[0-9]+$", i_storage.source)
+}
+
 allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with scsi: start")
 
@@ -1418,7 +1428,7 @@ erofs_verity_partitions_unique(i_storages) if {
 erofs_verity_layers_present(p_storages, i_storages) if {
     every p_layer in [s | some s in p_storages; s.driver == "erofs-verity-layer"] {
         some i_layer in i_storages
-        i_layer.driver == "blk"
+        erofs_verity_layer_device(i_layer)
         i_layer.fstype == "erofs"
         every p_option in p_layer.options {
             p_option in i_layer.options

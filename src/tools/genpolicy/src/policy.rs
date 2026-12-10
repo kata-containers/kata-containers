@@ -472,8 +472,8 @@ pub enum ImageLayerVerification {
 
 /// Marker driver for a declared EROFS lower layer.
 ///
-/// The presented storage carries the real block driver ("blk" for virtio-blk-pci, the only
-/// one rules.rego accepts), which the declaration does not name. This marker instead tells
+/// The presented storage carries the real block driver ("blk" for virtio-blk-pci or "scsi"
+/// for virtio-scsi), which the declaration does not name. This marker instead tells
 /// rules.rego which matching rule applies, and keeps the generic rule, which requires equal
 /// drivers, from ever matching a declared layer.
 pub const EROFS_VERITY_LAYER_DRIVER: &str = "erofs-verity-layer";
