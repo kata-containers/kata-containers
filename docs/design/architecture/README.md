@@ -311,6 +311,12 @@ restrictions, and existing `nosuid`, `noexec` and read-only flags are preserved.
 This requires Linux `mount_setattr` support (5.12 or later); unsupported kernels
 fail container setup rather than silently using weaker protection.
 
+OCI block devices and device-DAX character devices are rejected when hardening
+is enabled. Character device identity comes from its major/minor sysfs
+subsystem, not its requested pathname. An unresolved subsystem fails setup.
+Ordinary devices such as GPUs remain available through explicit OCI requests.
+Disabled or exempt containers retain legacy device handling.
+
 Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
 restore legacy handling without adding capabilities or devices. Kubernetes
 privileged mode does not imply an exemption. Anyone allowed to set the
