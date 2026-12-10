@@ -67,6 +67,7 @@ S_NAME_KEY = "io.kubernetes.cri.sandbox-name"
 S_NAMESPACE_KEY = "io.kubernetes.cri.sandbox-namespace"
 CRI_CONTAINER_TYPE_KEY = "io.kubernetes.cri.container-type"
 KATA_CONTAINER_TYPE_KEY = "io.katacontainers.pkg.oci.container_type"
+GUEST_HARDENING_EXEMPTIONS_KEY = "io.katacontainers.container.guest_device_hardening_exemptions"
 CDI_VFIO_ANNOTATION_PREFIX = "cdi.k8s.io/vfio"
 VFIO_PCI_ADDRESS_REGEX = "^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\\.[0-7]=[0-9a-fA-F]{2}/[0-9a-fA-F]{2}(\\.[0-7])?$"
 
@@ -248,6 +249,8 @@ allow_anno(p_container, i_oci) if {
 allow_anno(p_container, i_oci) if {
     p_oci := p_container.OCI
 
+    allow_guest_hardening_exemptions(p_oci, i_oci)
+
     print("allow_anno 2: p Annotations =", p_oci.Annotations)
     print("allow_anno 2: i Annotations =", i_oci.Annotations)
 
@@ -256,6 +259,13 @@ allow_anno(p_container, i_oci) if {
     }
 
     print("allow_anno 2: true")
+}
+
+allow_guest_hardening_exemptions(p_oci, i_oci) if {
+    not i_oci.Annotations[GUEST_HARDENING_EXEMPTIONS_KEY]
+}
+allow_guest_hardening_exemptions(p_oci, i_oci) if {
+    i_oci.Annotations[GUEST_HARDENING_EXEMPTIONS_KEY] == p_oci.Annotations[GUEST_HARDENING_EXEMPTIONS_KEY]
 }
 
 allow_anno_key_value(i_key, i_value, p_container) if {

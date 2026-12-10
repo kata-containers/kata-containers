@@ -289,6 +289,11 @@ impl AgentService {
 
         let container_name = k8s::container_name(&oci);
         let is_pod_sandbox = k8s::container_type(&oci).is_pod_sandbox();
+        let guest_device_hardening =
+            rustjail::guest_hardening::enabled(&oci, AGENT_CONFIG.guest_device_hardening)?;
+        if AGENT_CONFIG.guest_device_hardening && !guest_device_hardening {
+            warn!(sl(), "guest device hardening exemption enabled"; "cid" => &cid, "container" => &container_name);
+        }
 
         info!(sl(), "receive createcontainer, spec: {:?}", &oci);
         info!(
@@ -398,7 +403,7 @@ impl AgentService {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name,
-            guest_device_hardening: AGENT_CONFIG.guest_device_hardening,
+            guest_device_hardening,
         };
 
         let mut ctr: LinuxContainer = LinuxContainer::new(
