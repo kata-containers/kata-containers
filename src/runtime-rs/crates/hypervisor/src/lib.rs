@@ -80,6 +80,9 @@ const DEV_HUGEPAGES: &str = "/dev/hugepages";
 const SHMEM: &str = "shmem";
 #[cfg(has_dragonball)]
 const HUGE_SHMEM: &str = "hugeshmem";
+// TDX rejects named mem files, so confidential guests use anonymous memory.
+#[cfg(all(has_dragonball, target_arch = "x86_64"))]
+const ANON: &str = "anon";
 
 pub const HYPERVISOR_DRAGONBALL: &str = "dragonball";
 pub const HYPERVISOR_QEMU: &str = "qemu";
