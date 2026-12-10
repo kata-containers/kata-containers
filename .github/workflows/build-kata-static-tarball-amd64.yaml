@@ -55,6 +55,7 @@ jobs:
           - kernel-debug
           - kernel-dragonball-experimental
           - kernel-nvidia-gpu
+          - kernel-pvm-experimental
           - nydus
           - openvmm
           - ovmf
@@ -69,14 +70,18 @@ jobs:
           - virtiofsd
         stage:
           - ${{ inputs.stage }}
+        exclude:
+          - asset: kernel-pvm-experimental
+            stage: release
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-amd64-${{ toJSON(matrix) }}
       cancel-in-progress: true
     env:
-      PERFORM_ATTESTATION: ${{ inputs.push-to-registry == 'yes' && 'yes' || 'no' }}
+      # The experimental PVM kernels are built for CI only.
+      PUSH_TO_REGISTRY: ${{ inputs.push-to-registry == 'yes' && !endsWith(matrix.asset, '-pvm-experimental') && 'yes' || 'no' }}
     steps:
       - name: Login to Kata Containers quay.io
-        if: ${{ inputs.push-to-registry == 'yes' }}
+        if: ${{ env.PUSH_TO_REGISTRY == 'yes' }}
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
         with:
           registry: quay.io
@@ -106,7 +111,6 @@ jobs:
         env:
           KATA_ASSET: ${{ matrix.asset }}
           TAR_OUTPUT: ${{ matrix.asset }}.tar.gz
-          PUSH_TO_REGISTRY: ${{ inputs.push-to-registry }}
           ARTEFACT_REGISTRY: ghcr.io
           ARTEFACT_REGISTRY_USERNAME: ${{ github.actor }}
           ARTEFACT_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -119,7 +123,7 @@ jobs:
 
       - name: Parse OCI image name and digest
         id: parse-oci-segments
-        if: ${{ env.PERFORM_ATTESTATION == 'yes' }}
+        if: ${{ env.PUSH_TO_REGISTRY == 'yes' }}
         env:
           KATA_ASSET: ${{ matrix.asset }}
         run: |
@@ -128,7 +132,7 @@ jobs:
           echo "oci-digest=${oci_image#*@}" >> "$GITHUB_OUTPUT"
 
       - name: Install ORAS from versions.yaml
-        if: ${{ env.PERFORM_ATTESTATION == 'yes' }}
+        if: ${{ env.PUSH_TO_REGISTRY == 'yes' }}
         run: |
           ./ci/install_yq.sh
           ./tools/packaging/kata-deploy/local-build/dockerbuild/install_oras.sh
@@ -137,14 +141,14 @@ jobs:
 
       # for pushing attestations to the registry
       - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
-        if: ${{ env.PERFORM_ATTESTATION == 'yes' }}
+        if: ${{ env.PUSH_TO_REGISTRY == 'yes' }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
-        if: ${{ env.PERFORM_ATTESTATION == 'yes' }}
+        if: ${{ env.PUSH_TO_REGISTRY == 'yes' }}
         with:
           subject-name: ${{ steps.parse-oci-segments.outputs.oci-name }}
           subject-digest: ${{ steps.parse-oci-segments.outputs.oci-digest }}
