@@ -298,6 +298,11 @@ When enabled, container init and exec processes are restricted to
 Other requested capabilities are removed from all five sets and logged.
 Exec requests cannot restore them.
 
+Hardened init processes must create a new mount namespace, rather than inherit
+or join one. A requested mount at `/dev` must be a private `tmpfs`; binding
+guest `/dev` is rejected. Disabled or exempt containers retain legacy mount
+handling, including existing `/dev` bind mounts.
+
 Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
 restore legacy handling without adding capabilities or devices. Kubernetes
 privileged mode does not imply an exemption. Anyone allowed to set the

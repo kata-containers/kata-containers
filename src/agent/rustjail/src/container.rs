@@ -352,11 +352,37 @@ pub fn init_child() {
     }
 }
 
+fn validate_mount_namespace(
+    init: bool,
+    hardened: bool,
+    namespaces: &[LinuxNamespace],
+) -> Result<()> {
+    if init && hardened {
+        let mut mounts = namespaces
+            .iter()
+            .filter(|ns| ns.typ() == oci::LinuxNamespaceType::Mount);
+        let private = mounts.next().is_some_and(|ns| {
+            ns.path()
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+        });
+        if !private || mounts.next().is_some() {
+            return Err(anyhow!(
+                "hardened containers must create exactly one private mount namespace"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn do_init_child(cwfd: RawFd) -> Result<()> {
     lazy_static::initialize(&NAMESPACES);
     lazy_static::initialize(&DEFAULT_DEVICES);
 
     let init = std::env::var(INIT)?.eq(format!("{}", true).as_str());
+    let guest_device_hardening = std::env::var(GUEST_DEVICE_HARDENING)?
+        .parse::<bool>()
+        .context("invalid child guest device hardening mode")?;
 
     let no_pivot = std::env::var(NO_PIVOT)?.eq(format!("{}", true).as_str());
     let crfd = std::env::var(CRFD_FD)?.parse::<i32>().unwrap();
@@ -435,6 +461,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
 
     // get namespace vector to join/new
     let nses = get_namespaces(linux);
+    validate_mount_namespace(init, guest_device_hardening, &nses)?;
 
     let mut userns = false;
     let mut to_new = CloneFlags::empty();
@@ -601,10 +628,18 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 &systemd_cm.paths,
                 &systemd_cm.mounts,
                 bind_device,
+                guest_device_hardening,
             )?;
         } else {
             let fs_cm = fs_cm.unwrap();
-            mount::init_rootfs(cfd_log, &spec, &fs_cm.paths, &fs_cm.mounts, bind_device)?;
+            mount::init_rootfs(
+                cfd_log,
+                &spec,
+                &fs_cm.paths,
+                &fs_cm.mounts,
+                bind_device,
+                guest_device_hardening,
+            )?;
         }
     }
 
@@ -2115,6 +2150,31 @@ mod tests {
     ) -> Result<U, anyhow::Error> {
         let (container, _dir) = new_linux_container();
         container.and_then(op)
+    }
+
+    #[test]
+    fn hardened_init_requires_a_new_mount_namespace() {
+        let private = LinuxNamespaceBuilder::default()
+            .typ(oci::LinuxNamespaceType::Mount)
+            .build()
+            .unwrap();
+        let joined = LinuxNamespaceBuilder::default()
+            .typ(oci::LinuxNamespaceType::Mount)
+            .path("/proc/1/ns/mnt")
+            .build()
+            .unwrap();
+        for namespaces in [
+            vec![],
+            vec![joined.clone()],
+            vec![private.clone(), joined.clone()],
+            vec![joined, private.clone()],
+            vec![private.clone(), private.clone()],
+        ] {
+            assert!(validate_mount_namespace(true, true, &namespaces).is_err());
+            assert!(validate_mount_namespace(true, false, &namespaces).is_ok());
+            assert!(validate_mount_namespace(false, true, &namespaces).is_ok());
+        }
+        assert!(validate_mount_namespace(true, true, &[private]).is_ok());
     }
 
     #[test]
