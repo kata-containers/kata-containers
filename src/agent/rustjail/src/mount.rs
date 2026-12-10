@@ -208,6 +208,7 @@ pub fn init_rootfs(
     cpath: &HashMap<String, String>,
     mounts: &HashMap<String, String>,
     bind_device: bool,
+    guest_device_hardening: bool,
 ) -> Result<()> {
     lazy_static::initialize(&OPTIONS);
     lazy_static::initialize(&PROPAGATION);
@@ -282,6 +283,12 @@ pub fn init_rootfs(
 
         let default_typ = String::new();
         let mount_typ = m.typ().as_ref().unwrap_or(&default_typ);
+        if guest_device_hardening
+            && Path::new(mount_dest) == Path::new("/dev")
+            && mount_typ != "tmpfs"
+        {
+            return Err(anyhow!("hardened container /dev must be a private tmpfs"));
+        }
         if mount_typ == "cgroup" {
             mount_cgroups(cfd_log, m, rootfs, flags, &data, cpath, mounts)?;
         } else {
@@ -1242,7 +1249,7 @@ mod tests {
         let mounts = HashMap::new();
 
         // there is no spec.linux, should fail
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
         assert!(
             ret.is_err(),
             "Should fail: there is no spec.linux. Got: {:?}",
@@ -1251,7 +1258,7 @@ mod tests {
 
         // there is no spec.Root, should fail
         spec.set_linux(Some(oci::Linux::default()));
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
         assert!(
             ret.is_err(),
             "should fail: there is no spec.Root. Got: {:?}",
@@ -1268,7 +1275,7 @@ mod tests {
         spec.set_root(Some(oci_root));
 
         // there is no spec.mounts, but should pass
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
         let _ = remove_dir_all(rootfs.path().join("dev"));
         let _ = create_dir(rootfs.path().join("dev"));
@@ -1285,7 +1292,7 @@ mod tests {
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
         // destination doesn't start with /, should fail
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
         assert!(
             ret.is_err(),
             "Should fail: destination doesn't start with '/'. Got: {:?}",
@@ -1303,7 +1310,7 @@ mod tests {
         oci_mount.set_options(Some(vec!["shared".into()]));
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
         spec.mounts_mut().as_mut().unwrap().pop();
         let _ = remove_dir_all(rootfs.path().join("dev"));
@@ -1317,8 +1324,15 @@ mod tests {
         oci_mount.set_options(Some(vec!["shared".into()]));
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, true);
+        assert!(ret.unwrap_err().to_string().contains("private tmpfs"));
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
+        let dev_mount = spec.mounts_mut().as_mut().unwrap().last_mut().unwrap();
+        dev_mount.set_typ(Some("tmpfs".into()));
+        dev_mount.set_source(Some("tmpfs".into()));
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, true);
+        assert!(ret.is_ok(), "private tmpfs should pass: {:?}", ret);
     }
 
     #[test]
