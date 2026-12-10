@@ -725,11 +725,14 @@ main() {
 
 	overlay_build_type="${build_type}"
 	case "${build_type}" in
-		pvm-experimental)
+		pvm-experimental|dragonball-pvm-experimental)
 			arch_target="${arch_target:-$(uname -m)}"
 			[[ "${arch_target}" == "x86_64" ]] || die "${build_type} only supports x86_64"
 			pvm_guest="true"
 			overlay_build_type=""
+			if [[ "${build_type}" == "dragonball-pvm-experimental" ]]; then
+				overlay_build_type="dragonball-experimental"
+			fi
 			kernel_version="${kernel_version:-$(get_from_kata_deps .assets.kernel-pvm-experimental.version)}"
 			kernel_url="${kernel_url:-$(get_from_kata_deps .assets.kernel-pvm-experimental.url)}"
 			kernel_ref="${kernel_ref:-$(get_from_kata_deps .assets.kernel-pvm-experimental.ref)}"

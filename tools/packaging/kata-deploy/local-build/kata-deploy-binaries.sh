@@ -142,6 +142,7 @@ options:
 	kernel
 	kernel-debug
 	kernel-dragonball-experimental
+	kernel-dragonball-pvm-experimental
 	kernel-experimental
 	kernel-nvidia-gpu
 	kernel-pvm-experimental
@@ -2150,7 +2151,7 @@ handle_build() {
 
 	kernel-dragonball-experimental) install_kernel_dragonball_experimental ;;
 
-	kernel-pvm-experimental) install_kernel_pvm_experimental "${build_target}" ;;
+	kernel-pvm-experimental|kernel-dragonball-pvm-experimental) install_kernel_pvm_experimental "${build_target}" ;;
 
 	kernel-nvidia-gpu-dragonball-experimental) install_kernel_nvidia_gpu_dragonball_experimental ;;
 
