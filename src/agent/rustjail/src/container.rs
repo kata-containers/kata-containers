@@ -693,7 +693,13 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     }
 
     if to_new.contains(CloneFlags::CLONE_NEWNS) {
-        mount::finish_rootfs(cfd_log, &spec, &oci_process, selinux_enabled)?;
+        mount::finish_rootfs(
+            cfd_log,
+            &spec,
+            &oci_process,
+            selinux_enabled,
+            guest_device_hardening,
+        )?;
     }
 
     if !oci_process.cwd().as_os_str().is_empty() {
