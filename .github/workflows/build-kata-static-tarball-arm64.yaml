@@ -289,7 +289,8 @@ jobs:
           retention-days: 15
           if-no-files-found: error
 
-  # We don't need the binaries installed in the rootfs as part of the release tarball, so can delete them now we've built the rootfs
+  # Delete rootfs build artifacts that the final bundles do not ship.
+  # Keep pause-image for the NVIDIA GPU bundle.
   remove-rootfs-binary-artifacts:
     name: remove-rootfs-binary-artifacts
     runs-on: ubuntu-24.04-arm
@@ -300,7 +301,6 @@ jobs:
         asset:
           - busybox
           - coco-guest-components
-          - pause-image
           - kernel-nvidia-gpu-modules
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-arm-${{ toJSON(matrix) }}
@@ -396,6 +396,56 @@ jobs:
           path: kata-build/kata-static-${{ matrix.asset }}.tar.zst
           retention-days: 15
           if-no-files-found: error
+
+  # Verify that the prebuilt NVIDIA GPU bundle can build a kata-deploy image.
+  build-nvgpu-tarball:
+    name: build-nvgpu-tarball
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    needs: [build-asset, build-asset-rootfs, build-asset-shim-v2, build-kata-tools-tarball, build-kata-deploy-components]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit-hash }}
+          allow-unsafe-pr-checkout: true
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Rebase atop of the latest target branch
+        run: |
+          ./tests/git-helper.sh "rebase-atop-of-the-latest-target-branch"
+        env:
+          TARGET_BRANCH: ${{ inputs.target-branch }}
+      - name: get-artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: kata-artifacts-arm64-*${{ inputs.tarball-suffix }}
+          path: kata-artifacts
+          merge-multiple: true
+      - name: get-kata-ctl
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: kata-tools-artifacts-arm64-kata-ctl${{ inputs.tarball-suffix }}
+          path: kata-artifacts
+          merge-multiple: true
+      - name: Build the nvgpu bundle from the prebuilt components
+        run: |
+          make install-prebuilt-artifacts
+          make nvgpu-tarball
+        env:
+          PREBUILT_ONLY: "yes"
+      # Validate the bundle can build a deploy image without publishing a registry tag.
+      - name: Build the kata-deploy image from the nvgpu bundle
+        run: |
+          bundle="$(mktemp -d)"
+          trap 'rm -rf "${bundle}"' EXIT
+          tar --zstd -xf kata-static.tar.zst -C "${bundle}"
+          ./tools/packaging/kata-deploy/local-build/kata-deploy-build-and-upload-payload.sh \
+            localhost/kata-deploy "" "${bundle}"
+        env:
+          PUSH_IMAGE: "false"
 
   build-kata-tools-tarball:
     permissions:
