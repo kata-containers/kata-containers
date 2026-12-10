@@ -129,6 +129,11 @@ pub struct BalloonDeviceMgr {
 }
 
 impl BalloonDeviceMgr {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn has_devices(&self) -> bool {
+        !self.info_list.is_empty()
+    }
+
     /// Inserts `balloon_cfg` in the virtio-balloon device configuration list.
     /// If an entry with the same id already exists, it will attempt to update
     /// the existing entry.

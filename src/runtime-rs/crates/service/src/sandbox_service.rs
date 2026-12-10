@@ -10,6 +10,8 @@ use std::{
 };
 
 use async_trait::async_trait;
+use common::error::map_runtime_error;
+use common::types::utils::sandbox_operation_timeout;
 use common::types::{SandboxRequest, SandboxResponse};
 use containerd_shim_protos::{sandbox_api, sandbox_async};
 use runtimes::RuntimeHandlerManager;
@@ -35,18 +37,37 @@ impl SandboxService {
         TtrpcResp: TryFrom<SandboxResponse>,
         <TtrpcResp as TryFrom<SandboxResponse>>::Error: std::fmt::Debug,
     {
-        let r = req.try_into().map_err(|err| {
-            ttrpc::Error::Others(format!("failed to translate from shim {err:?}"))
+        let mut r: SandboxRequest = req.try_into().map_err(|err| {
+            ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::INVALID_ARGUMENT,
+                format!("failed to translate sandbox request: {err:?}"),
+            ))
         })?;
+        match &mut r {
+            SandboxRequest::CheckpointSandbox(request) => {
+                request.operation_timeout = sandbox_operation_timeout(ctx.timeout_nano);
+            }
+            SandboxRequest::RestoreSandbox(request) => {
+                request.operation_timeout = sandbox_operation_timeout(ctx.timeout_nano);
+            }
+            _ => {}
+        }
         let logger = sl!().new(o!("stream id" =>  ctx.mh.stream_id));
         debug!(logger, "====> sandbox service {:?}", &r);
-        let resp = self
-            .handler
-            .handler_sandbox_message(r)
-            .await
-            .map_err(|err| {
-                ttrpc::Error::Others(format!("failed to handle sandbox message {err:?}"))
-            })?;
+        let response = if matches!(
+            &r,
+            SandboxRequest::CheckpointSandbox(_) | SandboxRequest::RestoreSandbox(_)
+        ) {
+            let handler = self.handler.clone();
+            tokio::spawn(async move { handler.handler_sandbox_message(r).await })
+                .await
+                .map_err(|err| {
+                    ttrpc::Error::Others(format!("sandbox operation worker failed: {err}"))
+                })?
+        } else {
+            self.handler.handler_sandbox_message(r).await
+        };
+        let resp = response.map_err(map_runtime_error)?;
         debug!(logger, "<==== sandbox service {:?}", &resp);
         resp.try_into()
             .map_err(|err| ttrpc::Error::Others(format!("failed to translate to shim {err:?}")))
@@ -72,5 +93,9 @@ impl_service!(
     wait_sandbox | sandbox_api::WaitSandboxRequest | sandbox_api::WaitSandboxResponse,
     sandbox_status | sandbox_api::SandboxStatusRequest | sandbox_api::SandboxStatusResponse,
     ping_sandbox | sandbox_api::PingRequest | sandbox_api::PingResponse,
-    shutdown_sandbox | sandbox_api::ShutdownSandboxRequest | sandbox_api::ShutdownSandboxResponse
+    shutdown_sandbox | sandbox_api::ShutdownSandboxRequest | sandbox_api::ShutdownSandboxResponse,
+    checkpoint_sandbox
+        | sandbox_api::CheckpointSandboxRequest
+        | sandbox_api::CheckpointSandboxResponse,
+    restore_sandbox | sandbox_api::RestoreSandboxRequest | sandbox_api::RestoreSandboxResponse
 );

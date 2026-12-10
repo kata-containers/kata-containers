@@ -14,6 +14,7 @@ use std::{
     collections::{hash_map::RandomState, HashMap},
     fmt,
     path::PathBuf,
+    time::Duration,
 };
 
 use crate::SandboxNetworkEnv;
@@ -22,6 +23,7 @@ use anyhow::{Context, Result};
 use kata_sys_util::validate;
 use kata_types::mount::Mount;
 use oci_spec::runtime as oci;
+use resource::rootfs::writable_snapshot::PreparedWritableRestore;
 use strum::Display;
 
 // DEFAULT_SHM_SIZE is the default shm size to be used in case host
@@ -134,6 +136,7 @@ impl ContainerProcess {
         &self.exec_id
     }
 }
+
 #[derive(Debug, Clone)]
 pub struct ContainerConfig {
     pub container_id: String,
@@ -148,7 +151,7 @@ pub struct ContainerConfig {
 
 #[derive(Debug, Clone, Display)]
 pub enum SandboxRequest {
-    CreateSandbox(Box<SandboxConfig>),
+    CreateSandbox(Box<CreateSandboxRequest>),
     StartSandbox(SandboxID),
     Platform(SandboxID),
     StopSandbox(StopSandboxRequest),
@@ -156,6 +159,22 @@ pub enum SandboxRequest {
     SandboxStatus(SandboxStatusRequest),
     Ping(SandboxID),
     ShutdownSandbox(SandboxID),
+    CheckpointSandbox(CheckpointSandboxRequest),
+    RestoreSandbox(Box<RestoreSandboxRequest>),
+}
+
+#[derive(Clone, Debug)]
+pub struct PrepareRestoreOptions {
+    pub checkpoint_path: String,
+    pub options: HashMap<String, String>,
+    pub operation_id: String,
+    pub container_names: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateSandboxRequest {
+    pub sandbox_config: SandboxConfig,
+    pub prepare_restore: Option<PrepareRestoreOptions>,
 }
 
 /// Response: sandbox response to shim
@@ -170,6 +189,107 @@ pub enum SandboxResponse {
     SandboxStatus(SandboxStatusInfo),
     Ping,
     ShutdownSandbox,
+    CheckpointSandbox,
+    RestoreSandbox(RestoreSandboxInfo),
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxCheckpointTask {
+    pub checkpoint_key: String,
+    pub task_id: String,
+    // Resolved by the runtime container manager before tasks are frozen. This
+    // is runtime-local metadata and is not part of the Sandbox API.
+    pub rootfs_device_ids: Vec<String>,
+    pub rootfs_external_device_ids: Vec<String>,
+    // Resolved from the rootfs resource. Checkpoint planning must use this
+    // instead of treating an arbitrary rootfs device as the writable layer.
+    pub writable_layer: Option<resource::rootfs::WritableLayer>,
+    // Derived from the existing CRI container status for writable-rootfs fidelity.
+    pub base_image: Option<BaseImageIdentity>,
+    // Host paths are intentionally omitted: they are live restore-time inputs,
+    // not checkpoint state.
+    pub reconnect_only_host_directories: Vec<ReconnectOnlyHostDirectory>,
+    pub has_undeclared_mounts: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BaseImageIdentity {
+    /// Canonical digest from CRI ContainerStatus.ImageRef. Restore must use
+    /// the same digest-pinned image reference.
+    OciImage { digest: String },
+}
+
+/// Guest-visible CRI mount semantics for a host directory that is deliberately
+/// reconnected, rather than checkpointed, by writable-rootfs restore.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReconnectOnlyHostDirectory {
+    pub destination: String,
+    pub readonly: bool,
+    pub propagation: i32,
+    pub selinux_relabel: bool,
+    pub recursive_read_only: bool,
+    // OCI mount options affect guest-visible mount behavior. They are
+    // checkpoint metadata only; host paths and virtio-fs transport state are
+    // deliberately excluded.
+    pub mount_options: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckpointSandboxRequest {
+    pub sandbox_id: String,
+    pub operation_id: String,
+    pub output_path: String,
+    pub tasks: Vec<SandboxCheckpointTask>,
+    pub options: HashMap<String, String>,
+    // Derived from the transport context. It is not a Sandbox API field.
+    pub operation_timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxRestoreTask {
+    pub checkpoint_key: String,
+    pub task_id: String,
+    pub base_image: Option<BaseImageIdentity>,
+    // Derived from the restore CRI container config.
+    pub reconnect_only_host_directories: Vec<ReconnectOnlyHostDirectory>,
+    pub has_undeclared_mounts: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RestoreSandboxRequest {
+    pub sandbox_id: String,
+    pub operation_id: String,
+    pub sandbox_config: SandboxConfig,
+    pub checkpoint_path: String,
+    pub options: HashMap<String, String>,
+    pub tasks: Vec<SandboxRestoreTask>,
+    // Derived from the transport context. It is not a Sandbox API field.
+    pub operation_timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RestoredSandboxTask {
+    pub checkpoint_key: String,
+    pub task_id: String,
+    pub mode: RestoredTaskMode,
+}
+
+#[derive(Clone, Debug)]
+pub enum RestoredTaskMode {
+    FullVm {
+        rootfs_device_ids: Vec<String>,
+    },
+    ColdWritableRootfs {
+        prepared: PreparedWritableRestore,
+        reconnect_only_host_directories: Vec<ReconnectOnlyHostDirectory>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct RestoreSandboxInfo {
+    pub tasks: Vec<RestoredSandboxTask>,
+    pub pid: u32,
+    pub created_at: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Debug)]
