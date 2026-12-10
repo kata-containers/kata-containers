@@ -12,6 +12,7 @@ use json_patch::{patch, Patch};
 use log::debug;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -28,6 +29,13 @@ pub struct Settings {
     pub common: policy::CommonData,
     pub mount_destinations: Vec<String>,
     pub sandbox: policy::SandboxData,
+
+    /// Source regexes of the system file mounts that the runtime adds for
+    /// workload containers in the Sandbox API, by mount destination. They
+    /// replace the other_container sources when cluster_config.runtime_api
+    /// is "sandbox".
+    #[serde(default)]
+    pub sandbox_api_mount_sources: BTreeMap<String, String>,
 }
 
 /// Volume settings loaded from genpolicy-settings.json.
@@ -160,5 +168,61 @@ impl Settings {
                     Please use <request_defaults.ExecProcessRequest.allowed_commands> instead.");
             }
         }
+
+        if settings.cluster_config.runtime_api == policy::RuntimeApi::Sandbox {
+            // A mount without an entry would keep its Task API source.
+            for destination in ["/etc/hostname", "/etc/resolv.conf"] {
+                if !settings.sandbox_api_mount_sources.contains_key(destination) {
+                    panic!("The settings field <sandbox_api_mount_sources> has no source for {destination}, \
+                        which <cluster_config.runtime_api> \"sandbox\" needs.");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_patched(patch_ops: Value) -> Settings {
+        let dir = tempfile::tempdir().unwrap();
+        let mut value: Value =
+            serde_json::from_str(include_str!("../genpolicy-settings.json")).unwrap();
+        patch(
+            &mut value,
+            &serde_json::from_value::<Patch>(patch_ops).unwrap(),
+        )
+        .unwrap();
+        let path = dir.path().join("genpolicy-settings.json");
+        fs::write(&path, value.to_string()).unwrap();
+        Settings::new(path.to_str().unwrap())
+    }
+
+    #[test]
+    fn sandbox_api_settings_load() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "replace", "path": "/cluster_config/runtime_api", "value": "sandbox"}
+        ]));
+        assert_eq!(
+            settings.cluster_config.runtime_api,
+            policy::RuntimeApi::Sandbox
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no source for /etc/resolv.conf")]
+    fn sandbox_api_needs_a_source_for_each_system_file() {
+        load_patched(serde_json::json!([
+            {"op": "replace", "path": "/cluster_config/runtime_api", "value": "sandbox"},
+            {"op": "remove", "path": "/sandbox_api_mount_sources/~1etc~1resolv.conf"}
+        ]));
+    }
+
+    #[test]
+    fn task_api_does_not_need_sandbox_sources() {
+        load_patched(serde_json::json!([
+            {"op": "remove", "path": "/sandbox_api_mount_sources"}
+        ]));
     }
 }
