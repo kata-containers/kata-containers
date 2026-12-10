@@ -38,8 +38,10 @@ readonly KERNEL_DEBUG_ENABLED=${KERNEL_DEBUG_ENABLED:-"no"}
 
 #Path to kernel directory
 kernel_path=""
-#Experimental kernel support. Pull from virtio-fs GitLab instead of kernel.org
+# Optional kernel build type and its existing config and patch overlays
 build_type=""
+overlay_build_type=""
+pvm_guest="false"
 #Force generate config when setup
 force_setup_generate_config="false"
 #GPU kernel support
@@ -146,7 +148,7 @@ get_git_kernel() {
 	fi
 	pushd "${kernel_path}"
 	git fetch --depth 1 origin "${kernel_ref}"
-	git checkout "${kernel_ref}"
+	git checkout --detach FETCH_HEAD
 	popd
 }
 
@@ -254,11 +256,11 @@ get_kernel_frag_path() {
 	common_configs="$(grep ${exclude_tags} "${common_path}"/*.conf -L)"
 
 	local extra_configs=""
-	if [[ "${build_type}" != "" ]];then
+	if [[ -n "${overlay_build_type}" ]]; then
 		local build_type_dir
-		build_type_dir=$(readlink -m "${arch_path}/../build-type/${build_type}")
+		build_type_dir=$(readlink -m "${arch_path}/../build-type/${overlay_build_type}")
 		if [[ ! -d "${build_type_dir}" ]]; then
-			die "No config fragments dir for ${build_type}: ${build_type_dir}"
+			die "No config fragments dir for ${overlay_build_type}: ${build_type_dir}"
 		fi
 		extra_configs=$(find "${build_type_dir}" -name '*.conf')
 		if [[ "${extra_configs}" == "" ]];then
@@ -277,8 +279,9 @@ get_kernel_frag_path() {
 	# handle specific cases, then add the path definition and search/list/cat
 	# here.
 	local all_configs="${common_configs} ${arch_configs}"
-	if [[ ${build_type} != "" ]]; then
-		all_configs="${all_configs} ${extra_configs}"
+	all_configs+=" ${extra_configs}"
+	if [[ "${pvm_guest}" == "true" ]]; then
+		all_configs+=" ${default_config_frags_dir}/build-type/pvm-experimental/pvm.conf"
 	fi
 
 	if [[ "${gpu_vendor}" != "" ]];then
@@ -470,7 +473,7 @@ setup_kernel() {
 	local major_kernel
 	major_kernel=$(get_major_kernel_version "${kernel_version}")
 	local patches_dir_for_version="${patches_path}/${major_kernel}.x"
-	local build_type_patches_dir="${patches_path}/${major_kernel}.x/${build_type}"
+	local build_type_patches_dir="${patches_dir_for_version}/${overlay_build_type}"
 
 	[[ -n "${arch_target}" ]] || arch_target="$(uname -m)"
 	arch_target=$(arch_to_kernel "${arch_target}")
@@ -481,7 +484,7 @@ setup_kernel() {
 	"${packaging_scripts_dir}/apply_patches.sh" "${patches_dir_for_version}"
 
 	# Apply version specific patches for build_type build
-	if [[ "${build_type}" != "" ]] ;then
+	if [[ -n "${overlay_build_type}" ]]; then
 		info "Apply build_type patches from ${build_type_patches_dir}"
 		"${packaging_scripts_dir}/apply_patches.sh" "${build_type_patches_dir}"
 	fi
@@ -719,6 +722,19 @@ main() {
 			fi
 		fi
 	fi
+
+	overlay_build_type="${build_type}"
+	case "${build_type}" in
+		pvm-experimental)
+			arch_target="${arch_target:-$(uname -m)}"
+			[[ "${arch_target}" == "x86_64" ]] || die "${build_type} only supports x86_64"
+			pvm_guest="true"
+			overlay_build_type=""
+			kernel_version="${kernel_version:-$(get_from_kata_deps .assets.kernel-pvm-experimental.version)}"
+			kernel_url="${kernel_url:-$(get_from_kata_deps .assets.kernel-pvm-experimental.url)}"
+			kernel_ref="${kernel_ref:-$(get_from_kata_deps .assets.kernel-pvm-experimental.ref)}"
+			;;
+	esac
 
 	# If not kernel version take it from versions.yaml
 	if [[ -z "${kernel_version}" ]]; then
