@@ -7,6 +7,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: pod-istio
+  annotations:
+    io.katacontainers.container.guest_device_hardening_exemptions: '["test-container"]'
 spec:
   restartPolicy: Never
   containers:

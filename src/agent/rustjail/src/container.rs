@@ -1017,19 +1017,7 @@ impl BaseContainer for LinuxContainer {
         }
         let linux = spec.linux().as_ref().unwrap();
 
-        if p.oci.capabilities().is_none() {
-            // No capabilities, inherit from container process
-            let process = spec
-                .process()
-                .as_ref()
-                .ok_or_else(|| anyhow!("no process config"))?;
-            p.oci.set_capabilities(Some(
-                process
-                    .capabilities()
-                    .clone()
-                    .ok_or_else(|| anyhow!("missing process capabilities"))?,
-            ));
-        }
+        self.prepare_process(&mut p.oci)?;
 
         let (pfd_log, cfd_log) = unistd::pipe().context("failed to create pipe")?;
 
@@ -1741,17 +1729,46 @@ fn setid(uid: Uid, gid: Gid) -> Result<()> {
 }
 
 impl LinuxContainer {
+    fn prepare_process(&self, process: &mut oci::Process) -> Result<()> {
+        if process.capabilities().is_none() {
+            let init = self
+                .config
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.process().as_ref())
+                .ok_or_else(|| anyhow!("no process config"))?;
+            process.set_capabilities(Some(
+                init.capabilities()
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing process capabilities"))?,
+            ));
+        }
+        if self.config.guest_device_hardening {
+            capabilities::harden_process(process);
+        }
+        Ok(())
+    }
+
     pub fn new<T: Into<String> + Display + Clone>(
         id: T,
         base: T,
         devcg_info: Option<Arc<RwLock<DevicesCgroupInfo>>>,
-        config: Config,
+        mut config: Config,
         logger: &Logger,
     ) -> Result<Self> {
         let base = base.into();
         let id = id.into();
         let root = format!("{}/{}", base.as_str(), id.as_str());
         info!(logger, "container guest device hardening"; "cid" => &id, "enabled" => config.guest_device_hardening);
+        if config.guest_device_hardening {
+            if let Some(process) = config
+                .spec
+                .as_mut()
+                .and_then(|spec| spec.process_mut().as_mut())
+            {
+                capabilities::harden_process(process);
+            }
+        }
 
         // validate oci spec
         validator::validate(&config)?;
@@ -2098,6 +2115,88 @@ mod tests {
     ) -> Result<U, anyhow::Error> {
         let (container, _dir) = new_linux_container();
         container.and_then(op)
+    }
+
+    #[test]
+    fn guest_device_hardening_applies_to_init_and_exec() {
+        use kata_types::annotations::{
+            cri_containerd, KATA_ANNO_CONTAINER_GUEST_DEVICE_HARDENING_EXEMPTIONS,
+        };
+        use std::collections::HashSet;
+
+        let all = HashSet::from([oci::Capability::Chown, oci::Capability::SysAdmin]);
+        let mut requested = oci::LinuxCapabilities::default();
+        requested.set_bounding(Some(all.clone()));
+        requested.set_effective(Some(all.clone()));
+        requested.set_permitted(Some(all.clone()));
+        requested.set_inheritable(Some(all.clone()));
+        requested.set_ambient(Some(all.clone()));
+        for configured in [false, true] {
+            for name in ["my-container", "sidecar"] {
+                let dir = tempdir().unwrap();
+                let mut opts = create_dummy_opts();
+                let spec = opts.spec.as_mut().unwrap();
+                spec.set_annotations(Some(HashMap::from([
+                    (
+                        KATA_ANNO_CONTAINER_GUEST_DEVICE_HARDENING_EXEMPTIONS.into(),
+                        r#"["my-container"]"#.into(),
+                    ),
+                    (cri_containerd::CONTAINER_NAME_LABEL_KEY.into(), name.into()),
+                ])));
+                let mut init = oci::Process::default();
+                init.set_capabilities(Some(requested.clone()));
+                spec.set_process(Some(init));
+                opts.guest_device_hardening =
+                    crate::guest_hardening::enabled(spec, configured).unwrap();
+                let hardened = opts.guest_device_hardening;
+                let container =
+                    LinuxContainer::new(name, dir.path().to_str().unwrap(), None, opts, &sl())
+                        .unwrap();
+                let init_caps = container
+                    .config
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .process()
+                    .as_ref()
+                    .unwrap()
+                    .capabilities()
+                    .clone();
+                for caps in [None, Some(requested.clone())] {
+                    let mut exec = oci::Process::default();
+                    exec.set_capabilities(caps);
+                    container.prepare_process(&mut exec).unwrap();
+                    assert_eq!(exec.capabilities(), &init_caps);
+                    let caps = exec.capabilities().as_ref().unwrap();
+                    for set in [
+                        caps.bounding(),
+                        caps.effective(),
+                        caps.permitted(),
+                        caps.inheritable(),
+                        caps.ambient(),
+                    ] {
+                        assert_eq!(
+                            set.as_ref().unwrap().contains(&oci::Capability::SysAdmin),
+                            !hardened
+                        );
+                        assert!(set.as_ref().unwrap().contains(&oci::Capability::Chown));
+                    }
+                }
+                let mut reduced = oci::Process::default();
+                let mut caps = requested.clone();
+                caps.set_effective(Some(HashSet::new()));
+                reduced.set_capabilities(Some(caps));
+                container.prepare_process(&mut reduced).unwrap();
+                assert!(reduced
+                    .capabilities()
+                    .as_ref()
+                    .unwrap()
+                    .effective()
+                    .as_ref()
+                    .unwrap()
+                    .is_empty());
+            }
+        }
     }
 
     #[test]

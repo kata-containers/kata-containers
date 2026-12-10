@@ -286,6 +286,29 @@ supervisor for managing the containers and the [workload](#workload)
 running within those containers. Only a single agent process is run
 for each VM created.
 
+### Guest device hardening
+
+The runtime-rs templates enable `guest_device_hardening` in `[agent.kata]`.
+Both the configuration parser and agent code default to `false` when omitted,
+preserving existing custom configurations and Go runtime defaults.
+
+When enabled, container init and exec processes are restricted to
+`AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`,
+`NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`.
+Other requested capabilities are removed from all five sets and logged.
+Exec requests cannot restore them.
+
+Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
+restore legacy handling without adding capabilities or devices. Kubernetes
+privileged mode does not imply an exemption. Anyone allowed to set the
+annotation can bypass these restrictions; an exempt container can weaken
+isolation for the whole guest VM. Generated guest policy requires the exact
+authorized exemption value.
+
+These controls trust the guest kernel, agent and guest hooks. They do not
+revoke device descriptors or writable mappings supplied by trusted guest
+processes, and are not protection against a compromised guest kernel.
+
 ### Agent communications protocol
 
 The agent communicates with the other Kata components (primarily the
