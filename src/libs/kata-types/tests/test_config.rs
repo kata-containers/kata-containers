@@ -28,6 +28,30 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn guest_device_hardening_defaults_and_kernel_transport() {
+        use kata_types::config::{Agent, GUEST_DEVICE_HARDENING_OPTION};
+
+        assert!(!Agent::default().guest_device_hardening);
+        for (setting, expected) in [("", false), ("false", false), ("true", true)] {
+            let mut config = TomlConfig::default();
+            config.runtime.agent_name = "kata".into();
+            let content = if setting.is_empty() {
+                String::new()
+            } else {
+                format!("guest_device_hardening = {setting}")
+            };
+            let agent: Agent = toml::from_str(&content).unwrap();
+            assert_eq!(agent.guest_device_hardening, expected);
+            config.agent.insert("kata".into(), agent);
+            assert_eq!(
+                config.get_agent_kernel_params().unwrap()[GUEST_DEVICE_HARDENING_OPTION],
+                expected.to_string()
+            );
+        }
+        assert!(toml::from_str::<Agent>("guest_device_hardening = 'true'").is_err());
+    }
+
+    #[test]
     fn test_factory_template_pool_config() {
         QemuConfig::new().register();
         let legacy = concat!(

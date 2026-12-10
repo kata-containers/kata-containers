@@ -63,6 +63,8 @@ pub const LAUNCH_PROCESS_TIMEOUT_OPTION: &str = "agent.launch_process_timeout";
 pub const PASSFD_LISTENER_PORT: &str = "agent.passfd_listener_port";
 /// Option enabling translation of VISIBLE_CDI_DEVICES into CDI GPU requests
 pub const VISIBLE_CDI_DEVICES_OPTION: &str = "agent.visible_cdi_devices";
+/// Agent kernel parameter controlling guest device hardening.
+pub const GUEST_DEVICE_HARDENING_OPTION: &str = "agent.guest_device_hardening";
 
 /// Trait to manipulate global Kata configuration information.
 pub trait ConfigPlugin: Send + Sync {
@@ -216,6 +218,10 @@ impl TomlConfig {
     pub fn get_agent_kernel_params(&self) -> Result<BTreeMap<String, String>> {
         let mut kv = BTreeMap::new();
         if let Some(cfg) = self.agent.get(&self.runtime.agent_name) {
+            kv.insert(
+                GUEST_DEVICE_HARDENING_OPTION.to_string(),
+                cfg.guest_device_hardening.to_string(),
+            );
             if cfg.debug {
                 kv.insert(LOG_LEVEL_OPTION.to_string(), LOG_LEVEL_DEBUG.to_string());
             }

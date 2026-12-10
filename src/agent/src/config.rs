@@ -14,6 +14,7 @@ use tracing::instrument;
 use url::Url;
 
 use kata_types::config::default::DEFAULT_AGENT_VSOCK_PORT;
+use kata_types::config::GUEST_DEVICE_HARDENING_OPTION;
 
 const DEBUG_CONSOLE_FLAG: &str = "agent.debug_console";
 const TRACE_MODE_OPTION: &str = "agent.trace";
@@ -133,6 +134,7 @@ pub struct AgentConfig {
     pub cdi_timeout: time::Duration,
     pub launch_process_timeout: time::Duration,
     pub visible_cdi_devices: bool,
+    pub guest_device_hardening: bool,
     pub debug_console_vport: i32,
     pub log_vport: i32,
     pub container_pipe_size: i32,
@@ -167,6 +169,7 @@ pub struct AgentConfigBuilder {
     pub cdi_timeout: Option<time::Duration>,
     pub launch_process_timeout: Option<time::Duration>,
     pub visible_cdi_devices: Option<bool>,
+    pub guest_device_hardening: Option<bool>,
     pub debug_console_vport: Option<i32>,
     pub log_vport: Option<i32>,
     pub container_pipe_size: Option<i32>,
@@ -262,6 +265,7 @@ impl Default for AgentConfig {
             cdi_timeout: DEFAULT_CDI_TIMEOUT,
             launch_process_timeout: DEFAULT_LAUNCH_PROCESS_TIMEOUT,
             visible_cdi_devices: false,
+            guest_device_hardening: false,
             debug_console_vport: 0,
             log_vport: 0,
             container_pipe_size: DEFAULT_CONTAINER_PIPE_SIZE,
@@ -304,6 +308,7 @@ impl FromStr for AgentConfig {
         config_override!(agent_config_builder, agent_config, cdi_timeout);
         config_override!(agent_config_builder, agent_config, launch_process_timeout);
         config_override!(agent_config_builder, agent_config, visible_cdi_devices);
+        config_override!(agent_config_builder, agent_config, guest_device_hardening);
         config_override!(agent_config_builder, agent_config, debug_console_vport);
         config_override!(agent_config_builder, agent_config, log_vport);
         config_override!(agent_config_builder, agent_config, container_pipe_size);
@@ -397,9 +402,26 @@ impl FromStr for AgentConfig {
 }
 
 impl AgentConfig {
+    pub fn from_cmdline(file: &str, args: Vec<String>) -> Result<AgentConfig> {
+        let mut config = Self::load_config(file, args)?;
+        // The runtime's explicit setting also applies when the image selects an agent config file.
+        for param in fs::read_to_string(file)?.split_ascii_whitespace() {
+            if param == GUEST_DEVICE_HARDENING_OPTION
+                || param.starts_with(&format!("{GUEST_DEVICE_HARDENING_OPTION}="))
+            {
+                config.guest_device_hardening = param
+                    .strip_prefix(&format!("{GUEST_DEVICE_HARDENING_OPTION}="))
+                    .context("guest_device_hardening requires an explicit true or false")?
+                    .parse()
+                    .context("guest_device_hardening must be true or false")?;
+            }
+        }
+        Ok(config)
+    }
+
     #[instrument]
     #[allow(clippy::redundant_closure_call)]
-    pub fn from_cmdline(file: &str, args: Vec<String>) -> Result<AgentConfig> {
+    fn load_config(file: &str, args: Vec<String>) -> Result<AgentConfig> {
         // If config file specified in the args, generate our config from it
         let config_position = args.iter().position(|a| a == "--config" || a == "-c");
         if let Some(config_position) = config_position {
@@ -882,6 +904,67 @@ mod tests {
         assert!(!config.debug_console);
         assert_eq!(config.log_level, DEFAULT_LOG_LEVEL);
         assert_eq!(config.hotplug_timeout, DEFAULT_HOTPLUG_TIMEOUT);
+    }
+
+    #[test]
+    fn guest_device_hardening_config_precedence() {
+        let dir = tempdir().unwrap();
+        let cmdline = dir.path().join("cmdline");
+        let config_file = dir.path().join("agent.toml");
+        assert!(!AgentConfig::default().guest_device_hardening);
+        for file_value in [false, true] {
+            fs::write(
+                &config_file,
+                format!("guest_device_hardening = {file_value}"),
+            )
+            .unwrap();
+            for use_args in [false, true] {
+                for override_value in [None, Some(false), Some(true)] {
+                    let mut contents = if use_args {
+                        String::new()
+                    } else {
+                        format!("agent.config_file={}", config_file.display())
+                    };
+                    if let Some(value) = override_value {
+                        contents.push_str(&format!(" agent.guest_device_hardening={value}"));
+                    }
+                    fs::write(&cmdline, contents).unwrap();
+                    let args = if use_args {
+                        vec!["--config".into(), config_file.to_str().unwrap().into()]
+                    } else {
+                        vec![]
+                    };
+                    let config =
+                        AgentConfig::from_cmdline(cmdline.to_str().unwrap(), args).unwrap();
+                    assert_eq!(
+                        config.guest_device_hardening,
+                        override_value.unwrap_or(file_value)
+                    );
+                }
+            }
+        }
+        for (contents, expected) in [
+            ("", false),
+            ("agent.guest_device_hardening=true", true),
+            ("agent.guest_device_hardening=false", false),
+        ] {
+            fs::write(&cmdline, contents).unwrap();
+            assert_eq!(
+                AgentConfig::from_cmdline(cmdline.to_str().unwrap(), vec![])
+                    .unwrap()
+                    .guest_device_hardening,
+                expected
+            );
+        }
+        for value in ["", "yes", "1", "true=false"] {
+            fs::write(&cmdline, format!("agent.guest_device_hardening={value}")).unwrap();
+            assert!(AgentConfig::from_cmdline(cmdline.to_str().unwrap(), vec![]).is_err());
+        }
+        fs::write(&cmdline, "agent.guest_device_hardening").unwrap();
+        assert!(AgentConfig::from_cmdline(cmdline.to_str().unwrap(), vec![]).is_err());
+        assert!("guest_device_hardening = 'true'"
+            .parse::<AgentConfig>()
+            .is_err());
     }
 
     #[test]
@@ -1487,9 +1570,11 @@ mod tests {
         // Ensure that the env has precedence over agent config file
         env::set_var("KATA_AGENT_SERVER_ADDR", "unix:///tmp/overwrite.socket");
 
-        let config =
-            AgentConfig::from_cmdline("", vec!["--config".to_string(), filename.to_string()])
-                .expect("Failed to parse command line");
+        let config = AgentConfig::from_cmdline(
+            "/dev/null",
+            vec!["--config".to_string(), filename.to_string()],
+        )
+        .expect("Failed to parse command line");
 
         env::remove_var("KATA_AGENT_SERVER_ADDR");
 

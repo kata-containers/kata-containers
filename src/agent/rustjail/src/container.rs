@@ -76,6 +76,7 @@ use kata_sys_util::validate::valid_env;
 pub const EXEC_FIFO_FILENAME: &str = "exec.fifo";
 
 const INIT: &str = "INIT";
+const GUEST_DEVICE_HARDENING: &str = "GUEST_DEVICE_HARDENING";
 const NO_PIVOT: &str = "NO_PIVOT";
 const CRFD_FD: &str = "CRFD_FD";
 const CWFD_FD: &str = "CWFD_FD";
@@ -1182,6 +1183,10 @@ impl BaseContainer for LinuxContainer {
             .stdout(child_stdout)
             .stderr(child_stderr)
             .env(INIT, format!("{}", p.init))
+            .env(
+                GUEST_DEVICE_HARDENING,
+                self.config.guest_device_hardening.to_string(),
+            )
             .env(NO_PIVOT, format!("{}", self.config.no_pivot_root))
             .env(CRFD_FD, format!("{}", crfd.as_fd().as_raw_fd()))
             .env(CWFD_FD, format!("{}", cwfd.as_fd().as_raw_fd()))
@@ -2064,6 +2069,7 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            guest_device_hardening: false,
         }
     }
 

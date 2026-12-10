@@ -248,6 +248,8 @@ guest_swap_size_percent = 100
 guest_swap_create_threshold_secs = 60
 
 [agent.@PROJECT_TYPE@]
+# Restrict container capabilities, mounts and guest device access.
+guest_device_hardening = true
 container_pipe_size = @PIPESIZE@
 # If enabled, make the agent display debug-level messages.
 # (default: disabled)

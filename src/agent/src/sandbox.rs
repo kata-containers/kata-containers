@@ -980,6 +980,7 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            guest_device_hardening: false,
         }
     }
 
