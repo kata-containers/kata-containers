@@ -56,6 +56,16 @@ pub fn get_policy_mounts(
                 }
             }
 
+            if !is_pause_container
+                && settings.cluster_config.runtime_api == policy::RuntimeApi::Sandbox
+            {
+                if let Some(guest_source) =
+                    settings.sandbox_api_mount_sources.get(&mount.destination)
+                {
+                    mount.source = guest_source.clone();
+                }
+            }
+
             if let Some(policy_mount) = p_mounts
                 .iter_mut()
                 .find(|m| m.destination.eq(&s_mount.destination))
