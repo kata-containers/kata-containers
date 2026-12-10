@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::cgroup::CGROUP_PATH;
-use crate::mglru::{self, MGenLRU};
+use crate::mglru::{self, HostMemcgs, MGenLRU};
 use crate::timer::Timeout;
 use crate::{debug, error, info, trace, warn};
 use crate::{proc, psi};
@@ -579,10 +579,7 @@ impl MemCgroups {
         }
     }
 
-    fn remove_changed(
-        &mut self,
-        mg_hash: &HashMap<String, (usize, usize, HashMap<usize, MGenLRU>)>,
-    ) {
+    fn remove_changed(&mut self, mg_hash: &HostMemcgs) {
         self.config_map.retain(|period, period_cgs| {
             period_cgs.cgs.retain(|conf, path_cgs| {
                 path_cgs.retain(|path, numa| {
@@ -622,11 +619,7 @@ impl MemCgroups {
         });
     }
 
-    fn update_and_add(
-        &mut self,
-        mg_hash: &HashMap<String, (usize, usize, HashMap<usize, MGenLRU>)>,
-        update_cgroups: bool,
-    ) {
+    fn update_and_add(&mut self, mg_hash: &HostMemcgs, update_cgroups: bool) {
         for (path, (id, ino, hmg)) in mg_hash {
             if *id == 0 {
                 debug!(
