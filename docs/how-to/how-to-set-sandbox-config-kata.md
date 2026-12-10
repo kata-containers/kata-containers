@@ -175,7 +175,9 @@ an empty array exempts nothing.
 Names match the containerd or CRI-O container-name OCI annotation exactly.
 Unmatched names do not affect other containers; missing identity does not
 grant an exemption. The Pod sandbox cannot be exempted by name. Configure the
-container engine to forward the Pod annotation and container identity; see
+container engine to forward the Pod annotation and container identity.
+`kata-deploy` forwards this exact Pod annotation by default, independently of
+the hypervisor `enable_annotations` list. For other deployments, see
 [containerd configuration](#containerd-configuration).
 
 The decision is made before device and storage setup and retained for exec.
