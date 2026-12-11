@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
+use tracing::instrument;
 
 #[derive(Debug)]
 pub struct Firecracker {
@@ -59,6 +60,7 @@ impl Firecracker {
 
 #[async_trait]
 impl Hypervisor for Firecracker {
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -70,6 +72,7 @@ impl Hypervisor for Firecracker {
         inner.prepare_vm(id, netns, selinux_label).await
     }
 
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.start_vm(timeout).await
