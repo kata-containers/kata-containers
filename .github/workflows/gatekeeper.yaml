@@ -13,11 +13,31 @@ on:
       - edited
       - labeled
       - unlabeled
+  # Allows a maintainer to run a (possibly modified) gatekeeper against an
+  # existing PR, which is the only way to try out gatekeeper changes before
+  # they are merged. Only users with write access can dispatch a workflow.
+  workflow_dispatch:
+    inputs:
+      review-pr:
+        description: 'PR number to review (target branch and head are looked up). The result is shown in this run, not on the PR'
+        required: true
+        type: string
+      gatekeeper-ref:
+        description: 'Branch/ref to take the gatekeeper scripts from (default: the target branch)'
+        required: false
+        type: string
+        default: ''
+      gatekeeper-pr:
+        description: 'PR number to take the gatekeeper scripts from (used if gatekeeper-ref is not set)'
+        required: false
+        type: string
+        default: ''
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Dispatched runs must not cancel the run triggered by the PR itself.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('dispatch-{0}', inputs.review-pr) }}
   cancel-in-progress: true
 
 jobs:
@@ -31,25 +51,80 @@ jobs:
       issues: read # needed to check issue labels
       pull-requests: read # needed to check PR labels and status
     steps:
+      # For workflow_dispatch only: look up the PR to review and work out
+      # where the gatekeeper scripts should come from.
+      - name: Resolve the PR under review
+        id: pr-details
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REVIEW_PR: ${{ inputs.review-pr }}
+          GATEKEEPER_REF: ${{ inputs.gatekeeper-ref }}
+          GATEKEEPER_PR: ${{ inputs.gatekeeper-pr }}
+        run: |
+          set -euo pipefail
+          for number in "${REVIEW_PR}" "${GATEKEEPER_PR}"; do
+            if [[ -n "${number}" && ! "${number}" =~ ^[0-9]+$ ]]; then
+              echo "'${number}' is not a PR number" >&2
+              exit 1
+            fi
+          done
+          pr_json=$(gh api "repos/${REPO}/pulls/${REVIEW_PR}")
+          base_ref=$(jq -r .base.ref <<<"${pr_json}")
+          if [[ -n "${GATEKEEPER_REF}" ]]; then
+            if [[ "${GATEKEEPER_REF}" == *$'\n'* ]]; then
+              echo "gatekeeper-ref must not contain a newline" >&2
+              exit 1
+            fi
+            gatekeeper_ref="${GATEKEEPER_REF}"
+          elif [[ -n "${GATEKEEPER_PR}" ]]; then
+            gatekeeper_ref="refs/pull/${GATEKEEPER_PR}/head"
+          else
+            gatekeeper_ref="${base_ref}"
+          fi
+          {
+            echo "head-sha=$(jq -r .head.sha <<<"${pr_json}")"
+            echo "base-ref=${base_ref}"
+            echo "gatekeeper-ref=${gatekeeper_ref}"
+          } >> "${GITHUB_OUTPUT}"
+        shell: bash
+      # The gatekeeper scripts and required-tests.yaml are taken from the
+      # target branch, never from the PR being reviewed. This workflow runs
+      # with the base repository's token, so it must not execute anything the
+      # PR controls, and a PR must not be able to change what it is judged by.
+      # The only exception is a workflow_dispatch run with gatekeeper-ref or
+      # gatekeeper-pr set, where whoever dispatched it chose what to run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.base.ref || steps.pr-details.outputs.gatekeeper-ref }}
+          sparse-checkout: tools/testing/gatekeeper
+          path: trusted
+          persist-credentials: false
+      # The PR head is only used as data, for skips.py to diff against the
+      # target branch. Nothing from it is executed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || steps.pr-details.outputs.head-sha }}
           allow-unsafe-pr-checkout: true
           fetch-depth: 0
+          path: pr
           persist-credentials: false
       - id: gatekeeper
         env:
-          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref || steps.pr-details.outputs.base-ref }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMMIT_HASH: ${{ github.event.pull_request.head.sha }}
-          GH_PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_HASH: ${{ github.event.pull_request.head.sha || steps.pr-details.outputs.head-sha }}
+          GH_PR_NUMBER: ${{ github.event.pull_request.number || inputs.review-pr }}
+        working-directory: pr
         run: |
           #!/usr/bin/env bash -x
-          mapfile -t lines < <(python3 tools/testing/gatekeeper/skips.py -t)
+          gatekeeper="${GITHUB_WORKSPACE}/trusted/tools/testing/gatekeeper"
+          mapfile -t lines < <(python3 "${gatekeeper}/skips.py" -t)
           export REQUIRED_JOBS="${lines[0]}"
           export REQUIRED_REGEXPS="${lines[1]}"
           echo "REQUIRED_JOBS: $REQUIRED_JOBS"
           echo "REQUIRED_REGEXPS: $REQUIRED_REGEXPS"
-          python3 tools/testing/gatekeeper/jobs.py
+          python3 "${gatekeeper}/jobs.py"
           exit $?
         shell: /usr/bin/bash -x {0}

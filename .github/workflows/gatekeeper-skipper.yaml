@@ -20,9 +20,8 @@ on:
         required: true
         type: string
       target-branch:
-        required: false
+        required: true
         type: string
-        default: ""
     outputs:
       skip_build:
         value: ${{ jobs.skipper.outputs.skip_build }}
@@ -50,15 +49,27 @@ jobs:
       skip_static: ${{ steps.skipper.outputs.skip_static }}
       skip_docs: ${{ steps.skipper.outputs.skip_docs }}
     steps:
+      # skips.py and required-tests.yaml are always taken from the target
+      # branch, so a PR cannot change the rules it is selected by (see
+      # gatekeeper.yaml).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target-branch }}
+          sparse-checkout: tools/testing/gatekeeper
+          path: trusted
+          persist-credentials: false
+      # The PR head is only used as data, for skips.py to diff.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit-hash }}
           allow-unsafe-pr-checkout: true
           fetch-depth: 0
+          path: pr
           persist-credentials: false
       - id: skipper
         env:
           TARGET_BRANCH: ${{ inputs.target-branch }}
+        working-directory: pr
         run: |
-          python3 tools/testing/gatekeeper/skips.py | tee -a "$GITHUB_OUTPUT"
+          python3 "${GITHUB_WORKSPACE}/trusted/tools/testing/gatekeeper/skips.py" | tee -a "$GITHUB_OUTPUT"
         shell: /usr/bin/bash -x {0}
