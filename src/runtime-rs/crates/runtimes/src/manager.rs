@@ -6,7 +6,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use common::{
-    config::{load_config, load_config_from, load_config_with_path},
+    config::{load_config, load_config_from, load_config_with_path, load_startup_options},
     message::{Action, Message},
     types::{
         ContainerProcess, PlatformInfo, ProcessType, SandboxConfig, SandboxRequest,
@@ -700,7 +700,9 @@ impl RuntimeHandlerManager {
         if inner.runtime_instance.is_some() {
             return Ok(());
         }
-        inner.try_init(sandbox_config, None, &None).await
+        let options = load_startup_options(&kata_sys_util::spec::get_bundle_path()?)
+            .context("load shim startup runtime options")?;
+        inner.try_init(sandbox_config, None, &options).await
     }
 
     #[instrument(skip_all, parent = self.trace_parent().await.unwrap_or_else(Span::none))]
@@ -714,10 +716,39 @@ impl RuntimeHandlerManager {
 
             Ok(SandboxResponse::CreateSandbox)
         } else {
+            if matches!(req, SandboxRequest::ShutdownSandbox(_))
+                && self.exit_without_runtime_instance().await?
+            {
+                return Ok(SandboxResponse::ShutdownSandbox);
+            }
+
             self.handler_sandbox_request(req)
                 .await
                 .context("handler request")
         }
+    }
+
+    // A teardown RPC must still make the shim daemon exit even when the
+    // runtime instance was never (fully) created, e.g. after a failed
+    // CreateContainer or CreateSandbox. containerd's follow-up shutdown would
+    // otherwise fail with "runtime not ready" and the service loop would never
+    // receive `Action::Shutdown`. Because the shim ignores SIGTERM the daemon
+    // would then be left running and orphaned by containerd.
+    async fn exit_without_runtime_instance(&self) -> Result<bool> {
+        if self.get_runtime_instance().await.is_ok() {
+            return Ok(false);
+        }
+        warn!(
+            sl!(),
+            "shutdown requested but runtime instance is not ready; \
+             forcing shim exit to avoid an orphaned shim process"
+        );
+        let sender = self.inner.read().await.msg_sender.clone();
+        sender
+            .send(Message::new(Action::Shutdown))
+            .await
+            .context("send shutdown message")?;
+        Ok(true)
     }
 
     #[instrument(skip_all, parent = self.trace_parent().await.unwrap_or_else(Span::none))]
@@ -821,27 +852,10 @@ impl RuntimeHandlerManager {
 
             Ok(TaskResponse::CreateContainer(shim_pid))
         } else {
-            // A teardown RPC must still make the shim daemon exit even when
-            // the runtime instance was never (fully) created -- e.g. after a
-            // failed CreateContainer.  In that case containerd's follow-up
-            // Shutdown would otherwise hit `get_runtime_instance()`, fail with
-            // "runtime not ready", and the service loop would never receive
-            // `Action::Shutdown`.  Because the shim ignores SIGTERM the daemon
-            // would then be left running and orphaned by containerd.
-            if let TaskRequest::ShutdownContainer(_) = &req {
-                if self.get_runtime_instance().await.is_err() {
-                    warn!(
-                        sl!(),
-                        "shutdown requested but runtime instance is not ready; \
-                         forcing shim exit to avoid an orphaned shim process"
-                    );
-                    let sender = self.inner.read().await.msg_sender.clone();
-                    sender
-                        .send(Message::new(Action::Shutdown))
-                        .await
-                        .context("send shutdown message")?;
-                    return Ok(TaskResponse::ShutdownContainer);
-                }
+            if matches!(req, TaskRequest::ShutdownContainer(_))
+                && self.exit_without_runtime_instance().await?
+            {
+                return Ok(TaskResponse::ShutdownContainer);
             }
 
             self.handler_task_request(req)
@@ -1456,7 +1470,7 @@ fn configure_non_root_hypervisor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::types::ShutdownRequest;
+    use common::types::{SandboxID, ShutdownRequest};
     use protobuf::Message as ProtobufMessage;
     use rstest::rstest;
     use tokio::sync::mpsc::channel;
@@ -1705,6 +1719,26 @@ mod tests {
         .expect("disabled tracing must bound the request drain");
     }
 
+    #[tokio::test]
+    async fn test_sandbox_shutdown_without_runtime_instance_forces_exit() {
+        let (sender, mut receiver) = channel::<Message>(8);
+        let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
+
+        let resp = manager
+            .handler_sandbox_message(SandboxRequest::ShutdownSandbox(SandboxID {
+                sandbox_id: "test-sid".to_string(),
+            }))
+            .await
+            .expect("shutdown should succeed even without a runtime instance");
+
+        assert!(matches!(resp, SandboxResponse::ShutdownSandbox));
+
+        let msg = receiver
+            .try_recv()
+            .expect("an Action::Shutdown message must be sent to stop the daemon");
+        assert!(matches!(msg.action, Action::Shutdown));
+    }
+
     // Records every process a waiter is spawned for.
     struct WaiterRecordingSandbox {
         waiters: tokio::sync::mpsc::UnboundedSender<ContainerProcess>,
@@ -1944,6 +1978,13 @@ mod tests {
         let tmpdir = tempfile::tempdir().unwrap();
         let path = tmpdir.path().join("configuration-qemu.toml");
         write_qemu_config(&path, "/bin/sh");
+        let bind_mount = format!("{}:ro", tmpdir.path().display());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{contents}sandbox_bind_mounts = [{bind_mount:?}]\n"),
+        )
+        .unwrap();
         let options = protocols::runtimeoptions::Options {
             config_path: path.to_string_lossy().to_string(),
             ..Default::default()
@@ -1958,6 +1999,7 @@ mod tests {
         // saved in the sandbox state.
         let config = cleanup_config(Some(&loaded_path), &HashMap::new());
         assert_eq!(config.runtime.hypervisor_name, "qemu");
+        assert_eq!(config.runtime.sandbox_bind_mounts, vec![bind_mount]);
     }
 
     #[rstest]
