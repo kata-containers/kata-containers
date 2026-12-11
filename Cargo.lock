@@ -2944,7 +2944,6 @@ dependencies = [
  "regex",
  "rstest",
  "rust-ini",
- "safe-path",
  "seccompiler",
  "serde",
  "serde_json",
@@ -3501,7 +3500,6 @@ dependencies = [
  "rustix 0.38.44",
  "rustjail",
  "s390_pv_core",
- "safe-path",
  "scan_fmt",
  "scopeguard",
  "serde",
@@ -3549,7 +3547,6 @@ dependencies = [
  "protobuf",
  "protocols",
  "rand 0.10.1",
- "safe-path",
  "serde",
  "serde_json",
  "slog",
@@ -3722,9 +3719,9 @@ dependencies = [
  "nix 0.31.3",
  "num_cpus",
  "oci-spec 0.10.0",
+ "pathrs",
  "regex",
  "rstest",
- "safe-path",
  "scopeguard",
  "serde",
  "serde-enum-str",
@@ -5056,7 +5053,6 @@ dependencies = [
  "kata-sys-util",
  "kata-types",
  "rstest",
- "safe-path",
  "serde",
  "serde_json",
  "tempfile",
@@ -6500,7 +6496,6 @@ dependencies = [
  "regex",
  "rlimit 0.5.4",
  "runtime-spec",
- "safe-path",
  "scan_fmt",
  "scopeguard",
  "serde",
@@ -6617,14 +6612,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "zerocopy 0.7.35",
-]
-
-[[package]]
-name = "safe-path"
-version = "0.1.0"
-dependencies = [
- "libc",
- "tempfile",
 ]
 
 [[package]]
