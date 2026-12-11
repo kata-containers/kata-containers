@@ -210,16 +210,16 @@ assets:
 
   kernel:
     description: "Linux kernel optimised for virtual machines"
-    url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/"
-    version: "v6.18.62"
+    url: "https://cdn.kernel.org/pub/linux/kernel/v7.x/"
+    version: "v7.3.8"
     nvidia:
-      url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/"
-      version: "v6.18.62"
+      url: "https://cdn.kernel.org/pub/linux/kernel/v7.x/"
+      version: "v7.3.8"
 
   kernel-dragonball-experimental:
     description: "Linux kernel with Dragonball VMM optimizations like upcall"
-    url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/"
-    version: "v6.18.62"
+    url: "https://cdn.kernel.org/pub/linux/kernel/v7.x/"
+    version: "v7.3.8"
 
 externals:
   description: "Third-party projects used by the system"
@@ -378,7 +378,7 @@ externals:
   nydus:
     description: "Nydus image acceleration service"
     url: "https://github.com/dragonflyoss/nydus"
-    version: "v2.4.5"
+    version: "v2.4.7"
 
   nydus-snapshotter:
     description: "Snapshotter for Nydus image acceleration service"
