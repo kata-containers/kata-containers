@@ -133,6 +133,12 @@ pub fn get_process_seccomp_rules() -> Vec<(i64, Vec<seccompiler::SeccompRule>)> 
         (libc::SYS_tgkill, vec![]),
         (libc::SYS_mbind, vec![]),
         (libc::SYS_openat, vec![]),
+        // libpathrs resolves paths and opens a procfs handle after VM startup.
+        (libc::SYS_openat2, vec![]),
+        (libc::SYS_fsopen, vec![]),
+        (libc::SYS_fsconfig, vec![]),
+        (libc::SYS_fsmount, vec![]),
+        (libc::SYS_open_tree, vec![]),
         (libc::SYS_mkdirat, vec![]),
         (libc::SYS_newfstatat, vec![]),
         (libc::SYS_unlinkat, vec![]),
