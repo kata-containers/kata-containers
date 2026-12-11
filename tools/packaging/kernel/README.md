@@ -64,6 +64,24 @@ After the kernel source code is ready, it is possible to build the kernel.
 $ ./build-kernel.sh build
 ```
 
+## Experimental PVM guest kernels
+
+On an `x86_64` Linux build host with Docker, run one of these targets from
+the repository root:
+
+```bash
+make kernel-pvm-experimental-tarball
+make kernel-dragonball-pvm-experimental-tarball
+```
+
+Both targets fetch the pinned commit of the upstream
+[`pvm-guest-6.18-for-kata` branch](https://github.com/virt-pvm/linux/tree/pvm-guest-6.18-for-kata)
+specified in [`versions.yaml`](../../../versions.yaml). The second target
+also applies Kata's existing Dragonball patches and config fragments.
+The targets produce standalone tarballs under
+`tools/packaging/kata-deploy/local-build/build/`. They are built on demand
+and excluded from the combined Kata release tarballs.
+
 ## Install the Kernel in the default path for Kata
 
 Kata Containers uses some default path to search a kernel to boot. To install

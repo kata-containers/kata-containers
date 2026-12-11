@@ -272,6 +272,10 @@ kernel-nvidia-gpu-dragonball-experimental-tarball:
 kernel-dragonball-experimental-tarball:
 	${MAKE} $@-build
 
+.PHONY: kernel-pvm-experimental-tarball kernel-dragonball-pvm-experimental-tarball
+kernel-pvm-experimental-tarball kernel-dragonball-pvm-experimental-tarball:
+	${MAKE} $@-build
+
 kernel-nvidia-gpu-tarball:
 	${MAKE} $@-build
 
