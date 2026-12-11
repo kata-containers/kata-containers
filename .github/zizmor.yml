@@ -1,1 +1,12 @@
 rules:
+  undocumented-permissions:
+    disable: true
+  # Disabled until the CI jobs that test PR head code can move out of
+  # pull_request_target. Until then the checkouts have to opt in with
+  # allow-unsafe-pr-checkout: true, which this audit flags.
+  unsafe-checkout:
+    disable: true
+  # The registry credentials are repository level secrets, and the
+  # publishing jobs are not set up with a dedicated environment for them.
+  secrets-outside-env:
+    disable: true

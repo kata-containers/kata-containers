@@ -1,0 +1,8 @@
+{
+  "name": "release-notes-tools",
+  "private": true,
+  "description": "Tools used by the draft-release-notes workflow",
+  "dependencies": {
+    "cspell": "10.0.0"
+  }
+}
