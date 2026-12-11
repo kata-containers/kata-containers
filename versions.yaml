@@ -378,7 +378,7 @@ externals:
   nydus:
     description: "Nydus image acceleration service"
     url: "https://github.com/dragonflyoss/nydus"
-    version: "v2.4.5"
+    version: "v2.4.7"
 
   nydus-snapshotter:
     description: "Snapshotter for Nydus image acceleration service"
