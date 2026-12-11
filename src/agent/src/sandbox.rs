@@ -1210,7 +1210,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            // processes interally only have pids when manually set
+            // processes internally only have pids when manually set
             test_process.pid = test_pid;
             let test_exec_id = test_process.exec_id.clone();
             linux_container.processes.insert(test_exec_id, test_process);
