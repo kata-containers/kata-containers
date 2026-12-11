@@ -8,8 +8,11 @@ use std::{collections::HashMap, convert::TryFrom};
 
 use anyhow::{ensure, Context, Result};
 use kata_types::{
-    annotations::Annotation, config::TomlConfig, container::ContainerType,
-    cpu::LinuxContainerCpuResources, k8s::container_type,
+    annotations::Annotation,
+    config::{default, hypervisor::HYPERVISOR_NAME_DRAGONBALL, TomlConfig},
+    container::ContainerType,
+    cpu::LinuxContainerCpuResources,
+    k8s::container_type,
 };
 use oci_spec::runtime as oci;
 
@@ -181,6 +184,12 @@ impl InitialSizeManager {
             }
 
             hv.cpu_info.default_vcpus = (hv.cpu_info.overhead_vcpus + self.resource.vcpu).max(1.0);
+            if hypervisor_name == HYPERVISOR_NAME_DRAGONBALL {
+                hv.cpu_info.default_vcpus = hv
+                    .cpu_info
+                    .default_vcpus
+                    .min(default::MAX_DRAGONBALL_VCPUS as f32);
+            }
 
             hv.memory_info.default_memory = hv.memory_info.overhead_memory + self.resource.mem_mb;
             hv.memory_info.default_maxmemory = hv
@@ -479,6 +488,37 @@ mod tests {
         let hv = config.hypervisor.get("qemu").unwrap();
         assert_eq!(hv.cpu_info.default_vcpus, 1.7);
         assert_eq!(hv.memory_info.default_memory, 640);
+    }
+
+    #[test]
+    fn test_setup_config_static_caps_dragonball_vcpus_at_254() {
+        let annotations = HashMap::from([
+            (
+                cri_containerd::SANDBOX_CPU_PERIOD_KEY.to_string(),
+                "100000".to_string(),
+            ),
+            (
+                cri_containerd::SANDBOX_CPU_QUOTA_KEY.to_string(),
+                "25600000".to_string(),
+            ),
+            (
+                cri_containerd::SANDBOX_MEM_KEY.to_string(),
+                (1024 * MIB).to_string(),
+            ),
+        ]);
+        let mut config = make_config(1.0, 0.0, 128, 256, 0, 4096, true);
+        let hypervisor = config.hypervisor.remove("qemu").unwrap();
+        config
+            .hypervisor
+            .insert("dragonball".to_owned(), hypervisor);
+        config.runtime.hypervisor_name = "dragonball".to_owned();
+        let mut mgr = InitialSizeManager::new_from(&annotations).unwrap();
+
+        mgr.setup_config(&mut config).unwrap();
+
+        let hv = config.hypervisor.get("dragonball").unwrap();
+        assert_eq!(hv.cpu_info.default_vcpus, 254.0);
+        assert_eq!(hv.cpu_info.default_maxvcpus, 254);
     }
 
     #[test]
