@@ -28,6 +28,40 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn test_vfio_device_release_timeout_config() {
+        let base = include_str!("texture/configuration-anno-0.toml");
+        let config: TomlConfig = toml::from_str(base).unwrap();
+        assert_eq!(
+            config.hypervisor["qemu"]
+                .device_info
+                .vfio_device_release_timeout_secs,
+            None
+        );
+
+        let config_with_timeout = |value| {
+            base.replacen(
+                "[hypervisor.qemu]",
+                &format!("[hypervisor.qemu]\nvfio_device_release_timeout_secs = {value}"),
+                1,
+            )
+        };
+        for timeout in [600, u16::MAX] {
+            let config: TomlConfig =
+                toml::from_str(&config_with_timeout(i32::from(timeout))).unwrap();
+            assert_eq!(
+                config.hypervisor["qemu"]
+                    .device_info
+                    .vfio_device_release_timeout_secs
+                    .map(std::num::NonZeroU16::get),
+                Some(timeout)
+            );
+        }
+        for value in [0, -1, i32::from(u16::MAX) + 1] {
+            assert!(toml::from_str::<TomlConfig>(&config_with_timeout(value)).is_err());
+        }
+    }
+
+    #[test]
     fn test_factory_template_pool_config() {
         QemuConfig::new().register();
         let legacy = concat!(
