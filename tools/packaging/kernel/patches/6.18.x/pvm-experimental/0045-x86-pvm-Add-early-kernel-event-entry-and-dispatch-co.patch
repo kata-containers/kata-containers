@@ -1,0 +1,115 @@
+From fc600d2154ec58040a9a03c9226e846539fffcb4 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Thu, 18 Jan 2024 20:53:14 +0800
+Subject: [PATCH 45/58] x86/pvm: Add early kernel event entry and dispatch code
+
+Since PVM doesn't support IDT-based event delivery, it needs to handle
+early kernel events during the booting. Currently, there are two stages
+before the final IDT setup. Firstly, all exception handlers are set as
+do_early_exception() in idt_setup_early_handlers(). Later, #DB, #BP, and
+dispatch code.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/entry_64_pvm.S   | 13 +++++++++++++
+ arch/x86/include/asm/pvm_para.h |  6 ++++++
+ arch/x86/kernel/pvm.c           | 34 +++++++++++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+)
+
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+index 6e706b24f86e..deffe57e58dc 100644
+--- a/arch/x86/entry/entry_64_pvm.S
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -201,3 +201,16 @@ SYM_CODE_START(pvm_kernel_event_entry)
+ 	jmp	.L_pvm_supervisor_iret
+ .L_pvm_supervisor_iret_irq_enabled_end:
+ SYM_CODE_END(pvm_kernel_event_entry)
++
++.pushsection .init.text, "ax"
++SYM_CODE_START_NOALIGN(pvm_early_kernel_event_entry)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	incl	early_recursion_flag(%rip)
++	PUSH_IRET_FRAME_FROM_PVCS user=0
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_early_event
++	decl	early_recursion_flag(%rip)
++	jmp	.L_pvm_supervisor_restore_regs_and_return
++SYM_CODE_END(pvm_early_kernel_event_entry)
++.popsection
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index 91c06dfcedfd..e99adad028b5 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -14,6 +14,7 @@
+ #include <uapi/asm/kvm_para.h>
+ 
+ void pvm_relocate_kernel(struct boot_params *bp);
++void __init pvm_setup_early_traps(void);
+ bool __init pvm_kernel_layout_relocate(void);
+ 
+ static inline void pvm_cpuid(unsigned int *eax, unsigned int *ebx,
+@@ -66,6 +67,10 @@ static inline bool pvm_detect(void)
+ 	return true;
+ }
+ #else
++static inline void pvm_setup_early_traps(void)
++{
++}
++
+ static inline bool pvm_kernel_layout_relocate(void)
+ {
+ 	return false;
+@@ -75,6 +80,7 @@ static inline bool pvm_kernel_layout_relocate(void)
+ void entry_SYSCALL_64_pvm(void);
+ void pvm_user_event_entry(void);
+ void pvm_retu_rip(void);
++void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode);
+ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode);
+ #endif /* !__ASSEMBLER__ */
+ 
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 4877c3ab5a02..f72925bb45eb 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -25,6 +25,40 @@ DEFINE_PER_CPU_PAGE_ALIGNED(struct pvm_vcpu_struct, pvm_vcpu_struct);
+ unsigned long pvm_range_start __initdata;
+ unsigned long pvm_range_end __initdata;
+ 
++static bool early_traps_setup __initdata;
++
++void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode)
++{
++	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
++		return;
++	vector &= 0xFF;
++
++	if (!early_traps_setup) {
++		do_early_exception(regs, vector);
++		return;
++	}
++
++	switch (vector) {
++	case X86_TRAP_DB:
++		exc_debug(regs);
++		return;
++	case X86_TRAP_BP:
++		exc_int3(regs);
++		return;
++	case X86_TRAP_PF:
++		exc_page_fault(regs, errcode);
++		return;
++	default:
++		do_early_exception(regs, vector);
++		return;
++	}
++}
++
++void __init pvm_setup_early_traps(void)
++{
++	early_traps_setup = true;
++}
++
+ static noinstr void pvm_bad_event(struct pt_regs *regs, unsigned long vector,
+ 				  unsigned long error_code)
+ {

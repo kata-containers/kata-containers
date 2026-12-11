@@ -1,0 +1,903 @@
+From 642d4128f1f7914655a4d7c9e984aa66f0e60cab Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 9 Dec 2026 14:24:38 +0800
+Subject: [PATCH 33/58] selftests/bpf: Cover short and wide per-CPU JIT
+ sequences
+
+Match each fastcall program against a complete short or wide
+translation so that instruction numbers cannot mix across variants.
+Accept the adjacent movabs and GS-based add in private stack tests
+without removing the checks for subsequent instructions.
+
+Measure adjacency from the last line of a match, and test trailing
+newlines, gaps, and rejection of mixed translation sequences.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ .../bpf/prog_tests/prog_tests_framework.c     |  67 +++-
+ tools/testing/selftests/bpf/progs/bpf_misc.h  |   4 +
+ .../bpf/progs/verifier_bpf_fastcall.c         | 343 +++++++++---------
+ .../bpf/progs/verifier_private_stack.c        |  13 +-
+ tools/testing/selftests/bpf/test_loader.c     |  68 +++-
+ tools/testing/selftests/bpf/test_progs.h      |   3 +
+ 6 files changed, 317 insertions(+), 181 deletions(-)
+
+diff --git a/tools/testing/selftests/bpf/prog_tests/prog_tests_framework.c b/tools/testing/selftests/bpf/prog_tests/prog_tests_framework.c
+index 7607cfc2408c..f7d5e973a910 100644
+--- a/tools/testing/selftests/bpf/prog_tests/prog_tests_framework.c
++++ b/tools/testing/selftests/bpf/prog_tests/prog_tests_framework.c
+@@ -59,14 +59,72 @@ static void dummy_emit(const char *buf, bool force) {}
+ 
+ void test_prog_tests_framework_expected_msgs(void)
+ {
+-	struct expected_msgs msgs;
++	struct expected_msgs msgs, alt;
+ 	int i, j, error_cnt;
++	struct expect_msg short_xlated[] = {
++		{ .substr = "1: percpu" },
++		{ .substr = "3: exit" },
++		{}
++	};
++	struct expect_msg long_xlated[] = {
++		{ .substr = "2: percpu" },
++		{ .substr = "4: exit" },
++		{}
++	};
+ 	const struct {
+ 		const char *name;
+ 		const char *log;
+ 		const char *expected;
+ 		struct expect_msg *pats;
++		struct expect_msg *alt_pats;
+ 	} cases[] = {
++		{
++			.name = "multiline-adjacent",
++			.log = "aaa\nbbb\nccc\n",
++			.pats = (struct expect_msg[]) {
++				{ .substr = "aaa\nbbb" },
++				{ .substr = "ccc", .on_next_line = true },
++				{}
++			}
++		},
++		{
++			.name = "multiline-trailing-newline-adjacent",
++			.log = "aaa\nbbb\nccc\n",
++			.pats = (struct expect_msg[]) {
++				{ .substr = "aaa\nbbb\n" },
++				{ .substr = "ccc", .on_next_line = true },
++				{}
++			}
++		},
++		{
++			.name = "multiline-trailing-newline-gap",
++			.log = "aaa\nbbb\n\nccc\n",
++			.expected = "WRONG LINE SUBSTR: 'ccc'\n",
++			.pats = (struct expect_msg[]) {
++				{ .substr = "aaa\nbbb\n" },
++				{ .substr = "ccc", .on_next_line = true },
++				{}
++			}
++		},
++		{
++			.name = "alternate-primary-ok",
++			.log = "1: percpu\n2: load\n3: exit\n",
++			.pats = short_xlated,
++			.alt_pats = long_xlated,
++		},
++		{
++			.name = "alternate-fallback-ok",
++			.log = "2: percpu\n3: load\n4: exit\n",
++			.pats = short_xlated,
++			.alt_pats = long_xlated,
++		},
++		{
++			.name = "alternate-mixed-rejected",
++			.log = "1: percpu\n2: load\n3: overwrite\n4: exit\n",
++			.expected = "EXPECTED   SUBSTR: '2: percpu'\n",
++			.pats = short_xlated,
++			.alt_pats = long_xlated,
++		},
+ 		{
+ 			.name = "simple-ok",
+ 			.log = "aaabbbccc",
+@@ -168,7 +226,12 @@ void test_prog_tests_framework_expected_msgs(void)
+ 			msgs.cnt = 0;
+ 			for (j = 0; cases[i].pats[j].substr; j++)
+ 				msgs.cnt++;
+-			validate_msgs(cases[i].log, &msgs, dummy_emit);
++			alt.patterns = cases[i].alt_pats;
++			alt.cnt = 0;
++			if (alt.patterns)
++				for (j = 0; alt.patterns[j].substr; j++)
++					alt.cnt++;
++			validate_msgs_alt(cases[i].log, &msgs, &alt, dummy_emit);
+ 			fflush(stderr);
+ 			env.subtest_state->error_cnt = error_cnt;
+ 			if (cases[i].expected)
+diff --git a/tools/testing/selftests/bpf/progs/bpf_misc.h b/tools/testing/selftests/bpf/progs/bpf_misc.h
+index 25172ca74b20..beae17c56ff6 100644
+--- a/tools/testing/selftests/bpf/progs/bpf_misc.h
++++ b/tools/testing/selftests/bpf/progs/bpf_misc.h
+@@ -51,6 +51,9 @@
+  * __xlated          Expect a line in a disassembly log after verifier applies rewrites.
+  *                   Multiple __xlated attributes could be specified.
+  *                   Regular expressions could be specified same way as in __msg.
++ * __xlated_alt      Build a complete alternative to the __xlated sequence.
++ *                   All patterns must match in either the primary or alternate
++ *                   sequence. Repeat any shared patterns in both sequences.
+  * __xlated_unpriv   Same as __xlated but for unprivileged mode.
+  *
+  * __jited           Match a line in a disassembly of the jited BPF program.
+@@ -130,6 +133,7 @@
+ #define __msg(msg)		__attribute__((btf_decl_tag("comment:test_expect_msg=" XSTR(__COUNTER__) "=" msg)))
+ #define __not_msg(msg)		__attribute__((btf_decl_tag("comment:test_expect_not_msg=" XSTR(__COUNTER__) "=" msg)))
+ #define __xlated(msg)		__attribute__((btf_decl_tag("comment:test_expect_xlated=" XSTR(__COUNTER__) "=" msg)))
++#define __xlated_alt(msg)	__attribute__((btf_decl_tag("comment:test_expect_xlated_alt=" XSTR(__COUNTER__) "=" msg)))
+ #define __jited(msg)		__attribute__((btf_decl_tag("comment:test_jited=" XSTR(__COUNTER__) "=" msg)))
+ #define __failure		__attribute__((btf_decl_tag("comment:test_expect_failure")))
+ #define __success		__attribute__((btf_decl_tag("comment:test_expect_success")))
+diff --git a/tools/testing/selftests/bpf/progs/verifier_bpf_fastcall.c b/tools/testing/selftests/bpf/progs/verifier_bpf_fastcall.c
+index fb4fa465d67c..99c4b8b3ad96 100644
+--- a/tools/testing/selftests/bpf/progs/verifier_bpf_fastcall.c
++++ b/tools/testing/selftests/bpf/progs/verifier_bpf_fastcall.c
+@@ -8,14 +8,21 @@
+ #include <stdbool.h>
+ #include "bpf_kfuncs.h"
+ 
++/* A full-width cpu_number immediate takes one extra BPF instruction slot. */
++#define __xlated_idx(short_idx, long_idx, insn) \
++	__xlated("{{^}}" #short_idx ": " insn) \
++	__xlated_alt("{{^}}" #long_idx ": " insn)
++
++#define __xlated_both(insn) __xlated(insn) __xlated_alt(insn)
++
+ SEC("raw_tp")
+ __arch_x86_64
+ __log_level(4) __msg("stack depth 8")
+-__xlated("4: r5 = 5")
+-__xlated("5: r0 = ")
+-__xlated("6: r0 = &(void __percpu *)(r0)")
+-__xlated("7: r0 = *(u32 *)(r0 +0)")
+-__xlated("8: exit")
++__xlated_both("4: r5 = 5")
++__xlated_both("5: r0 = ")
++__xlated_idx(6, 7, "r0 = &(void __percpu *)(r0)")
++__xlated_idx(7, 8, "r0 = *(u32 *)(r0 +0)")
++__xlated_idx(8, 9, "exit")
+ __success
+ __naked void simple(void)
+ {
+@@ -49,7 +56,7 @@ __naked void simple(void)
+  * - on arm64 and riscv64 it is done by jit
+  *
+  * Which leads to different xlated patterns for different archs:
+- * - on x86 the call is expanded as 3 instructions
++ * - on x86 the call is expanded as 3 or 4 instruction slots
+  * - on arm64 and riscv64 the call remains as is
+  *   (but spills/fills are still removed)
+  *
+@@ -80,9 +87,9 @@ __naked void canary_arm64_riscv64(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("3: exit")
++__xlated_idx(1, 2, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(3, 4, "exit")
+ __success
+ __naked void canary_zero_spills(void)
+ {
+@@ -97,11 +104,11 @@ __naked void canary_zero_spills(void)
+ SEC("raw_tp")
+ __arch_x86_64
+ __log_level(4) __msg("stack depth 16")
+-__xlated("1: *(u64 *)(r10 -16) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r2 = *(u64 *)(r10 -16)")
++__xlated_both("1: *(u64 *)(r10 -16) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r2 = *(u64 *)(r10 -16)")
+ __success
+ __naked void wrong_reg_in_pattern1(void)
+ {
+@@ -118,11 +125,11 @@ __naked void wrong_reg_in_pattern1(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -16) = r6")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r6 = *(u64 *)(r10 -16)")
++__xlated_both("1: *(u64 *)(r10 -16) = r6")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r6 = *(u64 *)(r10 -16)")
+ __success
+ __naked void wrong_reg_in_pattern2(void)
+ {
+@@ -139,11 +146,11 @@ __naked void wrong_reg_in_pattern2(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -16) = r0")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r0 = *(u64 *)(r10 -16)")
++__xlated_both("1: *(u64 *)(r10 -16) = r0")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r0 = *(u64 *)(r10 -16)")
+ __success
+ __naked void wrong_reg_in_pattern3(void)
+ {
+@@ -160,11 +167,11 @@ __naked void wrong_reg_in_pattern3(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("2: *(u64 *)(r2 -16) = r1")
+-__xlated("...")
+-__xlated("4: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("6: r1 = *(u64 *)(r10 -16)")
++__xlated_both("2: *(u64 *)(r2 -16) = r1")
++__xlated_both("...")
++__xlated_idx(4, 5, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(6, 7, "r1 = *(u64 *)(r10 -16)")
+ __success
+ __naked void wrong_base_in_pattern(void)
+ {
+@@ -182,11 +189,11 @@ __naked void wrong_base_in_pattern(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -16) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r2 = 1")
++__xlated_both("1: *(u64 *)(r10 -16) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r2 = 1")
+ __success
+ __naked void wrong_insn_in_pattern(void)
+ {
+@@ -204,11 +211,11 @@ __naked void wrong_insn_in_pattern(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("2: *(u64 *)(r10 -16) = r1")
+-__xlated("...")
+-__xlated("4: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("6: r1 = *(u64 *)(r10 -8)")
++__xlated_both("2: *(u64 *)(r10 -16) = r1")
++__xlated_both("...")
++__xlated_idx(4, 5, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(6, 7, "r1 = *(u64 *)(r10 -8)")
+ __success
+ __naked void wrong_off_in_pattern1(void)
+ {
+@@ -226,11 +233,11 @@ __naked void wrong_off_in_pattern1(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u32 *)(r10 -4) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u32 *)(r10 -4)")
++__xlated_both("1: *(u32 *)(r10 -4) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u32 *)(r10 -4)")
+ __success
+ __naked void wrong_off_in_pattern2(void)
+ {
+@@ -247,11 +254,11 @@ __naked void wrong_off_in_pattern2(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u32 *)(r10 -16) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u32 *)(r10 -16)")
++__xlated_both("1: *(u32 *)(r10 -16) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u32 *)(r10 -16)")
+ __success
+ __naked void wrong_size_in_pattern(void)
+ {
+@@ -268,11 +275,11 @@ __naked void wrong_size_in_pattern(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("2: *(u32 *)(r10 -8) = r1")
+-__xlated("...")
+-__xlated("4: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("6: r1 = *(u32 *)(r10 -8)")
++__xlated_both("2: *(u32 *)(r10 -8) = r1")
++__xlated_both("...")
++__xlated_idx(4, 5, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(6, 7, "r1 = *(u32 *)(r10 -8)")
+ __success
+ __naked void partial_pattern(void)
+ {
+@@ -292,21 +299,21 @@ __naked void partial_pattern(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("0: r1 = 1")
+-__xlated("1: r2 = 2")
++__xlated_both("0: r1 = 1")
++__xlated_both("1: r2 = 2")
+ /* not patched, spills for -8, -16 not removed */
+-__xlated("2: *(u64 *)(r10 -8) = r1")
+-__xlated("3: *(u64 *)(r10 -16) = r2")
+-__xlated("...")
+-__xlated("5: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("7: r2 = *(u64 *)(r10 -16)")
+-__xlated("8: r1 = *(u64 *)(r10 -8)")
++__xlated_both("2: *(u64 *)(r10 -8) = r1")
++__xlated_both("3: *(u64 *)(r10 -16) = r2")
++__xlated_both("...")
++__xlated_idx(5, 6, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(7, 8, "r2 = *(u64 *)(r10 -16)")
++__xlated_idx(8, 9, "r1 = *(u64 *)(r10 -8)")
+ /* patched, spills for -24, -32 removed */
+-__xlated("...")
+-__xlated("10: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("12: exit")
++__xlated_both("...")
++__xlated_idx(10, 12, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(12, 14, "exit")
+ __success
+ __naked void min_stack_offset(void)
+ {
+@@ -333,11 +340,11 @@ __naked void min_stack_offset(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -8) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u64 *)(r10 -8)")
++__xlated_both("1: *(u64 *)(r10 -8) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u64 *)(r10 -8)")
+ __success
+ __naked void bad_fixed_read(void)
+ {
+@@ -357,11 +364,11 @@ __naked void bad_fixed_read(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -8) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u64 *)(r10 -8)")
++__xlated_both("1: *(u64 *)(r10 -8) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u64 *)(r10 -8)")
+ __success
+ __naked void bad_fixed_write(void)
+ {
+@@ -381,11 +388,11 @@ __naked void bad_fixed_write(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("6: *(u64 *)(r10 -16) = r1")
+-__xlated("...")
+-__xlated("8: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("10: r1 = *(u64 *)(r10 -16)")
++__xlated_both("6: *(u64 *)(r10 -16) = r1")
++__xlated_both("...")
++__xlated_idx(8, 9, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(10, 11, "r1 = *(u64 *)(r10 -16)")
+ __success
+ __naked void bad_varying_read(void)
+ {
+@@ -410,11 +417,11 @@ __naked void bad_varying_read(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("6: *(u64 *)(r10 -16) = r1")
+-__xlated("...")
+-__xlated("8: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("10: r1 = *(u64 *)(r10 -16)")
++__xlated_both("6: *(u64 *)(r10 -16) = r1")
++__xlated_both("...")
++__xlated_idx(8, 9, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(10, 11, "r1 = *(u64 *)(r10 -16)")
+ __success
+ __naked void bad_varying_write(void)
+ {
+@@ -439,11 +446,11 @@ __naked void bad_varying_write(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -8) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u64 *)(r10 -8)")
++__xlated_both("1: *(u64 *)(r10 -8) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u64 *)(r10 -8)")
+ __success
+ __naked void bad_write_in_subprog(void)
+ {
+@@ -473,11 +480,11 @@ __naked static void bad_write_in_subprog_aux(void)
+ 
+ SEC("raw_tp")
+ __arch_x86_64
+-__xlated("1: *(u64 *)(r10 -8) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u64 *)(r10 -8)")
++__xlated_both("1: *(u64 *)(r10 -8) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u64 *)(r10 -8)")
+ __success
+ __naked void bad_helper_write(void)
+ {
+@@ -503,21 +510,21 @@ __naked void bad_helper_write(void)
+ SEC("raw_tp")
+ __arch_x86_64
+ /* main, not patched */
+-__xlated("1: *(u64 *)(r10 -8) = r1")
+-__xlated("...")
+-__xlated("3: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("5: r1 = *(u64 *)(r10 -8)")
+-__xlated("...")
+-__xlated("9: call pc+1")
+-__xlated("...")
+-__xlated("10: exit")
++__xlated_both("1: *(u64 *)(r10 -8) = r1")
++__xlated_both("...")
++__xlated_idx(3, 4, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(5, 6, "r1 = *(u64 *)(r10 -8)")
++__xlated_both("...")
++__xlated_idx(9, 10, "call pc+1")
++__xlated_both("...")
++__xlated_idx(10, 11, "exit")
+ /* subprogram, patched */
+-__xlated("11: r1 = 1")
+-__xlated("...")
+-__xlated("13: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("15: exit")
++__xlated_idx(11, 12, "r1 = 1")
++__xlated_both("...")
++__xlated_idx(13, 15, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(15, 17, "exit")
+ __success
+ __naked void invalidate_one_subprog(void)
+ {
+@@ -553,19 +560,19 @@ __naked static void invalidate_one_subprog_aux(void)
+ SEC("raw_tp")
+ __arch_x86_64
+ /* main */
+-__xlated("0: r1 = 1")
+-__xlated("...")
+-__xlated("2: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("4: call pc+1")
+-__xlated("5: exit")
++__xlated_both("0: r1 = 1")
++__xlated_both("...")
++__xlated_idx(2, 3, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(4, 5, "call pc+1")
++__xlated_idx(5, 6, "exit")
+ /* subprogram */
+-__xlated("6: r1 = 1")
+-__xlated("...")
+-__xlated("8: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
+-__xlated("10: *(u64 *)(r10 -16) = r1")
+-__xlated("11: exit")
++__xlated_idx(6, 7, "r1 = 1")
++__xlated_both("...")
++__xlated_idx(8, 10, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
++__xlated_idx(10, 12, "*(u64 *)(r10 -16) = r1")
++__xlated_idx(11, 13, "exit")
+ __success
+ __naked void subprogs_use_independent_offsets(void)
+ {
+@@ -599,7 +606,7 @@ __naked static void subprogs_use_independent_offsets_aux(void)
+ SEC("raw_tp")
+ __arch_x86_64
+ __log_level(4) __msg("stack depth 8")
+-__xlated("2: r0 = &(void __percpu *)(r0)")
++__xlated_idx(2, 3, "r0 = &(void __percpu *)(r0)")
+ __success
+ __naked void helper_call_does_not_prevent_bpf_fastcall(void)
+ {
+@@ -622,24 +629,24 @@ SEC("raw_tp")
+ __arch_x86_64
+ __log_level(4) __msg("stack depth 24")
+ /* may_goto counter at -24 */
+-__xlated("0: *(u64 *)(r10 -24) =")
++__xlated_both("0: *(u64 *)(r10 -24) =")
+ /* may_goto timestamp at -16 */
+-__xlated("1: *(u64 *)(r10 -16) =")
+-__xlated("2: r1 = 1")
+-__xlated("...")
+-__xlated("4: r0 = &(void __percpu *)(r0)")
+-__xlated("...")
++__xlated_both("1: *(u64 *)(r10 -16) =")
++__xlated_both("2: r1 = 1")
++__xlated_both("...")
++__xlated_idx(4, 5, "r0 = &(void __percpu *)(r0)")
++__xlated_both("...")
+ /* may_goto expansion starts */
+-__xlated("6: r11 = *(u64 *)(r10 -24)")
+-__xlated("7: if r11 == 0x0 goto pc+6")
+-__xlated("8: r11 -= 1")
+-__xlated("9: if r11 != 0x0 goto pc+2")
+-__xlated("10: r11 = -24")
+-__xlated("11: call unknown")
+-__xlated("12: *(u64 *)(r10 -24) = r11")
++__xlated_idx(6, 7, "r11 = *(u64 *)(r10 -24)")
++__xlated_idx(7, 8, "if r11 == 0x0 goto pc+6")
++__xlated_idx(8, 9, "r11 -= 1")
++__xlated_idx(9, 10, "if r11 != 0x0 goto pc+2")
++__xlated_idx(10, 11, "r11 = -24")
++__xlated_idx(11, 12, "call unknown")
++__xlated_idx(12, 13, "*(u64 *)(r10 -24) = r11")
+ /* may_goto expansion ends */
+-__xlated("13: *(u64 *)(r10 -8) = r1")
+-__xlated("14: exit")
++__xlated_idx(13, 14, "*(u64 *)(r10 -8) = r1")
++__xlated_idx(14, 15, "exit")
+ __success
+ __naked void may_goto_interaction_x86_64(void)
+ {
+@@ -708,28 +715,28 @@ __naked static void dummy_loop_callback(void)
+ SEC("raw_tp")
+ __arch_x86_64
+ __log_level(4) __msg("stack depth 32+0")
+-__xlated("2: r1 = 1")
+-__xlated("3: r0 =")
+-__xlated("4: r0 = &(void __percpu *)(r0)")
+-__xlated("5: r0 = *(u32 *)(r0 +0)")
++__xlated_both("2: r1 = 1")
++__xlated_both("3: r0 =")
++__xlated_idx(4, 5, "r0 = &(void __percpu *)(r0)")
++__xlated_idx(5, 6, "r0 = *(u32 *)(r0 +0)")
+ /* bpf_loop params setup */
+-__xlated("6: r2 =")
+-__xlated("7: r3 = 0")
+-__xlated("8: r4 = 0")
+-__xlated("...")
++__xlated_idx(6, 7, "r2 =")
++__xlated_idx(7, 8, "r3 = 0")
++__xlated_idx(8, 9, "r4 = 0")
++__xlated_both("...")
+ /* ... part of the inlined bpf_loop */
+-__xlated("12: *(u64 *)(r10 -32) = r6")
+-__xlated("13: *(u64 *)(r10 -24) = r7")
+-__xlated("14: *(u64 *)(r10 -16) = r8")
+-__xlated("...")
+-__xlated("21: call pc+8") /* dummy_loop_callback */
++__xlated_idx(12, 13, "*(u64 *)(r10 -32) = r6")
++__xlated_idx(13, 14, "*(u64 *)(r10 -24) = r7")
++__xlated_idx(14, 15, "*(u64 *)(r10 -16) = r8")
++__xlated_both("...")
++__xlated_idx(21, 22, "call pc+8") /* dummy_loop_callback */
+ /* ... last insns of the bpf_loop_interaction1 */
+-__xlated("...")
+-__xlated("28: r0 = 0")
+-__xlated("29: exit")
++__xlated_both("...")
++__xlated_idx(28, 29, "r0 = 0")
++__xlated_idx(29, 30, "exit")
+ /* dummy_loop_callback */
+-__xlated("30: r0 = 0")
+-__xlated("31: exit")
++__xlated_idx(30, 31, "r0 = 0")
++__xlated_idx(31, 32, "exit")
+ __success
+ __naked int bpf_loop_interaction1(void)
+ {
+@@ -757,19 +764,19 @@ SEC("raw_tp")
+ __arch_x86_64
+ __log_level(4) __msg("stack depth 40+0")
+ /* call bpf_get_smp_processor_id */
+-__xlated("2: r1 = 42")
+-__xlated("3: r0 =")
+-__xlated("4: r0 = &(void __percpu *)(r0)")
+-__xlated("5: r0 = *(u32 *)(r0 +0)")
++__xlated_both("2: r1 = 42")
++__xlated_both("3: r0 =")
++__xlated_idx(4, 5, "r0 = &(void __percpu *)(r0)")
++__xlated_idx(5, 6, "r0 = *(u32 *)(r0 +0)")
+ /* call bpf_get_prandom_u32 */
+-__xlated("6: *(u64 *)(r10 -16) = r1")
+-__xlated("7: call")
+-__xlated("8: r1 = *(u64 *)(r10 -16)")
+-__xlated("...")
++__xlated_idx(6, 7, "*(u64 *)(r10 -16) = r1")
++__xlated_idx(7, 8, "call")
++__xlated_idx(8, 9, "r1 = *(u64 *)(r10 -16)")
++__xlated_both("...")
+ /* ... part of the inlined bpf_loop */
+-__xlated("15: *(u64 *)(r10 -40) = r6")
+-__xlated("16: *(u64 *)(r10 -32) = r7")
+-__xlated("17: *(u64 *)(r10 -24) = r8")
++__xlated_idx(15, 16, "*(u64 *)(r10 -40) = r6")
++__xlated_idx(16, 17, "*(u64 *)(r10 -32) = r7")
++__xlated_idx(17, 18, "*(u64 *)(r10 -24) = r8")
+ __success
+ __naked int bpf_loop_interaction2(void)
+ {
+diff --git a/tools/testing/selftests/bpf/progs/verifier_private_stack.c b/tools/testing/selftests/bpf/progs/verifier_private_stack.c
+index 1ecd34ebde19..5748ea95ec49 100644
+--- a/tools/testing/selftests/bpf/progs/verifier_private_stack.c
++++ b/tools/testing/selftests/bpf/progs/verifier_private_stack.c
+@@ -22,12 +22,19 @@ struct {
+ 	__type(value, struct elem);
+ } array SEC(".maps");
+ 
++/* Match a disp32 add or the adjacent movabs/add pair for a PIE address. */
++#define __jited_percpu_add_r9						\
++	__jited("{{\t(addq\t%gs:-?(0x[[:xdigit:]]+|[0-9]+), %r9|"	\
++		"movabsq\t\\$-?0x[[:xdigit:]]+, %r11\n"			\
++		"[[:xdigit:]]+:[[:blank:][:xdigit:]]+\t"			\
++		"addq\t%gs:\\(%r11\\), %r9)}}")
++
+ SEC("kprobe")
+ __description("Private stack, single prog")
+ __success
+ __arch_x86_64
+ __jited("	movabsq	$0x{{.*}}, %r9")
+-__jited("	addq	%gs:{{.*}}, %r9")
++__jited_percpu_add_r9
+ __jited("	movl	$0x2a, %edi")
+ __jited("	movq	%rdi, -0x100(%r9)")
+ __arch_arm64
+@@ -89,7 +96,7 @@ __success
+ __arch_x86_64
+ /* private stack fp for the main prog */
+ __jited("	movabsq	$0x{{.*}}, %r9")
+-__jited("	addq	%gs:{{.*}}, %r9")
++__jited_percpu_add_r9
+ __jited("	movl	$0x2a, %edi")
+ __jited("	movq	%rdi, -0x200(%r9)")
+ __jited("	pushq	%r9")
+@@ -150,7 +157,7 @@ __jited("	pushq	%rbp")
+ __jited("	movq	%rsp, %rbp")
+ __jited("	endbr64")
+ __jited("	movabsq	$0x{{.*}}, %r9")
+-__jited("	addq	%gs:{{.*}}, %r9")
++__jited_percpu_add_r9
+ __jited("	pushq	%r9")
+ __jited("	callq")
+ __jited("	popq	%r9")
+diff --git a/tools/testing/selftests/bpf/test_loader.c b/tools/testing/selftests/bpf/test_loader.c
+index 74ecc281bb8c..84fbe8a61185 100644
+--- a/tools/testing/selftests/bpf/test_loader.c
++++ b/tools/testing/selftests/bpf/test_loader.c
+@@ -21,6 +21,7 @@
+ #define TEST_TAG_EXPECT_MSG_PFX "comment:test_expect_msg="
+ #define TEST_TAG_EXPECT_NOT_MSG_PFX "comment:test_expect_not_msg="
+ #define TEST_TAG_EXPECT_XLATED_PFX "comment:test_expect_xlated="
++#define TEST_TAG_EXPECT_XLATED_ALT_PFX "comment:test_expect_xlated_alt="
+ #define TEST_TAG_EXPECT_FAILURE_UNPRIV "comment:test_expect_failure_unpriv"
+ #define TEST_TAG_EXPECT_SUCCESS_UNPRIV "comment:test_expect_success_unpriv"
+ #define TEST_TAG_EXPECT_MSG_PFX_UNPRIV "comment:test_expect_msg_unpriv="
+@@ -71,6 +72,7 @@ struct test_subspec {
+ 	bool expect_failure;
+ 	struct expected_msgs expect_msgs;
+ 	struct expected_msgs expect_xlated;
++	struct expected_msgs expect_xlated_alt;
+ 	struct expected_msgs jited;
+ 	struct expected_msgs stderr;
+ 	struct expected_msgs stdout;
+@@ -132,6 +134,8 @@ static void free_test_spec(struct test_spec *spec)
+ 	free_msgs(&spec->unpriv.expect_msgs);
+ 	free_msgs(&spec->priv.expect_xlated);
+ 	free_msgs(&spec->unpriv.expect_xlated);
++	free_msgs(&spec->priv.expect_xlated_alt);
++	free_msgs(&spec->unpriv.expect_xlated_alt);
+ 	free_msgs(&spec->priv.jited);
+ 	free_msgs(&spec->unpriv.jited);
+ 	free_msgs(&spec->unpriv.stderr);
+@@ -406,6 +410,7 @@ static int parse_test_spec(struct test_loader *tester,
+ 	bool has_unpriv_retval = false;
+ 	bool unpriv_xlated_on_next_line = true;
+ 	bool xlated_on_next_line = true;
++	bool xlated_alt_on_next_line = true;
+ 	bool unpriv_jit_on_next_line;
+ 	bool jit_on_next_line;
+ 	bool stderr_on_next_line = true;
+@@ -522,6 +527,12 @@ static int parse_test_spec(struct test_loader *tester,
+ 			if (err)
+ 				goto cleanup;
+ 			spec->mode_mask |= PRIV;
++		} else if ((msg = skip_dynamic_pfx(s, TEST_TAG_EXPECT_XLATED_ALT_PFX))) {
++			err = push_disasm_msg(msg, &xlated_alt_on_next_line,
++					      &spec->priv.expect_xlated_alt);
++			if (err)
++				goto cleanup;
++			spec->mode_mask |= PRIV;
+ 		} else if ((msg = skip_dynamic_pfx(s, TEST_TAG_EXPECT_XLATED_PFX_UNPRIV))) {
+ 			err = push_disasm_msg(msg, &unpriv_xlated_on_next_line,
+ 					      &spec->unpriv.expect_xlated);
+@@ -682,8 +693,14 @@ static int parse_test_spec(struct test_loader *tester,
+ 
+ 		if (spec->unpriv.expect_msgs.cnt == 0)
+ 			clone_msgs(&spec->priv.expect_msgs, &spec->unpriv.expect_msgs);
+-		if (spec->unpriv.expect_xlated.cnt == 0)
+-			clone_msgs(&spec->priv.expect_xlated, &spec->unpriv.expect_xlated);
++		if (spec->unpriv.expect_xlated.cnt == 0) {
++			err = clone_msgs(&spec->priv.expect_xlated, &spec->unpriv.expect_xlated);
++			if (err)
++				goto cleanup;
++			err = clone_msgs(&spec->priv.expect_xlated_alt, &spec->unpriv.expect_xlated_alt);
++			if (err)
++				goto cleanup;
++		}
+ 		if (spec->unpriv.jited.cnt == 0)
+ 			clone_msgs(&spec->priv.jited, &spec->unpriv.jited);
+ 		if (spec->unpriv.stderr.cnt == 0)
+@@ -692,6 +709,12 @@ static int parse_test_spec(struct test_loader *tester,
+ 			clone_msgs(&spec->priv.stdout, &spec->unpriv.stdout);
+ 	}
+ 
++	if (spec->priv.expect_xlated_alt.cnt && !spec->priv.expect_xlated.cnt) {
++		PRINT_FAIL("an alternate xlated sequence requires a primary sequence\n");
++		err = -EINVAL;
++		goto cleanup;
++	}
++
+ 	spec->valid = true;
+ 
+ 	return 0;
+@@ -800,6 +823,7 @@ struct match {
+ 	const char *start;
+ 	const char *end;
+ 	int line;
++	int end_line;
+ };
+ 
+ /*
+@@ -826,6 +850,10 @@ static void match_positive_msgs(const char *log, struct expected_msgs *msgs, str
+ 			matches[i].start = match;
+ 			matches[i].end   = log;
+ 			matches[i].line  = line;
++			matches[i].end_line = line + count_lines(match, log);
++			/* A trailing newline belongs to the line it terminates. */
++			if (log > match && log[-1] == '\n')
++				matches[i].end_line--;
+ 			prev_match = match;
+ 		}
+ 	}
+@@ -875,8 +903,8 @@ static void match_negative_msgs(const char *log, struct expected_msgs *msgs, str
+ 	}
+ }
+ 
+-void validate_msgs(const char *log_buf, struct expected_msgs *msgs,
+-		   void (*emit_fn)(const char *buf, bool force))
++static bool check_msgs(const char *log_buf, struct expected_msgs *msgs,
++		       void (*emit_fn)(const char *buf, bool force))
+ {
+ 	struct match matches[msgs->cnt];
+ 	struct match *prev_match = NULL;
+@@ -897,9 +925,11 @@ void validate_msgs(const char *log_buf, struct expected_msgs *msgs,
+ 		no_match   = !msg->negative && !match->start;
+ 		wrong_line = !msg->negative &&
+ 			     msg->on_next_line &&
+-			     prev_match && prev_match->line + 1 != match->line;
++			     prev_match && prev_match->end_line + 1 != match->line;
+ 		unexpected = msg->negative && match->start;
+ 		if (no_match || wrong_line || unexpected) {
++			if (!emit_fn)
++				return false;
+ 			PRINT_FAIL("expect_msg\n");
+ 			if (env.verbosity == VERBOSE_NONE)
+ 				emit_fn(log_buf, true /*force*/);
+@@ -922,14 +952,35 @@ void validate_msgs(const char *log_buf, struct expected_msgs *msgs,
+ 			if (wrong_line) {
+ 				fprintf(stderr,
+ 					"expecting match at line %d, actual match is at line %d\n",
+-					prev_match->line + 1, match->line);
++					prev_match->end_line + 1, match->line);
+ 			}
+-			break;
++			return false;
+ 		}
+ 
+ 		if (!msg->negative)
+ 			prev_match = match;
+ 	}
++
++	return true;
++}
++
++void validate_msgs(const char *log_buf, struct expected_msgs *msgs,
++		   void (*emit_fn)(const char *buf, bool force))
++{
++	check_msgs(log_buf, msgs, emit_fn);
++}
++
++void validate_msgs_alt(const char *log_buf, struct expected_msgs *msgs,
++		       struct expected_msgs *alt,
++		       void (*emit_fn)(const char *buf, bool force))
++{
++	if (!alt->cnt) {
++		validate_msgs(log_buf, msgs, emit_fn);
++		return;
++	}
++
++	if (!check_msgs(log_buf, msgs, NULL))
++		validate_msgs(log_buf, alt, emit_fn);
+ }
+ 
+ struct cap_state {
+@@ -1221,7 +1272,8 @@ void run_subtest(struct test_loader *tester,
+ 		if (err)
+ 			goto tobj_cleanup;
+ 		emit_xlated(tester->log_buf, false /*force*/);
+-		validate_msgs(tester->log_buf, &subspec->expect_xlated, emit_xlated);
++		validate_msgs_alt(tester->log_buf, &subspec->expect_xlated,
++				  &subspec->expect_xlated_alt, emit_xlated);
+ 	}
+ 
+ 	if (subspec->jited.cnt) {
+diff --git a/tools/testing/selftests/bpf/test_progs.h b/tools/testing/selftests/bpf/test_progs.h
+index eebfc18cdcd2..7023107cb6b3 100644
+--- a/tools/testing/selftests/bpf/test_progs.h
++++ b/tools/testing/selftests/bpf/test_progs.h
+@@ -562,5 +562,8 @@ struct expected_msgs {
+ 
+ void validate_msgs(const char *log_buf, struct expected_msgs *msgs,
+ 		   void (*emit_fn)(const char *buf, bool force));
++void validate_msgs_alt(const char *log_buf, struct expected_msgs *msgs,
++		       struct expected_msgs *alt,
++		       void (*emit_fn)(const char *buf, bool force));
+ 
+ #endif /* __TEST_PROGS_H */

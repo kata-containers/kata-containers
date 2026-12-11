@@ -1,0 +1,96 @@
+From 096575a63f3320d43100389fbe9118435ab83860 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 25 Jul 2025 12:51:46 +0800
+Subject: [PATCH 27/58] x86/head/64: Build early kernel pagetable dynamically
+
+For PIE kernel, it could be randomized in any address. Later, kernel
+image would be moved down the top 2G, so build early kernel pagetable
+dynamically.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/boot/startup/map_kernel.c | 35 +++++++++++++++++++++---------
+ arch/x86/kernel/head64.c           |  8 +++++--
+ 2 files changed, 31 insertions(+), 12 deletions(-)
+
+diff --git a/arch/x86/boot/startup/map_kernel.c b/arch/x86/boot/startup/map_kernel.c
+index 83ba98d61572..dec3607eb79c 100644
+--- a/arch/x86/boot/startup/map_kernel.c
++++ b/arch/x86/boot/startup/map_kernel.c
+@@ -124,18 +124,33 @@ unsigned long __init __startup_64(unsigned long p2v_offset,
+ 	/* Fixup the physical addresses in the page table */
+ 
+ 	pgd = rip_rel_ptr(early_top_pgt);
+-	pgd[pgd_index(__START_KERNEL_map)] += load_delta;
+-
+-	if (la57) {
+-		p4d = (p4dval_t *)rip_rel_ptr(level4_kernel_pgt);
+-		p4d[MAX_PTRS_PER_P4D - 1] += load_delta;
+-
+-		pgd[pgd_index(__START_KERNEL_map)] = (pgdval_t)p4d | _PAGE_TABLE;
++	if (IS_ENABLED(CONFIG_X86_PIE)) {
++		pgd[pgd_index(__START_KERNEL_map)] = 0;
++		pud = (pudval_t *)rip_rel_ptr(level3_kernel_pgt);
++		if (la57) {
++			p4d = (p4dval_t *)rip_rel_ptr(level4_kernel_pgt);
++			p4d[MAX_PTRS_PER_P4D - 1] = 0;
++			p4d[p4d_index(va_text)] = (p4dval_t)pud | _PAGE_TABLE;
++			pgd[pgd_index(va_text)] = (pgdval_t)p4d | _PAGE_TABLE;
++		} else {
++			pgd[pgd_index(va_text)] = (pgdval_t)pud | _PAGE_TABLE;
++		}
++		pud[PTRS_PER_PUD - 2] = 0;
++		pud[PTRS_PER_PUD - 1] = 0;
++		i = pud_index(va_text);
++		pud[i] = (pudval_t)rip_rel_ptr(level2_kernel_pgt) | _KERNPG_TABLE;
++		pud[i + 1] = (pudval_t)rip_rel_ptr(level2_fixmap_pgt) | _PAGE_TABLE;
++	} else {
++		pgd[pgd_index(__START_KERNEL_map)] += load_delta;
++		if (la57) {
++			p4d = (p4dval_t *)rip_rel_ptr(level4_kernel_pgt);
++			p4d[MAX_PTRS_PER_P4D - 1] += load_delta;
++			pgd[pgd_index(__START_KERNEL_map)] = (pgdval_t)p4d | _PAGE_TABLE;
++		}
++		level3_kernel_pgt[PTRS_PER_PUD - 2].pud += load_delta;
++		level3_kernel_pgt[PTRS_PER_PUD - 1].pud += load_delta;
+ 	}
+ 
+-	level3_kernel_pgt[PTRS_PER_PUD - 2].pud += load_delta;
+-	level3_kernel_pgt[PTRS_PER_PUD - 1].pud += load_delta;
+-
+ 	for (i = FIXMAP_PMD_TOP; i > FIXMAP_PMD_TOP - FIXMAP_PMD_NUM; i--)
+ 		level2_fixmap_pgt[i].pmd += load_delta;
+ 
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index 29cd2a1e8c29..455c8b4fedd1 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -74,7 +74,9 @@ EXPORT_SYMBOL(vmemmap_base);
+ /* Wipe all early page tables except for the kernel symbol map */
+ static void __init reset_early_page_tables(void)
+ {
+-	memset(early_top_pgt, 0, sizeof(pgd_t)*(PTRS_PER_PGD-1));
++	int k_index = pgd_index((unsigned long)_text);
++
++	memset(early_top_pgt, 0, sizeof(pgd_t) * k_index);
+ 	next_early_pgt = 0;
+ 	write_cr3(__sme_pa_nodebug(early_top_pgt));
+ }
+@@ -225,6 +227,8 @@ static void __init copy_bootdata(char *real_mode_data)
+ 
+ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode_data)
+ {
++	int k_index = pgd_index((unsigned long)_text);
++
+ 	/*
+ 	 * Build-time sanity checks on the kernel image and module
+ 	 * area mappings. (these are purely build-time and produce no code)
+@@ -289,7 +293,7 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 	load_ucode_bsp();
+ 
+ 	/* set init_top_pgt kernel high mapping*/
+-	init_top_pgt[511] = early_top_pgt[511];
++	init_top_pgt[k_index] = early_top_pgt[k_index];
+ 
+ 	x86_64_start_reservations(real_mode_data);
+ }

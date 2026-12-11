@@ -1,0 +1,133 @@
+From f46781b2e684f83fe9fcf97ac0e63cb1e222e6c4 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 21 Jul 2025 16:25:07 +0800
+Subject: [PATCH 14/58] x86/ftrace: Adapt ftrace nop patching for PIE support
+
+Probe the selected compiler for six-byte GOT-indirect fentry calls.
+For those calls, use the current x86 text-poke batch API to replace
+the call with a five-byte nop followed by a one-byte nop.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/Kconfig                              | 15 +++++-
+ arch/x86/kernel/ftrace.c                      | 50 ++++++++++++++++++-
+ scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh |  9 ++++
+ 3 files changed, 72 insertions(+), 2 deletions(-)
+ create mode 100755 scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 905f44fe2dc2..6b4a3f50d2f9 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -51,6 +51,19 @@ config FORCE_DYNAMIC_FTRACE
+ 	  No need to keep it for x86_32. For x86_32, force DYNAMIC_FTRACE.
+ 	  To avoid adding more updates to !DYNAMIC_FTRACE code, force
+ 	  DYNAMIC_FTRACE when PIE is enabled.
++
++config CC_HAS_INDIRECT_FTRACE_CALL
++	bool
++	depends on X86_PIE
++	depends on DYNAMIC_FTRACE
++	depends on CC_IS_GCC
++	default $(success,$(srctree)/scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh $(CC))
++	help
++	  Before GCC 14, the compiler would generate a 6-byte GOT indirect
++	  call for ftrace, which is incompatible with the default ftrace nop
++	  patching. So we need to patch the indirect GOT call as a 5-byte nop
++	  followed a 1-byte nop to preserve the previous 5-byte format as before.
++
+ #
+ # Arch settings
+ #
+@@ -221,7 +234,7 @@ config X86
+ 	select HAVE_CMPXCHG_LOCAL
+ 	select HAVE_CONTEXT_TRACKING_USER		if X86_64
+ 	select HAVE_CONTEXT_TRACKING_USER_OFFSTACK	if HAVE_CONTEXT_TRACKING_USER
+-	select HAVE_C_RECORDMCOUNT
++	select HAVE_C_RECORDMCOUNT		if !X86_PIE
+ 	select HAVE_OBJTOOL_MCOUNT		if HAVE_OBJTOOL
+ 	select HAVE_OBJTOOL_NOP_MCOUNT		if HAVE_OBJTOOL_MCOUNT
+ 	select HAVE_BUILDTIME_MCOUNT_SORT
+diff --git a/arch/x86/kernel/ftrace.c b/arch/x86/kernel/ftrace.c
+index 41d6807cec41..0a71b30d550e 100644
+--- a/arch/x86/kernel/ftrace.c
++++ b/arch/x86/kernel/ftrace.c
+@@ -125,6 +125,54 @@ ftrace_modify_code_direct(unsigned long ip, const char *old_code,
+ 	return 0;
+ }
+ 
++/* Bytes before call GOT offset */
++static const unsigned char got_call_preinsn[] = { 0xff, 0x15 };
++
++static int __ref
++ftrace_modify_initial_code(struct module *mod, unsigned long ip, unsigned const char *old_code,
++			   unsigned const char *new_code)
++{
++	unsigned char replaced[MCOUNT_INSN_SIZE + 1];
++
++	/*
++	 * When PIE is enabled, GCC versions before 14.0 generate a 6-byte GOT
++	 * indirect call for ftrace. The linker can relax this to a 5-byte
++	 * direct call followed by a 1-byte nop, which is compatible with the
++	 * default nop patching. However, it cannot be relaxed for modules, so
++	 * we need to patch it as a 5-byte nop followed by a 1-byte nop to
++	 * preserve the original 5-byte format.
++	 */
++	if (!IS_ENABLED(CONFIG_CC_HAS_INDIRECT_FTRACE_CALL) || !mod)
++		return ftrace_modify_code_direct(ip, old_code, new_code);
++
++	ftrace_expected = old_code;
++
++	/* Ensure the instructions point to a call to the GOT */
++	if (copy_from_kernel_nofault(replaced, (void *)ip, sizeof(replaced))) {
++		WARN_ONCE(1, "invalid function");
++		return -EFAULT;
++	}
++
++	if (memcmp(replaced, got_call_preinsn, sizeof(got_call_preinsn))) {
++		WARN_ONCE(1, "invalid function call");
++		return -EINVAL;
++	}
++
++	/*
++	 * Build a nop slide with a 5-byte nop and 1-byte nop to keep the ftrace
++	 * hooking algorithm working with the expected 5 bytes instruction.
++	 */
++	memset(replaced, x86_nops[1][0], sizeof(replaced));
++	memcpy(replaced, new_code, MCOUNT_INSN_SIZE);
++
++	/* replace the text with the new text */
++	if (ftrace_poke_late)
++		smp_text_poke_batch_add((void *)ip, replaced, MCOUNT_INSN_SIZE + 1, NULL);
++	else
++		text_poke_early((void *)ip, replaced, MCOUNT_INSN_SIZE + 1);
++	return 0;
++}
++
+ int ftrace_make_nop(struct module *mod, struct dyn_ftrace *rec, unsigned long addr)
+ {
+ 	unsigned long ip = rec->ip;
+@@ -142,7 +190,7 @@ int ftrace_make_nop(struct module *mod, struct dyn_ftrace *rec, unsigned long ad
+ 	 * just modify the code directly.
+ 	 */
+ 	if (addr == MCOUNT_ADDR)
+-		return ftrace_modify_code_direct(ip, old, new);
++		return ftrace_modify_initial_code(mod, ip, old, new);
+ 
+ 	/*
+ 	 * x86 overrides ftrace_replace_code -- this function will never be used
+diff --git a/scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh b/scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh
+new file mode 100755
+index 000000000000..39c8f6e598f2
+--- /dev/null
++++ b/scripts/gcc-x86_64-PIE-has-indirect-ftrace.sh
+@@ -0,0 +1,9 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0
++
++# Detect a six-byte GOT-indirect fentry call, not just a GCC version.
++asm=$(printf '%s\n' 'int probe(void) { return 0; }' |
++	"$@" -S -x c -m64 -O0 -pg -mfentry -fPIE - -o - 2>/dev/null) ||
++	exit 1
++
++printf '%s\n' "$asm" | grep -Eq 'callq?[[:space:]]+\*__fentry__@GOTPCREL'
