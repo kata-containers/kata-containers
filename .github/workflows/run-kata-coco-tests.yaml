@@ -278,7 +278,7 @@ jobs:
 
   # Generate jobs for testing CoCo on non-TEE environments with erofs-snapshotter
   run-k8s-tests-coco-nontee-with-erofs-snapshotter:
-    name: run-k8s-tests-coco-nontee-with-erofs-snapshotter-${{ matrix.erofs-mode }}-${{ matrix.erofs-dmverity }}
+    name: run-k8s-tests-coco-nontee-with-erofs-snapshotter-${{ matrix.erofs-mode }}-${{ matrix.erofs-dmverity }}${{ matrix.erofs-merge-mode && format('-{0}', matrix.erofs-merge-mode) || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -294,6 +294,18 @@ jobs:
         erofs-dmverity:
           - ""
           - dmverity
+        erofs-merge-mode:
+          - ""
+        # Auto-generated policies binding each image layer to its dm-verity root hash,
+        # which needs one layer.erofs per layer (unmerged) and no writable-layer disk.
+        include:
+          - vmm: qemu-coco-dev-runtime-rs
+            snapshotter: erofs
+            pull-type: default
+            erofs-mode: memory
+            erofs-dmverity: dmverity
+            erofs-merge-mode: unmerged
+            auto-generate-policy: "yes"
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-${{ toJSON(matrix) }}
       cancel-in-progress: true
@@ -319,11 +331,10 @@ jobs:
       SNAPSHOTTER: ${{ matrix.snapshotter }}
       EROFS_SNAPSHOTTER_MODE: ${{ matrix.erofs-mode }}
       EROFS_DMVERITY: ${{ matrix.erofs-dmverity }}
+      EROFS_MERGE_MODE: ${{ matrix.erofs-merge-mode }}
       USE_EXPERIMENTAL_SETUP_SNAPSHOTTER: "true"
       K8S_TEST_HOST_TYPE: "all"
-      # We are skipping the auto generated policy tests for now,
-      # but those should be enabled as soon as we work on that.
-      AUTO_GENERATE_POLICY: "no"
+      AUTO_GENERATE_POLICY: ${{ matrix.auto-generate-policy || 'no' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -347,6 +358,19 @@ jobs:
 
       - name: Install kata-tools
         run: bash tests/integration/kubernetes/gha-run.sh install-kata-tools kata-tools-artifacts
+
+      # genpolicy rebuilds each layer's EROFS image, so it needs mkfs.erofs. Keep it off PATH:
+      # containerd must keep using the one kata-deploy installs on the node.
+      - name: Install genpolicy layer verification tools
+        if: matrix.auto-generate-policy == 'yes'
+        run: |
+          sudo apt-get -y install --no-install-recommends cryptsetup-bin
+          dir="${RUNNER_TEMP}/genpolicy-erofs-utils"
+          mkdir -p "${dir}"
+          id=$(docker create quay.io/kata-containers/erofs-utils:1.9.3 sh)
+          docker cp "${id}:/usr/bin/mkfs.erofs" "${dir}/"
+          docker rm "${id}"
+          echo "GENPOLICY_EROFS_UTILS_DIR=${dir}" >> "${GITHUB_ENV}"
 
       - name: Remove unnecessary directories to free up space
         run: |

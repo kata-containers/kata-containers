@@ -565,6 +565,30 @@ install_genpolicy_drop_ins() {
 	elif is_k3s_or_rke2 || is_nvidia_gpu_platform || is_snp_hypervisor "${KATA_HYPERVISOR}" || is_tdx_hypervisor "${KATA_HYPERVISOR}" || [[ -n "${CONTAINER_ENGINE_VERSION:-}" ]] || is_arm64_host; then
 		cp "${examples_dir}/20-oci-1.3.0-drop-in.json" "${settings_d}/"
 	fi
+
+	# 30-* host-pulled EROFS layers, each bound to its dm-verity root hash
+	if [[ "${SNAPSHOTTER:-}" == "erofs" && "${EROFS_DMVERITY:-}" == "dmverity" ]]; then
+		install_host_erofs_dm_verity_drop_in "${settings_d}"
+	fi
+}
+
+install_host_erofs_dm_verity_drop_in() {
+	local -r settings_d="$1"
+	local pause_image
+
+	# The policy binds the pause image's layers too, so it must be containerd's sandbox image.
+	pause_image=$(sudo containerd config dump | \
+		sed -nE "s/^[[:space:]]*sandbox(_image)?[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" | head -1)
+	[[ -n "${pause_image}" ]] || die "Cannot find containerd's sandbox image"
+
+	info "Binding image layers to their dm-verity root hashes (pause image ${pause_image})"
+	jq -n --arg pause_image "${pause_image}" '[
+		{"op": "replace", "path": "/common/image_layer_verification", "value": "host-erofs-dm-verity"},
+		{"op": "replace", "path": "/common/root_path",
+		 "value": "/run/kata-containers/shared/containers/passthrough/$(bundle-id)/rootfs"},
+		{"op": "replace", "path": "/cluster_config/guest_pull", "value": false},
+		{"op": "replace", "path": "/cluster_config/pause_container_image", "value": $pause_image}
+	]' > "${settings_d}/30-host-erofs-dm-verity-drop-in.json"
 }
 
 # If auto-generated policy testing is enabled, make a copy of the genpolicy settings
@@ -637,6 +661,10 @@ auto_generate_policy_no_added_flags() {
 	auto_generate_policy_enabled || return 0
 	local genpolicy_command="RUST_LOG=info ${GENPOLICY_BINARY} -u -y ${yaml_file}"
 	local quoted_layers_cache_file_path
+	if [[ -n "${GENPOLICY_EROFS_UTILS_DIR:-}" ]]; then
+		# As root, like containerd: mkfs.erofs output depends on its caller's uid/gid.
+		genpolicy_command="sudo -E env PATH=${GENPOLICY_EROFS_UTILS_DIR}:\${PATH} ${genpolicy_command}"
+	fi
 	genpolicy_command+=" -p ${settings_dir}/rules.rego"
 	genpolicy_command+=" -j ${settings_dir}"
 

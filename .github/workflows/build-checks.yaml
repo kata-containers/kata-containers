@@ -81,6 +81,8 @@ jobs:
             needs:
               - rust
               - protobuf-compiler
+              - cryptsetup
+              - erofs-utils
         instance:
           - ${{ inputs.instance }}
     concurrency:
@@ -143,6 +145,16 @@ jobs:
       - name: Install clang
         if: contains(matrix.component.needs, 'clang') && matrix.command == 'make check'
         run: sudo apt-get update && sudo apt-get -y install clang
+      - name: Install cryptsetup
+        if: contains(matrix.component.needs, 'cryptsetup') && matrix.command != 'make check'
+        run: sudo apt-get update && sudo apt-get -y install cryptsetup-bin
+      # install_erofs_utils installs erofs-utils from Ubuntu 25.10 (questing) on
+      # archive.ubuntu.com, which only carries amd64; other architectures are on ports.ubuntu.com.
+      - name: Install erofs-utils
+        if: contains(matrix.component.needs, 'erofs-utils') && matrix.command != 'make check' && runner.arch == 'X64'
+        run: |
+          source tests/common.bash
+          install_erofs_utils
       - name: Setup XDG_RUNTIME_DIR
         if: contains(matrix.component.needs, 'XDG_RUNTIME_DIR') && matrix.command != 'make check'
         run: |
