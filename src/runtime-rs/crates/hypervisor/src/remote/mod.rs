@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tracing::instrument;
 
 mod inner;
 
@@ -47,6 +48,7 @@ impl Remote {
 
 #[async_trait]
 impl Hypervisor for Remote {
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -60,6 +62,7 @@ impl Hypervisor for Remote {
             .await
     }
 
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.start_vm(timeout).await

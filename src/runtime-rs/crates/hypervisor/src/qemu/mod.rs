@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, Mutex};
+use tracing::instrument;
 
 #[derive(Debug)]
 pub struct Qemu {
@@ -58,6 +59,7 @@ impl Qemu {
 
 #[async_trait]
 impl Hypervisor for Qemu {
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -69,6 +71,7 @@ impl Hypervisor for Qemu {
         inner.prepare_vm(id, netns, selinux_label).await
     }
 
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.start_vm(timeout).await
