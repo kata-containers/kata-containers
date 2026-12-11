@@ -87,7 +87,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang lld libssl-dev pkg-config protobuf-compiler
+          sudo apt-get install -y build-essential clang lld libssl-dev pkg-config protobuf-compiler zstd
       - name: Install yq
         run: ./ci/install_yq.sh
         env:
@@ -97,11 +97,20 @@ jobs:
           ./tests/install_rust.sh
           echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
       - name: Generate runtime configuration sources
-        run: make -C src/runtime-rs LIBC=gnu static-checks-build
+        run: |
+          make -C src/runtime-rs LIBC=gnu PREFIX=/opt/kata \
+            RUNTIME_RS_BACKENDS="${BACKEND}" static-checks-build
+      - name: Check backend build and packaging selection
+        run: python3 src/runtime-rs/tests/test_build_backends.py -v
       - name: Build the selected backend
         run: |
-          cargo build --locked -p runtime-rs --bin containerd-shim-kata-v2 \
-            --no-default-features --features "${BACKEND}"
+          make -C src/runtime-rs LIBC=gnu BUILD_TYPE=debug PREFIX=/opt/kata \
+            RUNTIME_RS_BACKENDS="${BACKEND}" EXTRA_RUSTFLAGS="${RUSTFLAGS}" runtime
+      - name: Stage the selected backend configurations
+        run: |
+          make -C src/runtime-rs LIBC=gnu RUNTIME_RS_BACKENDS="${BACKEND}" \
+            PREFIX=/opt/kata DESTDIR="${RUNNER_TEMP}/backend-install" install-configs
+          test -f "${RUNNER_TEMP}/backend-install/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
       - name: Test the selected backend
         run: |
           cargo test --locked -p virt_container --lib \

@@ -22,15 +22,17 @@ pub mod dragonball;
 // same architecture gate as `ch` (further down in this file) for consistency.
 #[cfg(has_firecracker)]
 pub mod firecracker;
+#[cfg(any(test, has_kernel_params))]
 mod kernel_param;
 #[cfg(has_openvmm)]
 pub mod openvmm;
+mod param;
 #[cfg(feature = "qemu")]
 pub mod qemu;
 #[cfg(feature = "remote")]
 pub mod remote;
 pub mod selinux;
-pub use kernel_param::Param;
+pub use param::Param;
 pub mod utils;
 use std::{collections::HashMap, path::PathBuf};
 
@@ -57,13 +59,19 @@ pub use kata_types::config::hypervisor::HYPERVISOR_NAME_OPENVMM;
 pub struct VmmNotSpawned(pub anyhow::Error);
 
 // Config which driver to use as vm root dev
+#[cfg(any(test, has_kernel_params))]
 const VM_ROOTFS_DRIVER_BLK: &str = "virtio-blk-pci";
+#[cfg(any(test, has_kernel_params))]
 const VM_ROOTFS_DRIVER_BLK_CCW: &str = "virtio-blk-ccw";
+#[cfg(any(test, has_kernel_params))]
 const VM_ROOTFS_DRIVER_PMEM: &str = "virtio-pmem";
+#[cfg(any(test, has_kernel_params))]
 const VM_ROOTFS_DRIVER_MMIO: &str = "virtio-blk-mmio";
 
 //Configure the root corresponding to the driver
+#[cfg(any(test, has_kernel_params))]
 const VM_ROOTFS_ROOT_BLK: &str = "/dev/vda1";
+#[cfg(any(test, has_kernel_params))]
 const VM_ROOTFS_ROOT_PMEM: &str = "/dev/pmem0p1";
 
 // before using hugepages for VM, we need to mount hugetlbfs

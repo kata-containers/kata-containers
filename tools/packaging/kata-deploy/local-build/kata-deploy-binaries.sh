@@ -66,6 +66,11 @@ PUSH_TO_REGISTRY="${PUSH_TO_REGISTRY:-}"
 RELEASE="${RELEASE:-"no"}"
 KBUILD_SIGN_PIN="${KBUILD_SIGN_PIN:-}"
 RUNTIME_CHOICE="${RUNTIME_CHOICE:-both}"
+RUNTIME_RS_BACKENDS="${RUNTIME_RS_BACKENDS:-}"
+rust_backend_suffix=""
+if [[ -n "${RUNTIME_RS_BACKENDS}" ]]; then
+	rust_backend_suffix="-backends-$(printf '%s' "${RUNTIME_RS_BACKENDS}" | sha256sum | cut -c1-16)"
+fi
 KERNEL_DEBUG_ENABLED=${KERNEL_DEBUG_ENABLED:-"no"}
 INIT_DATA="${INIT_DATA:-yes}"
 
@@ -307,7 +312,7 @@ install_cached_tarball_component() {
 		install_cached_shim_v2_tarball_get_root_hash
 	fi
 
-	oras pull "${ARTEFACT_REGISTRY}/${ARTEFACT_REPOSITORY}/cached-artefacts/${build_target}:latest-$(sanitize_tag_component "${TARGET_BRANCH}")-$(uname -m)" || return 1
+	oras pull "${ARTEFACT_REGISTRY}/${ARTEFACT_REPOSITORY}/cached-artefacts/${cache_target:-${build_target}}:latest-$(sanitize_tag_component "${TARGET_BRANCH}")-$(uname -m)" || return 1
 
 	cached_version="$(cat "${component}"-version)"
 	cached_image_version="$(cat "${component}"-builder-image-version)"
@@ -2060,6 +2065,10 @@ get_kata_version() {
 }
 
 handle_build() {
+	if [[ "$1" == all && -n "${RUNTIME_RS_BACKENDS}" ]]; then
+		die "RUNTIME_RS_BACKENDS is unsupported with --build=all; use make shim-v2-rust-tarball instead"
+	fi
+
 	info "DESTDIR ${destdir}"
 
 	latest_artefact=""
@@ -2067,11 +2076,19 @@ handle_build() {
 
 	local build_target
 	build_target="$1"
+	local cache_target="${build_target}"
+	if [[ "${build_target}" == shim-v2-rust ]]; then
+		cache_target+="${rust_backend_suffix}"
+	fi
 
 	export final_tarball_path="${workdir}/kata-static-${build_target}.tar.zst"
 	final_tarball_name="$(basename "${final_tarball_path}")"
 	export final_tarball_name
 	rm -f "${final_tarball_name}"
+	if [[ "${build_target}" == shim-v2-rust ]]; then
+		# The output name is shared by the default and custom Rust builds.
+		rm -f "${final_tarball_path}"
+	fi
 
 	case "${build_target}" in
 	all)
@@ -2302,7 +2319,7 @@ handle_build() {
 			"${build_target}-builder-image-version"
 			"${build_target}-sha256sum"
 		)
-		oci_image="${ARTEFACT_REGISTRY}/${ARTEFACT_REPOSITORY}/cached-artefacts/${build_target}:${normalized_tags}"
+		oci_image="${ARTEFACT_REGISTRY}/${ARTEFACT_REPOSITORY}/cached-artefacts/${cache_target}:${normalized_tags}"
 		case ${build_target} in
 			kernel-nvidia-gpu|kernel-nvidia-gpu-dragonball-experimental|kernel*-confidential)
 				files_to_push+=(
@@ -2399,8 +2416,12 @@ main() {
 
 	workdir="${workdir}/build"
 	for t in "${build_targets[@]}"; do
-		destdir="${workdir}/${t}/destdir"
-		builddir="${workdir}/${t}/builddir"
+		local build_suffix=""
+		if [[ "${t}" == shim-v2-rust ]]; then
+			build_suffix="${rust_backend_suffix}"
+		fi
+		destdir="${workdir}/${t}${build_suffix}/destdir"
+		builddir="${workdir}/${t}${build_suffix}/builddir"
 		echo "Build kata version ${kata_version}: ${t}"
 		mkdir -p "${destdir}"
 		mkdir -p "${builddir}"
