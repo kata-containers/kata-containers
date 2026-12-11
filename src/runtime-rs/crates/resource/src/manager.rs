@@ -83,7 +83,7 @@ impl ResourceManager {
         inner.get_device_manager()
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     pub async fn prepare_before_start_vm(&self, device_configs: Vec<ResourceConfig>) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.prepare_before_start_vm(device_configs).await
@@ -125,7 +125,7 @@ impl ResourceManager {
         inner.network_pending_attach()
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     pub async fn setup_after_start_vm(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.setup_after_start_vm().await
