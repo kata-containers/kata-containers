@@ -14,6 +14,7 @@ use persist::sandbox_persist::Persist;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tracing::instrument;
 
 // Convenience macro to obtain the scope logger
 #[macro_export]
@@ -60,6 +61,7 @@ impl Default for CloudHypervisor {
 
 #[async_trait]
 impl Hypervisor for CloudHypervisor {
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -71,6 +73,7 @@ impl Hypervisor for CloudHypervisor {
         inner.prepare_vm(id, netns, selinux_label).await
     }
 
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.start_vm(timeout).await
