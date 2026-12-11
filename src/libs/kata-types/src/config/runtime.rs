@@ -168,6 +168,10 @@ pub struct Runtime {
     #[serde(default)]
     pub emptydir_mode: String,
 
+    /// Mount block-plain emptyDir with ext4 `noinit_itable` (ignored for other modes).
+    #[serde(default)]
+    pub emptydir_noinit_itable: bool,
+
     /// Determines how VFIO devices should be be presented to the container.
     ///
     /// Options:
@@ -496,6 +500,28 @@ emptydir_mode = "block-plain"
         let config: TomlConfig = TomlConfig::load(content).unwrap();
         config.validate().unwrap();
         assert_eq!(&config.runtime.emptydir_mode, "shared-fs");
+    }
+
+    #[test]
+    fn test_emptydir_noinit_itable() {
+        // Off by default, so the option list pinned in genpolicy-settings.json
+        // keeps matching what the runtime sends.
+        let content = r#"
+[runtime]
+emptydir_mode = "block-plain"
+"#;
+        let config: TomlConfig = TomlConfig::load(content).unwrap();
+        config.validate().unwrap();
+        assert!(!config.runtime.emptydir_noinit_itable);
+
+        let content = r#"
+[runtime]
+emptydir_mode = "block-plain"
+emptydir_noinit_itable = true
+"#;
+        let config: TomlConfig = TomlConfig::load(content).unwrap();
+        config.validate().unwrap();
+        assert!(config.runtime.emptydir_noinit_itable);
     }
 
     #[test]
