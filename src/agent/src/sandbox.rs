@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use std::{thread, time};
@@ -64,6 +64,7 @@ type UeventWatcher = (Box<dyn UeventMatcher>, oneshot::Sender<Uevent>);
 #[derive(Clone)]
 pub struct StorageState {
     count: Arc<AtomicU32>,
+    committed: Arc<AtomicBool>,
     device: Arc<dyn StorageDevice>,
     initialized: bool,
 
@@ -84,6 +85,7 @@ impl StorageState {
     fn new(shared: bool) -> Self {
         StorageState {
             count: Arc::new(AtomicU32::new(1)),
+            committed: Arc::new(AtomicBool::new(false)),
             device: Arc::new(StorageDeviceGeneric::default()),
             initialized: false,
             shared,
@@ -234,17 +236,59 @@ impl Sandbox {
     /// removed.
     #[instrument]
     pub async fn remove_sandbox_storage(&mut self, path: &str) -> Result<bool> {
+        self.release_sandbox_storage(path, true, false, false).await
+    }
+
+    pub fn commit_sandbox_storage(&self, path: &str) -> Result<()> {
+        let state = self
+            .storages
+            .get(path)
+            .ok_or_else(|| anyhow!("storage {path} not found during commit"))?;
+        state.committed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub async fn rollback_sandbox_storage(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        preserve_mount: bool,
+    ) -> Result<bool> {
+        let committed = self
+            .storages
+            .get(path)
+            .is_some_and(|state| state.committed.load(Ordering::Acquire));
+        self.release_sandbox_storage(path, committed, recursive, preserve_mount)
+            .await
+    }
+
+    async fn release_sandbox_storage(
+        &mut self,
+        path: &str,
+        retain_shared: bool,
+        recursive: bool,
+        preserve_mount: bool,
+    ) -> Result<bool> {
         match self.storages.get(path) {
             None => Err(anyhow!("Sandbox storage with path {} not found", path)),
             Some(state) => {
                 if state.dec_and_test_ref_count().await {
-                    if state.is_shared() && state.initialized {
+                    if retain_shared && state.is_shared() && state.initialized {
                         state.count.store(1, Ordering::Release);
                         return Ok(false);
                     }
-                    if let Some(storage) = self.storages.remove(path) {
-                        storage.device.cleanup()?;
+                    let cleanup = if preserve_mount {
+                        Ok(())
+                    } else if recursive {
+                        crate::storage::detach_recursive_mount(path)
+                    } else {
+                        state.device.cleanup()
+                    };
+                    if let Err(error) = cleanup {
+                        state.count.store(1, Ordering::Release);
+                        return Err(error);
                     }
+                    self.storages.remove(path);
                     Ok(true)
                 } else {
                     Ok(false)

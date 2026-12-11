@@ -337,9 +337,18 @@ The global setting also requires pmem storage requests to be read-only,
 evaluating `ro` and `rw` in order. Device identity is checked independently
 of the requested storage driver, including partitions and device-mapper
 backing devices. Formatting or encrypting pmem is rejected before mutation.
-Reused pmem must actually be mounted read-only, not merely requested that way.
-Post-mount validation retains rollback ownership, and a failed storage
-request releases references acquired earlier in that request.
+Reused pmem and pmem descendants in a resulting mount tree must actually be
+mounted read-only, not merely requested that way. Post-mount validation
+retains rollback ownership.
+
+A failed storage request attempts to release references acquired earlier in
+that request, including multi-layer backing mounts and verity devices.
+Owned recursive binds are detached recursively; pre-existing mounts survive
+registration rollback. Newly initialized shared storage is discarded unless
+another successful request adopted it. Established shared cache entries can
+remain mounted until sandbox teardown even at zero references. Cleanup errors
+are logged without replacing the original request error, and failed cleanup
+retains bookkeeping for a later attempt.
 Per-container exemptions do not bypass these shared-storage checks; disabling
 the global setting restores legacy pmem handling.
 

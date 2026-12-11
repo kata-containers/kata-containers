@@ -5,7 +5,6 @@
 //
 
 use crate::linux_abi::pcipath_from_dev_tree_path;
-use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -62,42 +61,7 @@ fn validate_pmem_options(storage: &Storage, pmem: bool) -> Result<()> {
     Ok(())
 }
 
-fn is_pmem_device(dev_num: &str, sysfs: &Path) -> Result<bool> {
-    let mut pending = vec![dev_num.to_string()];
-    let mut visited = HashSet::new();
-    while let Some(dev_num) = pending.pop() {
-        if dev_num.starts_with("0:") || !visited.insert(dev_num.clone()) {
-            continue;
-        }
-        let device = fs::canonicalize(sysfs.join("dev/block").join(&dev_num))
-            .with_context(|| format!("resolve block device {dev_num}"))?;
-        for ancestor in device
-            .ancestors()
-            .take_while(|path| path.starts_with(sysfs))
-        {
-            match fs::canonicalize(ancestor.join("subsystem")) {
-                Ok(subsystem) if subsystem == sysfs.join("bus/nd") => return Ok(true),
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("resolve block device subsystem"),
-            }
-            match fs::read_dir(ancestor.join("slaves")) {
-                Ok(slaves) => {
-                    for slave in slaves {
-                        pending.push(
-                            fs::read_to_string(slave?.path().join("dev"))?
-                                .trim()
-                                .to_string(),
-                        );
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("read backing block devices"),
-            }
-        }
-    }
-    Ok(false)
-}
+use kata_sys_util::device::is_pmem_device;
 
 fn path_is_pmem(path: &Path, sysfs: &Path) -> Result<bool> {
     let metadata =
@@ -107,7 +71,10 @@ fn path_is_pmem(path: &Path, sysfs: &Path) -> Result<bool> {
     } else {
         metadata.dev()
     };
-    is_pmem_device(&format!("{}:{}", major(dev), minor(dev)), sysfs)
+    Ok(is_pmem_device(
+        &format!("{}:{}", major(dev), minor(dev)),
+        sysfs,
+    )?)
 }
 
 pub(crate) fn validate_pmem_source(storage: &Storage, hardened: bool) -> Result<bool> {
@@ -126,7 +93,45 @@ pub(crate) fn validate_pmem_mount(
     hardened: bool,
     sysfs: &Path,
 ) -> Result<()> {
-    let pmem = hardened && (required || path_is_pmem(Path::new(path), sysfs)?);
+    if !hardened {
+        return Ok(());
+    }
+    validate_pmem_mount_tree(storage, path, required, sysfs, path_is_pmem)
+}
+
+fn validate_pmem_mount_tree(
+    storage: &Storage,
+    path: &str,
+    required: bool,
+    sysfs: &Path,
+    is_pmem: fn(&Path, &Path) -> Result<bool>,
+) -> Result<()> {
+    validate_pmem_mount_path(storage, path, required, sysfs, is_pmem)?;
+    let root = fs::canonicalize(path)?;
+    for mount in rustjail::mount::parse_mount_table("/proc/thread-self/mountinfo")? {
+        let mount = kata_sys_util::mount::unescape_mount_field(&mount.mount_point);
+        let mount = Path::new(&mount);
+        if mount != root && mount.starts_with(&root) {
+            validate_pmem_mount_path(
+                storage,
+                mount.to_str().context("non-UTF8 mount path")?,
+                false,
+                sysfs,
+                is_pmem,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_pmem_mount_path(
+    storage: &Storage,
+    path: &str,
+    required: bool,
+    sysfs: &Path,
+    is_pmem: fn(&Path, &Path) -> Result<bool>,
+) -> Result<()> {
+    let pmem = required || is_pmem(Path::new(path), sysfs)?;
     validate_pmem_options(storage, pmem)?;
     if pmem {
         validate_reused_pmem_mount(path)?;
@@ -297,22 +302,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pmem_mount_identity_cannot_be_hidden_by_a_driver_label() {
+    fn pmem_validation_checks_nested_mount_flags() {
         test_utils::skip_if_not_root!();
-        let sysfs = tempfile::tempdir().unwrap();
-        let nd = sysfs.path().join("bus/nd");
-        fs::create_dir_all(&nd).unwrap();
-        fs::create_dir_all(sysfs.path().join("dev/block")).unwrap();
-        std::os::unix::fs::symlink(&nd, sysfs.path().join("subsystem")).unwrap();
-        std::os::unix::fs::symlink(sysfs.path(), sysfs.path().join("dev/block/511:0")).unwrap();
-        let node = sysfs.path().join("renamed-device");
-        nix::sys::stat::mknod(
-            &node,
-            nix::sys::stat::SFlag::S_IFBLK,
-            nix::sys::stat::Mode::S_IRUSR,
-            nix::sys::stat::makedev(511, 0),
+        if crate::storage::tests::run_in_mount_namespace(
+            "storage::block_handler::tests::pmem_validation_checks_nested_mount_flags",
+        ) {
+            return;
+        }
+        fn fixture_pmem(path: &Path, _: &Path) -> Result<bool> {
+            Ok(path.ends_with("nested pmem"))
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let child = source.join("nested pmem");
+        let target = root.path().join("target");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&target).unwrap();
+        use nix::mount::{mount, umount, MsFlags};
+        mount(
+            Some("tmpfs"),
+            &child,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
         )
         .unwrap();
+        mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .unwrap();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let guard = mount_rollback_guard(
+            &logger,
+            Some(target.to_str().unwrap().into()),
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+        );
+        let storage = Storage {
+            options: vec!["ro".into(), "rbind".into()],
+            ..Default::default()
+        };
+        assert!(validate_pmem_mount_tree(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            root.path(),
+            fixture_pmem
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not mounted read-only"));
+        mount(
+            None::<&str>,
+            &target.join("nested pmem"),
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        validate_pmem_mount_tree(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            root.path(),
+            fixture_pmem,
+        )
+        .unwrap();
+        assert!(!nix::sys::statvfs::statvfs(&child)
+            .unwrap()
+            .flags()
+            .contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
+        drop(guard);
+        umount(&child).unwrap();
+    }
+
+    #[test]
+    fn pmem_mount_requires_effective_readonly_flags() {
+        test_utils::skip_if_not_root!();
+        let sysfs = tempfile::tempdir().unwrap();
+        let sysfs_path = sysfs.path().canonicalize().unwrap();
+        let node = sysfs.path().join("renamed-device");
+        fs::File::create(&node).unwrap();
         let target = sysfs.path().join("mount");
         fs::File::create(&target).unwrap();
         nix::mount::mount(
@@ -333,24 +406,13 @@ mod tests {
             options: vec!["ro".into()],
             ..Default::default()
         };
-        assert!(validate_pmem_mount(
-            &storage,
-            target.to_str().unwrap(),
-            false,
-            true,
-            sysfs.path()
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("not mounted read-only"));
-        validate_pmem_mount(
-            &storage,
-            target.to_str().unwrap(),
-            false,
-            false,
-            sysfs.path(),
-        )
-        .unwrap();
+        assert!(
+            validate_pmem_mount(&storage, target.to_str().unwrap(), true, true, &sysfs_path)
+                .unwrap_err()
+                .to_string()
+                .contains("not mounted read-only")
+        );
+        validate_pmem_mount(&storage, target.to_str().unwrap(), true, false, &sysfs_path).unwrap();
         nix::mount::mount(
             None::<&str>,
             &target,
@@ -361,30 +423,20 @@ mod tests {
             None::<&str>,
         )
         .unwrap();
-        validate_pmem_mount(
-            &storage,
-            target.to_str().unwrap(),
-            false,
-            true,
-            sysfs.path(),
-        )
-        .unwrap();
+        validate_pmem_mount(&storage, target.to_str().unwrap(), true, true, &sysfs_path).unwrap();
         storage.options = vec!["rw".into()];
-        assert!(validate_pmem_mount(
-            &storage,
-            target.to_str().unwrap(),
-            false,
-            true,
-            sysfs.path()
-        )
-        .is_err());
+        assert!(
+            validate_pmem_mount(&storage, target.to_str().unwrap(), true, true, &sysfs_path)
+                .is_err()
+        );
         drop(guard);
     }
 
     #[test]
     fn pmem_identity_follows_partitions_and_device_mapper_backing_devices() {
         let sysfs = tempfile::tempdir().unwrap();
-        let sysfs = sysfs.path();
+        let sysfs_path = sysfs.path().canonicalize().unwrap();
+        let sysfs = sysfs_path.as_path();
         let nd = sysfs.join("bus/nd");
         let namespace = sysfs.join("devices/namespace");
         let disk = namespace.join("block/renamed-disk");
