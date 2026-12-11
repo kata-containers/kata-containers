@@ -176,9 +176,10 @@ Names match the containerd or CRI-O container-name OCI annotation exactly.
 Unmatched names do not affect other containers; missing identity does not
 grant an exemption. The Pod sandbox cannot be exempted by name. Configure the
 container engine to forward the Pod annotation and container identity.
-`kata-deploy` forwards this exact Pod annotation by default, independently of
-the hypervisor `enable_annotations` list. For other deployments, see
-[containerd configuration](#containerd-configuration).
+`kata-deploy` forwards this exact Pod annotation by default for both containerd
+and CRI-O, independently of the hypervisor `enable_annotations` list. For other
+deployments, see [containerd configuration](#containerd-configuration) or
+[CRI-O configuration](#cri-o-configuration).
 
 The decision is made before device and storage setup and retained for exec.
 An exemption does not grant capabilities or devices absent from the OCI
@@ -230,6 +231,37 @@ $ cat /etc/containerd/config
 
 Additional documentation on the above configuration can be found in the
 [containerd docs](https://github.com/containerd/cri/blob/8d5a8355d07783ba2f8f451209f6bdcc7c412346/docs/config.md).
+
+To forward only the guest device hardening exemption instead of every Kata
+annotation, add its exact key to the runtime's existing `pod_annotations`
+list. Use the plugin ID that matches the containerd configuration version.
+
+For config version 2:
+
+```toml
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
+  pod_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]
+```
+
+For config version 3:
+
+```toml
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.kata]
+  pod_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]
+```
+
+## CRI-O Configuration
+
+For deployments not managed by `kata-deploy`, add the exact exemption key to
+the selected runtime handler's existing `allowed_annotations` list:
+
+```toml
+[crio.runtime.runtimes.kata]
+  allowed_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]
+```
+
+Replace `kata` in these examples with the runtime handler used by the workload.
+Retain any other annotation keys required by your deployment.
 
 ## Example
 

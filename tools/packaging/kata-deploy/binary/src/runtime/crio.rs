@@ -34,7 +34,8 @@ fn write_crio_runtime_config(file: &mut fs::File, params: &CrioRuntimeParams) ->
 	runtime_type = "vm"
 	runtime_root = "/run/vc"
 	runtime_config_path = "{}"
-	privileged_without_host_devices = true"#,
+	privileged_without_host_devices = true
+	allowed_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]"#,
         params.runtime_path, params.config_path
     )?;
 
@@ -207,4 +208,40 @@ pub async fn cleanup_crio(config: &Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_only_the_exact_hardening_exemption_annotation() {
+        let mut file = tempfile::tempfile().unwrap();
+        write_crio_runtime_config(
+            &mut file,
+            &CrioRuntimeParams {
+                runtime_name: "kata-custom-debug",
+                runtime_path: "/opt/kata/bin/shim".into(),
+                config_path: "/opt/kata/config.toml".into(),
+                guest_pull: true,
+            },
+        )
+        .unwrap();
+        use std::io::{Read, Seek};
+        file.rewind().unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        let config: toml_edit::DocumentMut = contents.parse().unwrap();
+        let runtime = &config["crio"]["runtime"]["runtimes"]["kata-custom-debug"];
+        assert_eq!(
+            runtime["allowed_annotations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["io.katacontainers.container.guest_device_hardening_exemptions"]
+        );
+        assert_eq!(runtime["runtime_pull_image"].as_bool(), Some(true));
+    }
 }
