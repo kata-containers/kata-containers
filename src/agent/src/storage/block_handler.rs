@@ -31,8 +31,8 @@ use crate::device::block_device_handler::{
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::storage::{
-    common_storage_handler, mount_rollback_guard, new_device, set_ownership, StorageContext,
-    StorageHandler,
+    common_storage_handler, mount_rollback_guard, new_device, set_ownership, MountGuard,
+    StorageContext, StorageHandler,
 };
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
@@ -65,10 +65,11 @@ async fn handle_block_storage(
     logger: &Logger,
     storage: &Storage,
     dev_num: &str,
+    rollback: &mut Option<MountGuard>,
 ) -> Result<Arc<dyn StorageDevice>> {
     let options = block_storage_driver_options(storage)?;
 
-    if options.has_ephemeral_encryption {
+    let mount = if options.has_ephemeral_encryption {
         let mkfs_opts = BLOCK_EMPTYDIR_EXT4_MKFS_OPTS.join(" ");
         crate::rpc::cdh_secure_mount(
             "block-device",
@@ -84,16 +85,16 @@ async fn handle_block_storage(
             nix::mount::MsFlags::empty(),
         );
         set_ownership(logger, storage)?;
-        let device = new_device(storage.mount_point.clone())?;
-        scopeguard::ScopeGuard::into_inner(mount);
-        Ok(device)
+        mount
     } else {
         if options.should_create_filesystem {
             ensure_block_filesystem(logger, storage).await?;
         }
-        let path = common_storage_handler(logger, storage)?;
-        new_device(path)
-    }
+        common_storage_handler(logger, storage)?
+    };
+    let device = new_device(storage.mount_point.clone())?;
+    *rollback = Some(mount);
+    Ok(device)
 }
 
 fn block_storage_driver_options(storage: &Storage) -> Result<BlockStorageDriverOptions> {
@@ -247,7 +248,7 @@ mod tests {
             ])
         };
 
-        let error = handle_block_storage(&logger, &storage, "1:3")
+        let error = handle_block_storage(&logger, &storage, "1:3", &mut None)
             .await
             .err()
             .expect("secure mounting without a CDH client should fail");
@@ -301,7 +302,8 @@ mod tests {
                 ])
             };
 
-            let result = handle_block_storage(&logger, &storage, "1:3").await;
+            let mut rollback = None;
+            let result = handle_block_storage(&logger, &storage, "1:3", &mut rollback).await;
             if fail_ownership {
                 let error = result
                     .err()
@@ -408,7 +410,7 @@ impl StorageHandler for VirtioBlkMmioHandler {
                 .context("failed to get mmio device name")?;
         }
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
     }
 }
 
@@ -446,7 +448,7 @@ impl StorageHandler for VirtioBlkPciHandler {
             get_device_number(&storage.source, None)?
         };
 
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
     }
 }
 
@@ -473,7 +475,7 @@ impl StorageHandler for VirtioBlkCcwHandler {
         let dev_path = get_virtio_blk_ccw_device_name(ctx.sandbox, &ccw_device).await?;
         storage.source = dev_path;
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
     }
 
     #[cfg(not(target_arch = "s390x"))]
@@ -508,7 +510,7 @@ impl StorageHandler for ScsiHandler {
         storage.source = dev_path.clone();
 
         let dev_num = get_device_number(&dev_path, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
     }
 }
 
@@ -531,7 +533,9 @@ impl StorageHandler for PmemHandler {
         // Retrieve the device for pmem storage
         wait_for_pmem_device(ctx.sandbox, &storage.source).await?;
 
-        let path = common_storage_handler(ctx.logger, &storage)?;
-        new_device(path)
+        let mount = common_storage_handler(ctx.logger, &storage)?;
+        let device = new_device(storage.mount_point.clone())?;
+        *ctx.mount = Some(mount);
+        Ok(device)
     }
 }
