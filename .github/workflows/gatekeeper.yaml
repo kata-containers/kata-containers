@@ -31,11 +31,24 @@ jobs:
       issues: read # needed to check issue labels
       pull-requests: read # needed to check PR labels and status
     steps:
+      # The gatekeeper scripts and required-tests.yaml are always taken from
+      # the target branch, never from the PR. This workflow runs with the
+      # base repository's token, so it must not execute anything the PR
+      # controls, and a PR must not be able to change what it is judged by.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          sparse-checkout: tools/testing/gatekeeper
+          path: trusted
+          persist-credentials: false
+      # The PR head is only used as data, for skips.py to diff against the
+      # target branch. Nothing from it is executed.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           allow-unsafe-pr-checkout: true
           fetch-depth: 0
+          path: pr
           persist-credentials: false
       - id: gatekeeper
         env:
@@ -43,13 +56,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_HASH: ${{ github.event.pull_request.head.sha }}
           GH_PR_NUMBER: ${{ github.event.pull_request.number }}
+        working-directory: pr
         run: |
           #!/usr/bin/env bash -x
-          mapfile -t lines < <(python3 tools/testing/gatekeeper/skips.py -t)
+          gatekeeper="${GITHUB_WORKSPACE}/trusted/tools/testing/gatekeeper"
+          mapfile -t lines < <(python3 "${gatekeeper}/skips.py" -t)
           export REQUIRED_JOBS="${lines[0]}"
           export REQUIRED_REGEXPS="${lines[1]}"
           echo "REQUIRED_JOBS: $REQUIRED_JOBS"
           echo "REQUIRED_REGEXPS: $REQUIRED_REGEXPS"
-          python3 tools/testing/gatekeeper/jobs.py
+          python3 "${gatekeeper}/jobs.py"
           exit $?
         shell: /usr/bin/bash -x {0}
