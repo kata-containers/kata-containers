@@ -614,4 +614,36 @@ mod tests {
         let hv = config.hypervisor.get("qemu").unwrap();
         assert_eq!(hv.cpu_info.cpu_model, "EPYC-Genoa");
     }
+
+    #[test]
+    fn test_mem_agent_eviction_batch_pages_kernel_param() {
+        QemuConfig::new().register();
+        let base = concat!(
+            include_str!("texture/configuration-anno-0.toml"),
+            "\n[agent.agent0.mem_agent]\n"
+        );
+        let key = "agent.mem_agent_memcg_eviction_batch_pages";
+
+        let enabled = format!("{base}mem_agent_enable = true\nmemcg_eviction_batch_pages = 1024\n");
+        let kv = TomlConfig::load(&enabled)
+            .unwrap()
+            .get_agent_kernel_params()
+            .unwrap();
+        assert_eq!(kv.get(key).map(String::as_str), Some("1024"));
+
+        let disabled =
+            format!("{base}mem_agent_enable = false\nmemcg_eviction_batch_pages = 1024\n");
+        let kv = TomlConfig::load(&disabled)
+            .unwrap()
+            .get_agent_kernel_params()
+            .unwrap();
+        assert_eq!(kv.get(key), None);
+
+        let unset = format!("{base}mem_agent_enable = true\n");
+        let kv = TomlConfig::load(&unset)
+            .unwrap()
+            .get_agent_kernel_params()
+            .unwrap();
+        assert_eq!(kv.get(key), None);
+    }
 }

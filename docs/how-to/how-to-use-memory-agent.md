@@ -183,6 +183,22 @@ $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata
 --cmd 'MemAgentMemcgSet json://{"eviction_run_aging_count_min":3}'
 ```
 
+### memcg_eviction_batch_pages
+Control the number of pages requested by one eviction command.<br>
+Default to 4096.
+
+```toml title="config.d/50-mem-agent-example-memcg-eviction-batch-pages.toml"
+[agent.kata.mem_agent]
+memcg_eviction_batch_pages = 4096
+```
+
+For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
+```bash
+$ PODID="12345"
+$ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata.hvsock" --hybrid-vsock \
+--cmd 'MemAgentMemcgSet json://{"eviction_batch_pages":4096}'
+```
+
 ## Sub-feature compact
 The memory control group (memcg) functionality may release a significant number of small pages, but the VM balloon free page reporting feature used by reclaim_guest_freed_memory requires at least a contiguous block of order 10 pages(a page block) to be released from the host.<br>
 The sub-feature compact is designed to address the issue of fragmented pages.<br>
