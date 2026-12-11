@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Result;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -16,6 +17,68 @@ use crate::sl;
 const SYS_DEV_BLOCK_PATH: &str = "/sys/dev/block";
 const BLKDEV_PARTITION: &str = "partition";
 const BLKDEV_DEV_FILE: &str = "dev";
+
+pub fn block_device_dependencies(dev_num: &str, sysfs: &Path) -> Result<HashSet<PathBuf>> {
+    let sysfs = sysfs.canonicalize()?;
+    let mut pending = vec![dev_num.to_owned()];
+    let mut visited = HashSet::new();
+    let mut devices = HashSet::new();
+    while let Some(number) = pending.pop() {
+        if number.starts_with("0:") || !visited.insert(number.clone()) {
+            continue;
+        }
+        let device = fs::canonicalize(sysfs.join("dev/block").join(number))?;
+        if !device.starts_with(&sysfs) {
+            return Err(std::io::Error::other("block device is outside sysfs"));
+        }
+        devices.insert(device.clone());
+        if device.join("partition").try_exists()? {
+            devices.insert(
+                device
+                    .parent()
+                    .ok_or_else(|| std::io::Error::other("partition has no disk"))?
+                    .to_path_buf(),
+            );
+        }
+        for ancestor in device
+            .ancestors()
+            .take_while(|path| path.starts_with(&sysfs))
+        {
+            match fs::read_dir(ancestor.join("slaves")) {
+                Ok(slaves) => {
+                    for slave in slaves {
+                        pending.push(
+                            fs::read_to_string(slave?.path().join("dev"))?
+                                .trim()
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(devices)
+}
+
+pub fn is_pmem_device(dev_num: &str, sysfs: &Path) -> Result<bool> {
+    let sysfs = sysfs.canonicalize()?;
+    for device in block_device_dependencies(dev_num, &sysfs)? {
+        for ancestor in device
+            .ancestors()
+            .take_while(|path| path.starts_with(&sysfs))
+        {
+            match fs::canonicalize(ancestor.join("subsystem")) {
+                Ok(subsystem) if subsystem == sysfs.join("bus/nd") => return Ok(true),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// Get major and minor number of the device or of the device hosting the regular file/directory.
 pub fn get_devid_for_blkio_cgroup<P: AsRef<Path>>(path: P) -> Result<Option<(u64, u64)>> {

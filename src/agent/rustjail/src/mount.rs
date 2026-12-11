@@ -21,7 +21,7 @@ use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::mem::MaybeUninit;
 use std::os::unix;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 
@@ -336,6 +336,22 @@ fn validate_container_device(dev: &LinuxDevice, sysfs: &Path, proc_devices: &Pat
     Ok(())
 }
 
+fn validate_container_devices(
+    devices: &[LinuxDevice],
+    assigned_devices: &[LinuxDevice],
+) -> Result<()> {
+    for dev in devices {
+        if dev.typ() != oci::LinuxDeviceType::B
+            || !assigned_devices
+                .iter()
+                .any(|assigned| crate::guest_hardening::same_device(dev, assigned))
+        {
+            validate_container_device(dev, Path::new("/sys"), Path::new("/proc/devices"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn init_rootfs(
     cfd_log: RawFd,
     spec: &Spec,
@@ -343,6 +359,7 @@ pub fn init_rootfs(
     mounts: &HashMap<String, String>,
     bind_device: bool,
     guest_device_hardening: bool,
+    assigned_devices: &[LinuxDevice],
 ) -> Result<()> {
     lazy_static::initialize(&OPTIONS);
     lazy_static::initialize(&PROPAGATION);
@@ -353,9 +370,10 @@ pub fn init_rootfs(
         .as_ref()
         .ok_or_else(|| anyhow!("Could not get linux configuration from spec"))?;
     if guest_device_hardening {
-        for dev in linux.devices().as_deref().unwrap_or_default() {
-            validate_container_device(dev, Path::new("/sys"), Path::new("/proc/devices"))?;
-        }
+        validate_container_devices(
+            linux.devices().as_deref().unwrap_or_default(),
+            assigned_devices,
+        )?;
     }
 
     let mut flags = MsFlags::MS_REC;
@@ -506,7 +524,7 @@ pub fn init_rootfs(
     let linux_devices = linux.devices().as_ref().unwrap_or(&default_devs);
     if !bind_mount_dev {
         default_symlinks()?;
-        create_devices(linux_devices, bind_device)?;
+        create_devices(linux_devices, bind_device, guest_device_hardening)?;
         ensure_ptmx()?;
     }
 
@@ -1113,8 +1131,12 @@ fn dev_rel_path(path: &PathBuf) -> Option<&Path> {
     path.strip_prefix("/").ok()
 }
 
-fn create_devices(devices: &[LinuxDevice], bind: bool) -> Result<()> {
-    let op: fn(&LinuxDevice, &Path) -> Result<()> = if bind { bind_dev } else { mknod_dev };
+fn create_devices(devices: &[LinuxDevice], bind: bool, hardened: bool) -> Result<()> {
+    let op: fn(&LinuxDevice, &Path) -> Result<()> = match (bind, hardened) {
+        (true, true) => bind_dev_hardened,
+        (true, false) => bind_dev,
+        (false, _) => mknod_dev,
+    };
     let old = stat::umask(Mode::from_bits_truncate(0o000));
     for dev in DEFAULT_DEVICES.iter() {
         let dev_path = dev.path().display().to_string();
@@ -1201,6 +1223,38 @@ fn bind_dev(dev: &LinuxDevice, relpath: &Path) -> Result<()> {
 
     mount(
         Some(dev.path()),
+        relpath,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )?;
+    Ok(())
+}
+
+fn bind_dev_hardened(dev: &LinuxDevice, relpath: &Path) -> Result<()> {
+    let source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+        .open(dev.path())?;
+    let metadata = source.metadata()?;
+    let typ = metadata.file_type();
+    let matches_type = match dev.typ() {
+        oci::LinuxDeviceType::B => typ.is_block_device(),
+        oci::LinuxDeviceType::C | oci::LinuxDeviceType::U => typ.is_char_device(),
+        _ => false,
+    };
+    if !matches_type
+        || stat::major(metadata.rdev()) != dev.major() as u64
+        || stat::minor(metadata.rdev()) != dev.minor() as u64
+    {
+        return Err(anyhow!(
+            "device bind source {} does not match its validated identity",
+            dev.path().display()
+        ));
+    }
+    File::create(relpath)?;
+    mount(
+        Some(format!("/proc/self/fd/{}", source.as_raw_fd()).as_str()),
         relpath,
         None::<&str>,
         MsFlags::MS_BIND,
@@ -1392,6 +1446,49 @@ fn check_paths(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_block_requires_an_exact_resolved_assignment() {
+        let mut dev = oci::LinuxDeviceBuilder::default()
+            .path("/dev/workload")
+            .typ(oci::LinuxDeviceType::B)
+            .major(8i64)
+            .minor(16i64)
+            .build()
+            .unwrap();
+        let assigned = vec![dev.clone()];
+        assert!(validate_container_devices(&[dev.clone()], &[]).is_err());
+        validate_container_devices(&[dev.clone()], &assigned).unwrap();
+        dev.set_path("/dev/alias".into());
+        assert!(validate_container_devices(&[dev.clone()], &assigned).is_err());
+        dev.set_path("/dev/workload".into());
+        dev.set_minor(17);
+        assert!(validate_container_devices(&[dev], &assigned).is_err());
+    }
+
+    #[test]
+    fn hardened_device_bind_pins_and_checks_the_actual_source() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let mut dev = oci::LinuxDeviceBuilder::default()
+            .path("/dev/null")
+            .typ(oci::LinuxDeviceType::C)
+            .major(1i64)
+            .minor(3i64)
+            .build()
+            .unwrap();
+        bind_dev_hardened(&dev, &target).unwrap();
+        dev.set_typ(oci::LinuxDeviceType::B);
+        assert!(bind_dev_hardened(&dev, &target)
+            .unwrap_err()
+            .to_string()
+            .contains("validated identity"));
+        dev.set_typ(oci::LinuxDeviceType::C);
+        dev.set_minor(5);
+        assert!(bind_dev_hardened(&dev, &target).is_err());
+        dev.set_path(target.clone());
+        assert!(bind_dev_hardened(&dev, &target).is_err());
+    }
     use std::fs::create_dir;
     use std::fs::create_dir_all;
     use std::fs::remove_dir_all;
@@ -1551,6 +1648,7 @@ mod tests {
                 &HashMap::new(),
                 true,
                 enabled,
+                &[],
             )
         };
         assert!(run(true).unwrap_err().to_string().contains("raw block"));
@@ -1880,6 +1978,7 @@ mod tests {
                 &HashMap::new(),
                 true,
                 enabled,
+                &[],
             )
             .unwrap();
             assert_eq!(
@@ -1896,7 +1995,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             true,
-            true
+            true,
+            &[]
         )
         .unwrap_err()
         .to_string()
@@ -1912,7 +2012,7 @@ mod tests {
         let mounts = HashMap::new();
 
         // there is no spec.linux, should fail
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false, &[]);
         assert!(
             ret.is_err(),
             "Should fail: there is no spec.linux. Got: {:?}",
@@ -1921,7 +2021,7 @@ mod tests {
 
         // there is no spec.Root, should fail
         spec.set_linux(Some(oci::Linux::default()));
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false, &[]);
         assert!(
             ret.is_err(),
             "should fail: there is no spec.Root. Got: {:?}",
@@ -1938,7 +2038,7 @@ mod tests {
         spec.set_root(Some(oci_root));
 
         // there is no spec.mounts, but should pass
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false, &[]);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
         let _ = remove_dir_all(rootfs.path().join("dev"));
         let _ = create_dir(rootfs.path().join("dev"));
@@ -1955,7 +2055,7 @@ mod tests {
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
         // destination doesn't start with /, should fail
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false, &[]);
         assert!(
             ret.is_err(),
             "Should fail: destination doesn't start with '/'. Got: {:?}",
@@ -1973,7 +2073,7 @@ mod tests {
         oci_mount.set_options(Some(vec!["shared".into()]));
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false, &[]);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
         spec.mounts_mut().as_mut().unwrap().pop();
         let _ = remove_dir_all(rootfs.path().join("dev"));
@@ -1987,14 +2087,14 @@ mod tests {
         oci_mount.set_options(Some(vec!["shared".into()]));
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, true, &[]);
         assert!(ret.unwrap_err().to_string().contains("private tmpfs"));
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, false, &[]);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
         let dev_mount = spec.mounts_mut().as_mut().unwrap().last_mut().unwrap();
         dev_mount.set_typ(Some("tmpfs".into()));
         dev_mount.set_source(Some("tmpfs".into()));
-        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, true);
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true, true, &[]);
         assert!(ret.is_ok(), "private tmpfs should pass: {:?}", ret);
     }
 

@@ -429,7 +429,8 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     log_child!(cfd_log, "child process start run");
     let buf = read_sync(crfd)?;
     let spec_str = std::str::from_utf8(&buf)?;
-    let spec: oci::Spec = serde_json::from_str(spec_str)?;
+    let (spec, assigned_devices): (oci::Spec, Vec<oci::LinuxDevice>) =
+        serde_json::from_str(spec_str)?;
     log_child!(cfd_log, "notify parent to send oci process");
     write_sync(cwfd, SYNC_SUCCESS, "")?;
 
@@ -629,6 +630,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 &systemd_cm.mounts,
                 bind_device,
                 guest_device_hardening,
+                &assigned_devices,
             )?;
         } else {
             let fs_cm = fs_cm.unwrap();
@@ -639,6 +641,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 &fs_cm.mounts,
                 bind_device,
                 guest_device_hardening,
+                &assigned_devices,
             )?;
         }
     }
@@ -1266,7 +1269,7 @@ impl BaseContainer for LinuxContainer {
 
         join_namespaces(
             &logger,
-            spec,
+            (spec, &self.config.assigned_devices),
             &p,
             self.cgroup_manager.as_ref(),
             self.config.use_systemd_cgroup,
@@ -1621,7 +1624,7 @@ pub fn setup_child_logger(
 #[allow(clippy::too_many_arguments)]
 async fn join_namespaces(
     logger: &Logger,
-    spec: &Spec,
+    spec_and_devices: (&Spec, &[oci::LinuxDevice]),
     p: &Process,
     cm: &(dyn Manager + Send + Sync),
     use_systemd_cgroup: bool,
@@ -1630,6 +1633,7 @@ async fn join_namespaces(
     pipe_r: &mut PipeStream,
 ) -> Result<()> {
     let logger = logger.new(o!("action" => "join-namespaces"));
+    let (spec, _) = spec_and_devices;
 
     let linux = spec
         .linux()
@@ -1640,7 +1644,7 @@ async fn join_namespaces(
     let userns = is_userns_enabled(linux);
 
     info!(logger, "try to send spec from parent to child");
-    let spec_str = serde_json::to_string(spec)?;
+    let spec_str = serde_json::to_string(&spec_and_devices)?;
     write_async(pipe_w, SYNC_DATA, spec_str.as_str()).await?;
 
     info!(logger, "wait child received oci spec");
@@ -2129,6 +2133,7 @@ mod tests {
             rootless_cgroup: false,
             container_name: "".to_string(),
             guest_device_hardening: false,
+            assigned_devices: Vec::new(),
         }
     }
 
