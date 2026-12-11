@@ -79,6 +79,11 @@ This will create a new namespace `kata-system` and a `daemonset` in it.
 
 Once the `daemonset` is running, Prometheus should discover `kata-monitor` as a target. You can open `http://<hostIP>:30909/service-discovery` and find `kubernetes-pods` under the `Service Discovery` list
 
+!!! tip
+    If you install Kata with the Helm chart, `monitor.enabled=true`
+    deploys `kata-monitor` for you. On clusters running the Prometheus Operator,
+    `monitor.podMonitor.enabled=true` also creates a `PodMonitor`.
+
 
 ## Setup Grafana
 

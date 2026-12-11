@@ -1,0 +1,48 @@
+{{- /*
+Copyright (c) 2026 The Kata Containers Authors
+SPDX-License-Identifier: Apache-2.0
+
+Prometheus Operator PodMonitor for kata-monitor.
+*/ -}}
+{{- if and .Values.monitor.enabled (.Values.monitor.podMonitor | default dict).enabled }}
+{{- with .Values.monitor.podMonitor }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  labels:
+    app.kubernetes.io/name: kata-monitor
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+{{- with omit (.labels | default dict) "app.kubernetes.io/name" "app.kubernetes.io/instance" }}
+{{- toYaml . | nindent 4 }}
+{{- end }}
+  name: kata-monitor
+  namespace: {{ $.Release.Namespace }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kata-monitor
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      scheme: {{ ternary "https" "http" (not (empty $.Values.monitor.tls.secretName)) }}
+{{- with .interval }}
+      interval: {{ . }}
+{{- end }}
+{{- with .scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+{{- end }}
+{{- if and $.Values.monitor.tls.secretName .tlsConfig }}
+      tlsConfig:
+{{- toYaml .tlsConfig | nindent 8 }}
+{{- end }}
+{{- with .relabelings }}
+      relabelings:
+{{- toYaml . | nindent 8 }}
+{{- end }}
+{{- with .metricRelabelings }}
+      metricRelabelings:
+{{- toYaml . | nindent 8 }}
+{{- end }}
+{{- end }}
+{{- end }}
