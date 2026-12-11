@@ -102,6 +102,25 @@ EOF
 	pod_exec "${pod_name}" sh -c "dd if=/dev/zero of='${mountpoint}/blob' bs=1M count=32 && sync"
 }
 
+@test "Plain ephemeral data storage keeps nanosecond file timestamps" {
+	local mtimes
+	local nonzero_fraction_count
+
+	apply_emptydir_pod
+	kubectl wait --for=condition=Ready --timeout="${timeout}" pod "${pod_name}"
+
+	# BusyBox touch cannot set a fractional time, so create several files and
+	# require one non-zero fraction: a single file could land on an exact second.
+	mtimes="$(pod_exec "${pod_name}" sh -c \
+		"for i in 1 2 3 4 5; do touch '${mountpoint}/nsec-test-'\$i; done; stat -c %y '${mountpoint}'/nsec-test-*")"
+	info "file modification times: ${mtimes}"
+
+	# stat prints e.g. "2026-10-28 20:00:01.123456789 +0000".
+	nonzero_fraction_count="$(grep -Evc '\.0{9} ' <<< "${mtimes}" || true)"
+	info "files with a non-zero fractional second: ${nonzero_fraction_count}"
+	(( nonzero_fraction_count > 0 ))
+}
+
 @test "Plain ephemeral data storage sizeLimit evicts pod" {
 	# CRI-O does not report stats for kata (VM-based) sandboxes,
 	# so kubelet cannot detect sizeLimit violations and never evicts the pod.
