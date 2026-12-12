@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -42,6 +42,7 @@ use crate::sandbox::Sandbox;
 
 mod bind_watcher_handler;
 mod block_handler;
+pub(crate) mod device_claims;
 mod ephemeral_handler;
 mod fs_handler;
 mod image_pull_handler;
@@ -70,12 +71,16 @@ pub struct StorageContext<'a> {
 #[derive(Default, Debug)]
 pub struct StorageDeviceGeneric {
     path: Option<String>,
+    mount_cleanup: Option<MountCleanup>,
 }
 
 impl StorageDeviceGeneric {
     /// Create a new instance of `StorageStateCommon`.
     pub fn new(path: String) -> Self {
-        StorageDeviceGeneric { path: Some(path) }
+        StorageDeviceGeneric {
+            path: Some(path),
+            mount_cleanup: None,
+        }
     }
 }
 
@@ -85,6 +90,9 @@ impl StorageDevice for StorageDeviceGeneric {
     }
 
     fn cleanup(&self) -> Result<()> {
+        if let Some(cleanup) = &self.mount_cleanup {
+            return cleanup.run();
+        }
         let path = match self.path() {
             None => return Ok(()),
             Some(v) => {
@@ -293,7 +301,49 @@ async fn add_storages_with_hardening(
     is_pod_sandbox: bool,
     hardened: bool,
 ) -> Result<Vec<String>> {
-    for storage in &storages {
+    add_storages_validated(
+        logger,
+        storages,
+        sandbox,
+        cid,
+        is_pod_sandbox,
+        hardened,
+        &[],
+    )
+    .await
+}
+
+pub(crate) async fn add_storages_with_assigned_devices(
+    logger: Logger,
+    storages: Vec<Storage>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: Option<String>,
+    is_pod_sandbox: bool,
+    assigned_devices: &[oci_spec::runtime::LinuxDevice],
+) -> Result<Vec<String>> {
+    add_storages_validated(
+        logger,
+        storages,
+        sandbox,
+        cid,
+        is_pod_sandbox,
+        crate::AGENT_CONFIG.guest_device_hardening,
+        assigned_devices,
+    )
+    .await
+}
+
+async fn add_storages_validated(
+    logger: Logger,
+    mut storages: Vec<Storage>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: Option<String>,
+    is_pod_sandbox: bool,
+    hardened: bool,
+    assigned_devices: &[oci_spec::runtime::LinuxDevice],
+) -> Result<Vec<String>> {
+    for storage in &mut storages {
+        storage.mount_point = storage_target_key(&storage.mount_point)?;
         block_handler::validate_pmem_storage(storage, hardened)?;
     }
     let mut acquired = StorageBatch::default();
@@ -306,21 +356,21 @@ async fn add_storages_with_hardening(
         hardened,
         &mut acquired,
     )
-    .await;
+    .await
+    .and_then(|mounts| {
+        rustjail::guest_hardening::validate_assigned_block_devices(assigned_devices)?;
+        Ok(mounts)
+    });
     if result.is_err() {
-        if !acquired.rollback(&logger, sandbox).await && !acquired.verity_devices.is_empty() {
-            if let Some(cid) = cid {
-                sandbox
-                    .lock()
-                    .await
-                    .container_verity_devices
-                    .entry(cid)
-                    .or_default()
-                    .extend(acquired.verity_devices);
-            } else {
-                error!(logger, "verity devices retained after failed sandbox storage rollback";
-                    "devices" => ?acquired.verity_devices);
-            }
+        let remaining = acquired.rollback(&logger, sandbox).await;
+        if !remaining.is_empty() {
+            let mut state = sandbox.lock().await;
+            let owner = cid.unwrap_or_else(|| state.id.clone());
+            state
+                .container_verity_devices
+                .entry(owner)
+                .or_default()
+                .extend(remaining);
         }
     } else {
         let mut state = sandbox.lock().await;
@@ -340,8 +390,6 @@ async fn add_storages_with_hardening(
 
 struct StorageAcquisition {
     path: String,
-    recursive: bool,
-    preserve_mount: bool,
 }
 
 #[derive(Default)]
@@ -364,21 +412,17 @@ impl StorageBatch {
         }
         for path in result.temp_mount_points.iter().rev() {
             if !existing.contains(path) {
-                self.push(path.clone(), false, false);
+                self.push(path.clone());
             }
         }
         self.verity_devices.extend(result.verity_devices.clone());
     }
 
-    fn push(&mut self, path: String, recursive: bool, preserve_mount: bool) {
-        self.mounts.push(StorageAcquisition {
-            path,
-            recursive,
-            preserve_mount,
-        });
+    fn push(&mut self, path: String) {
+        self.mounts.push(StorageAcquisition { path });
     }
 
-    async fn rollback(&self, logger: &Logger, sandbox: &Arc<Mutex<Sandbox>>) -> bool {
+    async fn rollback(&self, logger: &Logger, sandbox: &Arc<Mutex<Sandbox>>) -> Vec<String> {
         let mut verity_in_use = false;
         for acquisition in self.mounts.iter().rev() {
             let _setup_lock = match lock_storage_target(&acquisition.path).await {
@@ -392,11 +436,7 @@ impl StorageBatch {
             match sandbox
                 .lock()
                 .await
-                .rollback_sandbox_storage(
-                    &acquisition.path,
-                    acquisition.recursive,
-                    acquisition.preserve_mount,
-                )
+                .rollback_sandbox_storage(&acquisition.path)
                 .await
             {
                 Ok(true) => {}
@@ -407,11 +447,13 @@ impl StorageBatch {
                 }
             }
         }
-        if !verity_in_use {
-            #[cfg(feature = "devicemapper")]
-            kata_types::dmverity::cleanup_dmverity_devices(&self.verity_devices, logger);
+        if verity_in_use {
+            return self.verity_devices.clone();
         }
-        !verity_in_use
+        #[cfg(feature = "devicemapper")]
+        return kata_types::dmverity::cleanup_dmverity_devices(&self.verity_devices, logger);
+        #[cfg(not(feature = "devicemapper"))]
+        self.verity_devices.clone()
     }
 }
 
@@ -459,24 +501,20 @@ async fn setup_storages(
                     .iter()
                     .find(|s| s.mount_point == *mp)
                     .map_or(storage.shared, |s| s.shared);
-                let state = sandbox.lock().await.add_sandbox_storage(mp, shared).await;
+                let state = sandbox.lock().await.add_sandbox_storage(mp, shared).await?;
 
                 // Only update device for the first occurrence
                 if state.ref_count().await == 1 {
                     update_storage_device(sandbox, mp, result.device.clone(), logger).await?;
                 }
-                acquired.push(mp.clone(), false, false);
+                acquired.push(mp.clone());
             }
 
             // Add the primary mount point to the list first, followed by
             // the temporary backing mounts (upper, lower-*).  Cleanup
             // iterates in order, so the overlay target is unmounted before
             // the mounts it depends on.
-            if let Some(path) = result.device.path() {
-                if !path.is_empty() {
-                    mount_list.push(path.to_string());
-                }
-            }
+            mount_list.extend(result.processed_mount_points.clone());
             mount_list.extend(result.temp_mount_points);
             mount_list.extend(result.verity_devices.clone());
 
@@ -510,21 +548,14 @@ async fn setup_storages(
                 }
             }
         }
-        let preserve_mount = is_mounted(&path)?;
-        let (flags, _) = parse_mount_options(&storage.options)?;
-        let recursive = flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC);
         let state = sandbox
             .lock()
             .await
             .add_sandbox_storage(&path, storage.shared)
-            .await;
+            .await?;
         if state.ref_count().await > 1 {
-            acquired.push(path.clone(), false, false);
-            if let Some(p) = state.path() {
-                if !p.is_empty() {
-                    mount_list.push(p.to_string());
-                }
-            }
+            acquired.push(path.clone());
+            mount_list.push(path.clone());
             // The device already exists.
             continue;
         }
@@ -550,16 +581,8 @@ async fn setup_storages(
         match device {
             Ok(device) => {
                 update_storage_device(sandbox, &path, device.clone(), logger).await?;
-                acquired.push(
-                    path.clone(),
-                    recursive,
-                    preserve_mount || flags.contains(MsFlags::MS_REMOUNT),
-                );
-                if let Some(p) = device.path() {
-                    if !p.is_empty() {
-                        mount_list.push(p.to_string());
-                    }
-                }
+                acquired.push(path.clone());
+                mount_list.push(path.clone());
             }
             Err(e) => {
                 error!(logger, "failed to create device for storage"; "error" => ?e);
@@ -580,19 +603,68 @@ pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
 }
 
 #[instrument]
-pub(crate) fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<String> {
-    common_storage_handler_with_hardening(
-        logger,
+pub(crate) async fn common_storage_handler(
+    ctx: &StorageContext<'_>,
+    storage: &Storage,
+) -> Result<Arc<dyn StorageDevice>> {
+    let claim = reserve_storage_source(&storage.source, ctx.sandbox, ctx.logger).await?;
+    let device = common_storage_handler_with_hardening(
+        ctx.logger,
         storage,
         crate::AGENT_CONFIG.guest_device_hardening,
+    )?;
+    Ok(device_claims::protect(device, claim))
+}
+
+pub(super) async fn reserve_storage_source(
+    source: &str,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    logger: &Logger,
+) -> Result<Option<device_claims::BlockDeviceClaim>> {
+    if !crate::AGENT_CONFIG.guest_device_hardening {
+        return Ok(None);
+    }
+    let metadata = match fs::metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect storage source"),
+    };
+    if !metadata.file_type().is_block_device() {
+        return Ok(None);
+    }
+    reserve_block_storage(
+        &format!(
+            "{}:{}",
+            nix::sys::stat::major(metadata.rdev()),
+            nix::sys::stat::minor(metadata.rdev())
+        ),
+        sandbox,
+        logger,
     )
+    .await
+}
+
+async fn reserve_block_storage(
+    number: &str,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    logger: &Logger,
+) -> Result<Option<device_claims::BlockDeviceClaim>> {
+    if !crate::AGENT_CONFIG.guest_device_hardening {
+        return Ok(None);
+    }
+    sandbox
+        .lock()
+        .await
+        .block_devices
+        .storage(number, Path::new("/sys"), logger)
+        .map(Some)
 }
 
 fn common_storage_handler_with_hardening(
     logger: &Logger,
     storage: &Storage,
     hardened: bool,
-) -> Result<String> {
+) -> Result<Arc<dyn StorageDevice>> {
     let pmem = block_handler::validate_pmem_source(storage, hardened)?;
     let mount = mount_storage(logger, storage)?;
     if hardened {
@@ -605,31 +677,63 @@ fn common_storage_handler_with_hardening(
         )?;
     }
     set_ownership(logger, storage)?;
-    scopeguard::ScopeGuard::into_inner(mount);
-    Ok(storage.mount_point.clone())
+    Ok(finish_mount_device(storage.mount_point.clone(), mount))
+}
+
+#[derive(Debug)]
+struct MountCleanup {
+    path: Option<String>,
+    recursive: bool,
+    complete: std::sync::atomic::AtomicBool,
+}
+
+impl MountCleanup {
+    fn run(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.complete.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(path) = &self.path {
+            if self.recursive {
+                detach_recursive_mount(path)?;
+            } else {
+                remove_mounts(std::slice::from_ref(path))?;
+            }
+        }
+        self.complete.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn finish_mount_device(
+    path: String,
+    mount: scopeguard::ScopeGuard<MountCleanup, impl FnOnce(MountCleanup)>,
+) -> Arc<dyn StorageDevice> {
+    Arc::new(StorageDeviceGeneric {
+        path: Some(path),
+        mount_cleanup: Some(scopeguard::ScopeGuard::into_inner(mount)),
+    })
 }
 
 fn mount_rollback_guard(
     logger: &Logger,
     path: Option<String>,
     flags: MsFlags,
-) -> scopeguard::ScopeGuard<Option<String>, impl FnOnce(Option<String>)> {
+) -> scopeguard::ScopeGuard<MountCleanup, impl FnOnce(MountCleanup)> {
     let logger = logger.clone();
-    scopeguard::guard(path, move |path| {
-        if let Some(path) = path {
-            let result = if flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
-                // Isolate replicated submounts from their source peers before
-                // detaching the whole tree, including busy child mounts.
-                detach_recursive_mount(&path)
-            } else {
-                remove_mounts(std::slice::from_ref(&path))
-            };
-            if let Err(e) = result {
+    scopeguard::guard(
+        MountCleanup {
+            path,
+            recursive: flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC),
+            complete: std::sync::atomic::AtomicBool::new(false),
+        },
+        move |cleanup| {
+            if let Err(e) = cleanup.run() {
                 error!(logger, "failed to roll back storage mount";
-                    "mount-point" => path, "error" => ?e);
+                    "mount-point" => ?cleanup.path, "error" => ?e);
             }
-        }
-    })
+        },
+    )
 }
 
 pub(crate) fn detach_recursive_mount(path: &str) -> Result<()> {
@@ -721,11 +825,18 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
     Ok(())
 }
 
-async fn lock_storage_target(path: &str) -> Result<OwnedMutexGuard<()>> {
+pub(crate) fn storage_target_key(path: &str) -> Result<String> {
     let absolute_path = std::path::absolute(path).context("Could not resolve mountpoint")?;
-    // Resolve aliases even when the destination has not been created yet.
-    let canonical_path =
+    let path =
         safe_path::scoped_join("/", absolute_path).context("Could not resolve mountpoint")?;
+    Ok(path
+        .to_str()
+        .context("mountpoint is not valid UTF-8")?
+        .to_owned())
+}
+
+pub(crate) async fn lock_storage_target(path: &str) -> Result<OwnedMutexGuard<()>> {
+    let canonical_path = PathBuf::from(storage_target_key(path)?);
     let lock = {
         let mut locks = STORAGE_MOUNT_LOCKS
             .lock()
@@ -746,7 +857,7 @@ async fn lock_storage_target(path: &str) -> Result<OwnedMutexGuard<()>> {
 fn mount_storage(
     logger: &Logger,
     storage: &Storage,
-) -> Result<scopeguard::ScopeGuard<Option<String>, impl FnOnce(Option<String>)>> {
+) -> Result<scopeguard::ScopeGuard<MountCleanup, impl FnOnce(MountCleanup)>> {
     let logger = logger.new(o!("subsystem" => "mount"));
 
     // There's a special mechanism to create mountpoint from a `sharedfs` instance before
@@ -973,7 +1084,12 @@ mod tests {
             shared: true,
             ..Default::default()
         };
-        let state = sandbox.lock().await.add_sandbox_storage(path, true).await;
+        let state = sandbox
+            .lock()
+            .await
+            .add_sandbox_storage(path, true)
+            .await
+            .unwrap();
         assert!(sandbox
             .lock()
             .await
@@ -1002,7 +1118,8 @@ mod tests {
             .lock()
             .await
             .add_sandbox_storage(earlier_path, false)
-            .await;
+            .await
+            .unwrap();
         assert!(sandbox
             .lock()
             .await
@@ -1100,7 +1217,8 @@ mod tests {
             .lock()
             .await
             .add_sandbox_storage(&storage.mount_point, false)
-            .await;
+            .await
+            .unwrap();
         let error = add_storages_with_hardening(
             slog::Logger::root(slog::Discard, o!()),
             vec![acquired_storage.clone(), storage],
@@ -1142,7 +1260,9 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..2 {
-            let error = common_storage_handler_with_hardening(&logger, &storage, true).unwrap_err();
+            let error = common_storage_handler_with_hardening(&logger, &storage, true)
+                .err()
+                .unwrap();
             assert!(
                 error.to_string().contains("not mounted read-only"),
                 "{:#}",
@@ -1168,6 +1288,56 @@ mod tests {
         );
         drop(guard);
         assert!(!is_mounted(&storage.mount_point).unwrap());
+    }
+
+    #[tokio::test]
+    async fn post_storage_device_validation_failure_rolls_back_the_batch() {
+        skip_if_not_root!();
+        if run_in_mount_namespace(
+            "storage::tests::post_storage_device_validation_failure_rolls_back_the_batch",
+        ) {
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let target = root.path().join("target");
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_VIRTIOFS_TYPE.into(),
+            source: source.to_str().unwrap().into(),
+            mount_point: target.to_str().unwrap().into(),
+            fstype: "bind".into(),
+            options: vec!["bind".into()],
+            ..Default::default()
+        };
+        let device = oci_spec::runtime::LinuxDeviceBuilder::default()
+            .path("/dev/unresolved-test-volume")
+            .typ(oci_spec::runtime::LinuxDeviceType::B)
+            .major(0i64)
+            .minor(0i64)
+            .build()
+            .unwrap();
+        let error = add_storages_validated(
+            logger,
+            vec![storage],
+            &sandbox,
+            Some("test-container".into()),
+            false,
+            true,
+            &[device],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("/dev/unresolved-test-volume"),
+            "{:#}",
+            error
+        );
+        assert!(sandbox.lock().await.storages.is_empty());
+        assert!(!is_mounted(target.to_str().unwrap()).unwrap());
+        assert!(source.is_dir());
     }
 
     #[tokio::test]
@@ -1236,6 +1406,20 @@ mod tests {
             None::<&str>,
         )
         .unwrap();
+        let mount_id = || {
+            fs::read_to_string("/proc/thread-self/mountinfo")
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    (kata_sys_util::mount::unescape_mount_field(fields[4])
+                        == target.to_str().unwrap())
+                    .then(|| fields[0].to_owned())
+                })
+                .next_back()
+                .unwrap()
+        };
+        let original_mount_id = mount_id();
         add_storages_with_hardening(
             logger.clone(),
             vec![first.clone(), invalid.clone()],
@@ -1253,6 +1437,7 @@ mod tests {
             .contains_key(&first.mount_point));
         assert!(is_mounted(target.to_str().unwrap()).unwrap());
         assert!(is_mounted(target.join("child").to_str().unwrap()).unwrap());
+        assert_eq!(mount_id(), original_mount_id);
         nix::mount::umount2(&target, nix::mount::MntFlags::MNT_DETACH).unwrap();
 
         add_storages_with_hardening(
@@ -1287,29 +1472,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_cleanup_cannot_reuse_an_unmounted_directory() {
+        skip_if_not_root!();
+        if run_in_mount_namespace(
+            "storage::tests::failed_cleanup_cannot_reuse_an_unmounted_directory",
+        ) {
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("underlying-file"), "not a mounted volume").unwrap();
+        nix::mount::mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        let path = target.to_str().unwrap();
+        sandbox.add_sandbox_storage(path, false).await.unwrap();
+        assert!(sandbox
+            .update_sandbox_storage(path, new_device(path.into()).unwrap())
+            .is_ok());
+        assert!(sandbox.remove_sandbox_storage(path).await.is_err());
+        assert!(!is_mounted(path).unwrap());
+        let error = sandbox.add_sandbox_storage(path, false).await.unwrap_err();
+        assert!(error.to_string().contains("pending storage cleanup"));
+        assert_eq!(sandbox.storages[path].ref_count().await, 0);
+        fs::remove_file(target.join("underlying-file")).unwrap();
+        let fresh = sandbox.add_sandbox_storage(path, false).await.unwrap();
+        assert_eq!(fresh.ref_count().await, 1);
+        assert_eq!(fresh.path(), None);
+    }
+
+    #[tokio::test]
+    async fn alias_references_retain_the_original_cleanup_strategy() {
+        skip_if_not_root!();
+        if run_in_mount_namespace(
+            "storage::tests::alias_references_retain_the_original_cleanup_strategy",
+        ) {
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir_all(source.join("child")).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &source.join("child"),
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        for adopted in [false, true] {
+            let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+            let target = root.path().join("target");
+            let alias = root.path().join("./target");
+            let storage = Storage {
+                driver: kata_types::device::DRIVER_VIRTIOFS_TYPE.into(),
+                source: source.to_str().unwrap().into(),
+                mount_point: target.to_str().unwrap().into(),
+                fstype: "bind".into(),
+                options: vec!["rbind".into()],
+                ..Default::default()
+            };
+            let mut first = StorageBatch::default();
+            setup_storages(
+                &logger,
+                &[storage],
+                &sandbox,
+                &None,
+                false,
+                false,
+                &mut first,
+            )
+            .await
+            .unwrap();
+            let mut state = sandbox.lock().await;
+            state
+                .add_sandbox_storage(alias.to_str().unwrap(), false)
+                .await
+                .unwrap();
+            assert_eq!(state.storages.len(), 1);
+            if adopted {
+                state
+                    .commit_sandbox_storage(alias.to_str().unwrap())
+                    .unwrap();
+            }
+            drop(state);
+            first.rollback(&logger, &sandbox).await;
+            assert!(is_mounted(target.to_str().unwrap()).unwrap());
+            sandbox
+                .lock()
+                .await
+                .rollback_sandbox_storage(alias.to_str().unwrap())
+                .await
+                .unwrap();
+            assert!(!is_mounted(target.to_str().unwrap()).unwrap());
+            assert!(!is_mounted(target.join("child").to_str().unwrap()).unwrap());
+            assert!(is_mounted(source.join("child").to_str().unwrap()).unwrap());
+        }
+        nix::mount::umount(&source.join("child")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_overlay_options_reach_the_new_mount_api() {
+        skip_if_not_root!();
+        if run_in_mount_namespace(
+            "storage::tests::oversized_overlay_options_reach_the_new_mount_api",
+        ) {
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let mut lowerdirs = Vec::new();
+        for n in 0..48 {
+            let path = root.path().join(format!("{n}-{}", "x".repeat(150)));
+            fs::create_dir(&path).unwrap();
+            lowerdirs.push(path.to_str().unwrap().to_owned());
+        }
+        fs::write(Path::new(&lowerdirs[0]).join("marker"), "visible").unwrap();
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_OVERLAYFS_TYPE.into(),
+            source: "overlay".into(),
+            mount_point: root.path().join("overlay").to_str().unwrap().into(),
+            fstype: "overlay".into(),
+            options: vec!["ro".into(), format!("lowerdir={}", lowerdirs.join(":"))],
+            ..Default::default()
+        };
+        assert!(matches!(
+            parse_mount_options(&storage.options),
+            Err(MountError::MountOptionTooBig)
+        ));
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        add_storages_with_hardening(logger, vec![storage.clone()], &sandbox, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(Path::new(&storage.mount_point).join("marker")).unwrap(),
+            "visible"
+        );
+        sandbox
+            .lock()
+            .await
+            .remove_sandbox_storage(&storage.mount_point)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn failed_shared_acquisitions_do_not_become_a_successful_cache() {
         let logger = slog::Logger::root(slog::Discard, o!());
         let mut sandbox = Sandbox::new(&logger).unwrap();
         let root = tempdir().unwrap();
         let path = root.path().to_str().unwrap();
         for adopted in [false, true] {
-            sandbox.add_sandbox_storage(path, true).await;
+            sandbox.add_sandbox_storage(path, true).await.unwrap();
             assert!(sandbox
                 .update_sandbox_storage(path, new_device("".into()).unwrap())
                 .is_ok());
-            sandbox.add_sandbox_storage(path, true).await;
-            assert!(!sandbox
-                .rollback_sandbox_storage(path, false, false)
-                .await
-                .unwrap());
+            sandbox.add_sandbox_storage(path, true).await.unwrap();
+            assert!(!sandbox.rollback_sandbox_storage(path).await.unwrap());
             if adopted {
                 sandbox.commit_sandbox_storage(path).unwrap();
             }
             assert_eq!(
-                sandbox
-                    .rollback_sandbox_storage(path, false, false)
-                    .await
-                    .unwrap(),
+                sandbox.rollback_sandbox_storage(path).await.unwrap(),
                 !adopted
             );
             assert_eq!(sandbox.storages.contains_key(path), adopted);
@@ -1337,7 +1672,12 @@ mod tests {
             .collect();
         let cleaned = Arc::new(std::sync::Mutex::new(Vec::new()));
         for path in &paths {
-            sandbox.lock().await.add_sandbox_storage(path, false).await;
+            sandbox
+                .lock()
+                .await
+                .add_sandbox_storage(path, false)
+                .await
+                .unwrap();
             assert!(sandbox
                 .lock()
                 .await
@@ -1355,8 +1695,8 @@ mod tests {
         };
         let mut batch = StorageBatch::default();
         batch.record_backing_mounts(&group, &HashSet::new());
-        batch.push(paths[0].clone(), false, false);
-        assert!(batch.rollback(&logger, &sandbox).await);
+        batch.push(paths[0].clone());
+        assert!(batch.rollback(&logger, &sandbox).await.is_empty());
         assert_eq!(*cleaned.lock().unwrap(), paths);
         assert!(sandbox.lock().await.storages.is_empty());
     }
@@ -1492,7 +1832,13 @@ mod tests {
             }
         }
 
-        let error = common_storage_handler(&logger, &storage).unwrap_err();
+        let error = common_storage_handler_with_hardening(
+            &logger,
+            &storage,
+            crate::AGENT_CONFIG.guest_device_hardening,
+        )
+        .err()
+        .unwrap();
         assert_eq!(
             error.downcast_ref::<nix::errno::Errno>(),
             Some(&nix::errno::Errno::EROFS)
@@ -1517,7 +1863,13 @@ mod tests {
                 options,
                 ..storage.clone()
             };
-            let error = common_storage_handler(&logger, &storage).unwrap_err();
+            let error = common_storage_handler_with_hardening(
+                &logger,
+                &storage,
+                crate::AGENT_CONFIG.guest_device_hardening,
+            )
+            .err()
+            .unwrap();
             assert_eq!(
                 error.downcast_ref::<nix::errno::Errno>(),
                 Some(&nix::errno::Errno::EROFS)
@@ -1541,7 +1893,13 @@ mod tests {
                 options: vec![option.to_string()],
                 ..storage.clone()
             };
-            let error = common_storage_handler(&logger, &storage).unwrap_err();
+            let error = common_storage_handler_with_hardening(
+                &logger,
+                &storage,
+                crate::AGENT_CONFIG.guest_device_hardening,
+            )
+            .err()
+            .unwrap();
             assert_eq!(
                 error.downcast_ref::<nix::errno::Errno>(),
                 Some(&nix::errno::Errno::EROFS),
@@ -1588,7 +1946,13 @@ mod tests {
                 .into(),
                 ..Default::default()
             };
-            let error = common_storage_handler(&logger, &storage).unwrap_err();
+            let error = common_storage_handler_with_hardening(
+                &logger,
+                &storage,
+                crate::AGENT_CONFIG.guest_device_hardening,
+            )
+            .err()
+            .unwrap();
             assert_eq!(
                 error.downcast_ref::<nix::errno::Errno>(),
                 Some(&nix::errno::Errno::EROFS),
@@ -1682,7 +2046,13 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..2 {
-            let error = common_storage_handler(&logger, &storage).unwrap_err();
+            let error = common_storage_handler_with_hardening(
+                &logger,
+                &storage,
+                crate::AGENT_CONFIG.guest_device_hardening,
+            )
+            .err()
+            .unwrap();
             assert_eq!(
                 error.downcast_ref::<nix::errno::Errno>(),
                 Some(&nix::errno::Errno::EROFS),
@@ -1698,8 +2068,19 @@ mod tests {
             fs_group: None.into(),
             ..storage.clone()
         };
-        common_storage_handler(&logger, &without_ownership).unwrap();
-        let error = common_storage_handler(&logger, &storage).unwrap_err();
+        common_storage_handler_with_hardening(
+            &logger,
+            &without_ownership,
+            crate::AGENT_CONFIG.guest_device_hardening,
+        )
+        .unwrap();
+        let error = common_storage_handler_with_hardening(
+            &logger,
+            &storage,
+            crate::AGENT_CONFIG.guest_device_hardening,
+        )
+        .err()
+        .unwrap();
         assert_eq!(
             error.downcast_ref::<nix::errno::Errno>(),
             Some(&nix::errno::Errno::EROFS)
@@ -1854,7 +2235,7 @@ mod tests {
             let mounts = add_storages(logger, vec![adopting_storage], &sandbox, None, false)
                 .await
                 .unwrap();
-            assert_eq!(mounts, vec![alias.clone()]);
+            assert_eq!(mounts, vec![storage_target_key(&alias).unwrap()]);
             assert!(is_mounted(&alias).unwrap());
             return;
         }
@@ -1874,8 +2255,12 @@ mod tests {
             std::task::Poll::Pending => adopting_setup.await,
         }
         .unwrap();
-        assert_eq!(mounts, vec![alias.clone()]);
-        assert!(sandbox.lock().await.storages.contains_key(&alias));
+        assert_eq!(mounts, vec![storage_target_key(&alias).unwrap()]);
+        assert!(sandbox
+            .lock()
+            .await
+            .storages
+            .contains_key(&storage_target_key(&alias).unwrap()));
         assert!(is_mounted(&alias).unwrap());
     }
 
@@ -1944,7 +2329,13 @@ mod tests {
             }
         }
 
-        let error = common_storage_handler(&logger, &storage).unwrap_err();
+        let error = common_storage_handler_with_hardening(
+            &logger,
+            &storage,
+            crate::AGENT_CONFIG.guest_device_hardening,
+        )
+        .err()
+        .unwrap();
         assert_eq!(
             error.downcast_ref::<nix::errno::Errno>(),
             Some(&nix::errno::Errno::EROFS)

@@ -31,8 +31,7 @@ use crate::device::block_device_handler::{
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::storage::{
-    common_storage_handler, mount_rollback_guard, new_device, set_ownership, StorageContext,
-    StorageHandler,
+    common_storage_handler, mount_rollback_guard, set_ownership, StorageContext, StorageHandler,
 };
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
@@ -183,19 +182,21 @@ fn get_device_number(dev_path: &str, metadata: Option<&fs::Metadata>) -> Result<
 }
 
 async fn handle_block_storage(
-    logger: &Logger,
+    ctx: &StorageContext<'_>,
     storage: &Storage,
     dev_num: &str,
 ) -> Result<Arc<dyn StorageDevice>> {
+    let logger = ctx.logger;
     validate_resolved_block_storage(
         storage,
         dev_num,
         crate::AGENT_CONFIG.guest_device_hardening,
         Path::new("/sys"),
     )?;
+    let claim = super::reserve_block_storage(dev_num, ctx.sandbox, logger).await?;
     let options = block_storage_driver_options(storage)?;
 
-    if options.has_ephemeral_encryption {
+    let device = if options.has_ephemeral_encryption {
         let mkfs_opts = BLOCK_EMPTYDIR_EXT4_MKFS_OPTS.join(" ");
         crate::rpc::cdh_secure_mount(
             "block-device",
@@ -211,16 +212,18 @@ async fn handle_block_storage(
             nix::mount::MsFlags::empty(),
         );
         set_ownership(logger, storage)?;
-        let device = new_device(storage.mount_point.clone())?;
-        scopeguard::ScopeGuard::into_inner(mount);
-        Ok(device)
+        super::finish_mount_device(storage.mount_point.clone(), mount)
     } else {
         if options.should_create_filesystem {
             ensure_block_filesystem(logger, storage).await?;
         }
-        let path = common_storage_handler(logger, storage)?;
-        new_device(path)
-    }
+        super::common_storage_handler_with_hardening(
+            logger,
+            storage,
+            crate::AGENT_CONFIG.guest_device_hardening,
+        )?
+    };
+    Ok(super::device_claims::protect(device, claim))
 }
 
 fn block_storage_driver_options(storage: &Storage) -> Result<BlockStorageDriverOptions> {
@@ -601,7 +604,16 @@ mod tests {
             ])
         };
 
-        let error = handle_block_storage(&logger, &storage, "1:3")
+        let sandbox = Arc::new(tokio::sync::Mutex::new(
+            crate::sandbox::Sandbox::new(&logger).unwrap(),
+        ));
+        let ctx = StorageContext {
+            cid: &None,
+            is_pod_sandbox: false,
+            logger: &logger,
+            sandbox: &sandbox,
+        };
+        let error = handle_block_storage(&ctx, &storage, "1:3")
             .await
             .err()
             .expect("secure mounting without a CDH client should fail");
@@ -655,7 +667,16 @@ mod tests {
                 ])
             };
 
-            let result = handle_block_storage(&logger, &storage, "1:3").await;
+            let sandbox = Arc::new(tokio::sync::Mutex::new(
+                crate::sandbox::Sandbox::new(&logger).unwrap(),
+            ));
+            let ctx = StorageContext {
+                cid: &None,
+                is_pod_sandbox: false,
+                logger: &logger,
+                sandbox: &sandbox,
+            };
+            let result = handle_block_storage(&ctx, &storage, "1:3").await;
             if fail_ownership {
                 let error = result
                     .err()
@@ -762,7 +783,7 @@ impl StorageHandler for VirtioBlkMmioHandler {
                 .context("failed to get mmio device name")?;
         }
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 }
 
@@ -800,7 +821,7 @@ impl StorageHandler for VirtioBlkPciHandler {
             get_device_number(&storage.source, None)?
         };
 
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 }
 
@@ -827,7 +848,7 @@ impl StorageHandler for VirtioBlkCcwHandler {
         let dev_path = get_virtio_blk_ccw_device_name(ctx.sandbox, &ccw_device).await?;
         storage.source = dev_path;
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 
     #[cfg(not(target_arch = "s390x"))]
@@ -862,7 +883,7 @@ impl StorageHandler for ScsiHandler {
         storage.source = dev_path.clone();
 
         let dev_num = get_device_number(&dev_path, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 }
 
@@ -886,7 +907,6 @@ impl StorageHandler for PmemHandler {
         // Retrieve the device for pmem storage
         wait_for_pmem_device(ctx.sandbox, &storage.source).await?;
 
-        let path = common_storage_handler(ctx.logger, &storage)?;
-        new_device(path)
+        common_storage_handler(ctx, &storage).await
     }
 }

@@ -173,26 +173,55 @@ pub fn destroy_partition_dmverity_device(verity_device_path: &str, logger: &Logg
 }
 
 /// Clean up all dm-verity devices for a multi-layer EROFS mount.
-pub fn cleanup_dmverity_devices(verity_devices: &[String], logger: &Logger) {
+pub fn cleanup_dmverity_devices(verity_devices: &[String], logger: &Logger) -> Vec<String> {
+    cleanup_dmverity_devices_with(verity_devices, logger, |device| {
+        destroy_partition_dmverity_device(device, logger)
+    })
+}
+
+fn cleanup_dmverity_devices_with(
+    verity_devices: &[String],
+    logger: &Logger,
+    mut destroy: impl FnMut(&str) -> Result<()>,
+) -> Vec<String> {
     info!(
         logger,
         "Cleaning up {} dm-verity devices",
         verity_devices.len()
     );
 
-    // Destroy in reverse order
+    let mut remaining = Vec::new();
     for verity_device in verity_devices.iter().rev() {
-        if let Err(e) = destroy_partition_dmverity_device(verity_device, logger) {
+        if let Err(e) = destroy(verity_device) {
             warn!(
                 logger,
                 "Failed to destroy dm-verity device";
                 "device-path" => verity_device,
                 "error" => format!("{:#}", e),
             );
+            remaining.push(verity_device.clone());
         }
     }
+    remaining.reverse();
+    remaining
+}
 
-    info!(logger, "dm-verity device cleanup completed");
+#[cfg(test)]
+#[test]
+fn failed_verity_cleanup_retains_only_failed_devices_in_retry_order() {
+    let logger = Logger::root(slog::Discard, slog::o!());
+    let devices = vec!["first".into(), "second".into(), "third".into()];
+    let mut attempted = Vec::new();
+    let remaining = cleanup_dmverity_devices_with(&devices, &logger, |device| {
+        attempted.push(device.to_owned());
+        if device == "second" {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("device is busy"))
+        }
+    });
+    assert_eq!(attempted, ["third", "second", "first"]);
+    assert_eq!(remaining, ["first", "third"]);
 }
 
 /// Wait for udev to create a device-mapper node under `/dev/mapper/`.

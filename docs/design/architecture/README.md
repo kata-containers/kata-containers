@@ -315,8 +315,14 @@ fail container setup rather than silently using weaker protection.
 
 Raw block devices require a device assignment resolved by the agent for this
 container, not merely an OCI device entry. The agent checks the resolved
-identity before trusted-storage setup and passes the authorized path, type
-and major/minor separately from the OCI spec to container setup. It rejects
+identity before trusted-storage setup and again before committing storage,
+and passes the authorized path, type and major/minor separately from the OCI
+spec to container setup. Pending and live filesystem storage reserve their
+resolved device identities before formatting, encryption or mounting. Raw
+assignments reserve their identities until the container is destroyed, so
+concurrent requests cannot acquire conflicting raw and filesystem access.
+The internal `/dev/trusted_store` image disk is reserved for agent use and
+removed from the hardened workload's devices. The agent rejects
 pmem and devices backing mounted guest filesystems or swap, including related
 partitions and device-mapper backing devices. Unknown identities fail setup.
 Unassigned block devices and device-DAX character devices remain prohibited.
@@ -343,12 +349,16 @@ retains rollback ownership.
 
 A failed storage request attempts to release references acquired earlier in
 that request, including multi-layer backing mounts and verity devices.
-Owned recursive binds are detached recursively; pre-existing mounts survive
-registration rollback. Newly initialized shared storage is discarded unless
+The initialized device retains its actual mount cleanup strategy across
+references, and aliases use a common normalized ownership key.
+Owned recursive binds are detached recursively; pre-existing underlying mounts
+survive registration rollback. Newly initialized shared storage is discarded unless
 another successful request adopted it. Established shared cache entries can
 remain mounted until sandbox teardown even at zero references. Cleanup errors
 are logged without replacing the original request error, and failed cleanup
-retains bookkeeping for a later attempt.
+retains bookkeeping, including failed verity removals, for a later attempt.
+A failed final cleanup cannot be reused as healthy storage: acquisition must
+successfully retry cleanup first.
 Per-container exemptions do not bypass these shared-storage checks; disabling
 the global setting restores legacy pmem handling.
 
