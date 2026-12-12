@@ -586,7 +586,7 @@ pub fn pivot_rootfs<P: ?Sized + NixPath + std::fmt::Debug>(path: &P) -> Result<(
         Some(""),
     )?;
 
-    // Preform the unmount. MNT_DETACH allows us to unmount /proc/self/cwd.
+    // Perform the unmount. MNT_DETACH allows us to unmount /proc/self/cwd.
     umount2(".", MntFlags::MNT_DETACH).context("failed to do umount2")?;
 
     // Switch back to our shiny new root.
@@ -717,7 +717,7 @@ pub fn ms_move_root(rootfs: &str) -> Result<bool> {
             .ok_or_else(|| anyhow!("failed to parse {} to absolute path", info.mount_point))?;
         let abs_mount_point_string = String::from(abs_mount_point);
 
-        // Umount every syfs and proc file systems, except those under the container rootfs
+        // Umount every sysfs and proc file systems, except those under the container rootfs
         if (info.fstype != "proc" && info.fstype != "sysfs")
             || abs_mount_point_string.starts_with(abs_root)
         {

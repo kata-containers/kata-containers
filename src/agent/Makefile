@@ -44,7 +44,7 @@ endif
 ##VAR INIT_DATA=yes|no define if agent enables the init data feature
 INIT_DATA ?= yes
 
-# Enable the init data fature of rust build
+# Enable the init data feature of rust build
 ifeq ($(INIT_DATA),yes)
     override EXTRA_RUSTFEATURES += init-data
 endif

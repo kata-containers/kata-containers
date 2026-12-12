@@ -207,7 +207,7 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
 
         // Init a temporary logger used by init agent as init process
         // since before do the base mount, it wouldn't access "/proc/cmdline"
-        // to get the customzied debug level.
+        // to get the customized debug level.
         let (logger, logger_async_guard) =
             logging::create_logger(NAME, "agent", slog::Level::Debug, writer);
 
