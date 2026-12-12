@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -30,6 +31,16 @@ func GzipAccepted(header http.Header) bool {
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "gzip" || strings.HasPrefix(part, "gzip;") {
+			for _, param := range strings.Split(part, ";")[1:] {
+				name, value, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if !ok || name != "q" {
+					continue
+				}
+				quality, err := strconv.ParseFloat(value, 64)
+				if err == nil && quality == 0 {
+					return false
+				}
+			}
 			return true
 		}
 	}
