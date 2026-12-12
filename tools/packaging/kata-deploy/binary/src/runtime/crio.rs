@@ -208,3 +208,35 @@ pub async fn cleanup_crio(config: &Config) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_annotations_do_not_use_the_crio_builtin_allowlist() {
+        let mut file = tempfile::tempfile().unwrap();
+        write_crio_runtime_config(
+            &mut file,
+            &CrioRuntimeParams {
+                runtime_name: "kata-custom-debug",
+                runtime_path: "/opt/kata/bin/shim".into(),
+                config_path: "/opt/kata/config.toml".into(),
+                guest_pull: true,
+            },
+        )
+        .unwrap();
+        use std::io::{Read, Seek};
+        file.rewind().unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        let config: toml_edit::DocumentMut = contents.parse().unwrap();
+        let runtime = &config["crio"]["runtime"]["runtimes"]["kata-custom-debug"];
+        assert!(runtime
+            .as_table()
+            .unwrap()
+            .get("allowed_annotations")
+            .is_none());
+        assert_eq!(runtime["runtime_pull_image"].as_bool(), Some(true));
+    }
+}

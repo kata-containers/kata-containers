@@ -125,6 +125,8 @@ disable_selinux = @DEFDISABLESELINUX@
 disable_guest_selinux = true
 
 [agent.@PROJECT_TYPE@]
+# The remote VM provider must also configure its guest agent with this value.
+guest_device_hardening = true
 # If enabled, make the agent display debug-level messages.
 # (default: disabled)
 enable_debug = false

@@ -30,6 +30,7 @@ pub mod cgroups;
 pub mod cgroups_rs;
 pub mod container;
 mod envd;
+pub mod guest_hardening;
 pub mod mount;
 pub mod pipestream;
 pub mod process;
@@ -40,3 +41,17 @@ pub mod specconv;
 pub mod sync;
 pub mod sync_with_async;
 pub mod validator;
+
+#[cfg(test)]
+pub(crate) fn run_in_fresh_process(test_name: &str) -> bool {
+    if std::env::var("KATA_RUSTJAIL_TEST_PROCESS").as_deref() == Ok(test_name) {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("KATA_RUSTJAIL_TEST_PROCESS", test_name)
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated test failed: {}", test_name);
+    true
+}

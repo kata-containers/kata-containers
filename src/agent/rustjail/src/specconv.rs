@@ -16,4 +16,8 @@ pub struct CreateOpts {
     pub rootless_euid: bool,
     pub rootless_cgroup: bool,
     pub container_name: String,
+    #[serde(default)]
+    pub guest_device_hardening: bool,
+    #[serde(default)]
+    pub assigned_devices: Vec<oci_spec::runtime::LinuxDevice>,
 }

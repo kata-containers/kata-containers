@@ -286,6 +286,97 @@ supervisor for managing the containers and the [workload](#workload)
 running within those containers. Only a single agent process is run
 for each VM created.
 
+### Guest device hardening
+
+The runtime-rs templates enable `guest_device_hardening` in `[agent.kata]`.
+Both the configuration parser and agent code default to `false` when omitted,
+preserving existing custom configurations and Go runtime defaults.
+
+When enabled, container init and exec processes are restricted to
+`AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`,
+`NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`.
+Other requested capabilities are removed from all five sets and logged.
+Exec requests cannot restore them.
+
+Hardened init processes must create a new mount namespace, rather than inherit
+or join one. A requested mount at `/dev` must be a private `tmpfs`; binding
+guest `/dev` is rejected. Disabled or exempt containers retain legacy mount
+handling, including existing `/dev` bind mounts.
+
+The rootfs and workload mounts are recursively `nodev`, including nested
+mounts in bind-mounted volumes. Only private `/dev` tmpfs and `/dev/pts`
+`devpts` mounts permit device nodes. Sysfs mounts and bind aliases of sysfs,
+including sysfs beneath a bind-mounted directory of another filesystem,
+are recursively read-only. Finalizing OCI read-only paths preserves these
+device restrictions. Requested `dev` or `rw` options cannot undo these
+restrictions, and existing `nosuid`, `noexec` and read-only flags are preserved.
+This requires Linux `mount_setattr` support (5.12 or later); unsupported kernels
+fail container setup rather than silently using weaker protection.
+
+Raw block devices require a device assignment resolved by the agent for this
+container, not merely an OCI device entry. The agent checks the resolved
+identity before trusted-storage setup and again before committing storage,
+and passes the authorized path, type and major/minor separately from the OCI
+spec to container setup. Pending and live filesystem storage reserve their
+resolved device identities before formatting, encryption or mounting. Raw
+assignments reserve their identities until the container is destroyed, so
+concurrent requests cannot acquire conflicting raw and filesystem access.
+The internal `/dev/trusted_store` image disk is reserved for agent use and
+removed from the hardened workload's devices. The agent rejects
+pmem and devices backing mounted guest filesystems or swap, including related
+partitions and device-mapper backing devices. Unknown identities fail setup.
+Unassigned block devices and device-DAX character devices remain prohibited.
+Assigned raw volumes support direct I/O without an exemption; mounting a
+filesystem inside the container still needs the otherwise filtered `SYS_ADMIN`.
+
+Character device identity comes from its major/minor sysfs
+subsystem, not its requested pathname. If the per-device subsystem is absent,
+NVIDIA devices can instead be identified by their character major registered
+in `/proc/devices` as `nvidia`, `nvidiactl`, `nvidia-frontend`, `nvidia-uvm`
+or `nvidia-caps`. Other unresolved identities fail setup.
+Ordinary devices such as GPUs remain available through explicit OCI requests.
+Device binds pin the source and verify its actual type and numbers against
+the validated declaration before mounting it.
+Disabled or exempt containers retain legacy device handling.
+
+The global setting also requires pmem storage requests to be read-only,
+evaluating `ro` and `rw` in order. Device identity is checked independently
+of the requested storage driver, including partitions and device-mapper
+backing devices. Formatting or encrypting pmem is rejected before mutation.
+Reused pmem and pmem descendants in a resulting mount tree must actually be
+mounted read-only, not merely requested that way. Post-mount validation
+retains rollback ownership.
+
+A failed storage request attempts to release references acquired earlier in
+that request, including multi-layer backing mounts and verity devices.
+The initialized device retains its actual mount cleanup strategy across
+references, and aliases use a common normalized ownership key.
+Owned recursive binds are detached recursively; pre-existing underlying mounts
+survive registration rollback. Newly initialized shared storage is discarded unless
+another successful request adopted it. Established shared cache entries can
+remain mounted until sandbox teardown even at zero references. Cleanup errors
+are logged without replacing the original request error, and failed cleanup
+retains bookkeeping, including failed verity removals, for a later attempt.
+A failed final cleanup cannot be reused as healthy storage: acquisition must
+successfully retry cleanup first.
+Per-container exemptions do not bypass these shared-storage checks; disabling
+the global setting restores legacy pmem handling.
+
+Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
+restore legacy handling without adding capabilities or devices. Kubernetes
+privileged mode does not imply an exemption. Anyone allowed to set the
+annotation can bypass these restrictions; an exempt container can weaken
+isolation for the whole guest VM. Generated guest policy requires the exact
+authorized exemption value.
+
+Administrators must also restrict guest boot configuration controls,
+including `io.katacontainers.config.hypervisor.kernel_params`: a later
+`agent.guest_device_hardening=false` parameter disables hardening VM-wide.
+
+These controls trust the guest kernel, agent and guest hooks. They do not
+revoke device descriptors or writable mappings supplied by trusted guest
+processes, and are not protection against a compromised guest kernel.
+
 ### Agent communications protocol
 
 The agent communicates with the other Kata components (primarily the

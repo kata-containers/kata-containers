@@ -148,6 +148,64 @@ The `cpu_model` annotation is not in the default `enable_annotations` list and h
 |-------| ----- | ----- |
 | `io.katacontainers.container.resource.swappiness"` | `uint64` | specify the `Resources.Memory.Swappiness` |
 | `io.katacontainers.container.resource.swap_in_bytes"` | `uint64` | specify the `Resources.Memory.Swap` |
+| `io.katacontainers.container.guest_device_hardening_exemptions` | JSON array of strings | Restore legacy guest capability, mount and device handling for named containers |
+
+### Guest device hardening exemptions
+
+The runtime-rs templates set `guest_device_hardening = true` in `[agent.kata]`.
+Both the configuration parser and agent default to `false` when omitted, so
+existing custom configurations and Go runtime defaults retain legacy handling.
+The [migration guide](../migrating-config-go-runtime-to-runtime-rs.md#guest-device-hardening)
+describes delivery to the guest, including remotely provisioned guests.
+
+To select legacy handling for individual containers, use a Pod annotation:
+
+```yaml
+metadata:
+  annotations:
+    io.katacontainers.container.guest_device_hardening_exemptions: '["my-container"]'
+```
+
+The value must be a JSON array of literal Kubernetes container names, each 1 to
+63 lowercase letters, digits or hyphens, beginning and ending with a letter or
+digit. Malformed JSON, non-string entries, empty names and wildcards fail
+container creation, even when global hardening is off. An absent annotation or
+an empty array exempts nothing.
+
+Names match the containerd or CRI-O container-name OCI annotation exactly.
+Unmatched names do not affect other containers; missing identity does not
+grant an exemption. The Pod sandbox cannot be exempted by name. Configure the
+container engine to forward the Pod annotation and container identity.
+`kata-deploy` configures containerd to forward this exact Pod annotation by
+default. CRI-O already copies ordinary Pod annotations into the container OCI
+spec. Neither mechanism uses the hypervisor `enable_annotations` list. For other
+deployments, see [containerd configuration](#containerd-configuration) or
+[CRI-O configuration](#cri-o-configuration).
+
+The decision is made before device and storage setup and retained for exec.
+An exemption does not grant capabilities or devices absent from the OCI
+configuration, remove existing mount flags, or bypass other OCI validation.
+It is independent of `securityContext.privileged`. Sandbox-wide storage
+protections are controlled by the global setting, not the exemption list.
+
+> [!WARNING]
+> **Authorize exemptions as security-sensitive requests**
+>
+> Anyone allowed to set this annotation can opt out of guest hardening
+> without setting Kubernetes privileged mode. Restrict its use through
+> admission controls. An exempt container can weaken isolation for other
+> containers sharing the guest VM.
+>
+> Also restrict `io.katacontainers.config.hypervisor.kernel_params` and
+> equivalent control over guest boot parameters or agent configuration.
+> A later `agent.guest_device_hardening=false` kernel parameter overrides
+> the runtime's configured value and disables hardening VM-wide, including
+> the shared-storage protections. The exemption annotation is not the only
+> way to disable hardening.
+>
+> Regenerate guest policy from the annotated workload. Generated policies
+> require the exact authorized annotation value, even when runtime annotation
+> patterns would otherwise allow it.
 
 ## containerd Configuration
 
@@ -174,6 +232,32 @@ $ cat /etc/containerd/config
 
 Additional documentation on the above configuration can be found in the
 [containerd docs](https://github.com/containerd/cri/blob/8d5a8355d07783ba2f8f451209f6bdcc7c412346/docs/config.md).
+
+To forward only the guest device hardening exemption instead of every Kata
+annotation, add its exact key to the runtime's existing `pod_annotations`
+list. Use the plugin ID that matches the containerd configuration version.
+
+For config version 2:
+
+```toml
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
+  pod_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]
+```
+
+For config version 3:
+
+```toml
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.kata]
+  pod_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]
+```
+
+## CRI-O Configuration
+
+CRI-O copies ordinary Pod annotations, including the guest device hardening
+exemption, into the container OCI spec without an additional allowlist entry.
+Do not add Kata annotation keys to CRI-O's `allowed_annotations`: that list is
+for recognized CRI-O-specific annotations, and an invalid key can cause CRI-O
+to reject the runtime handler.
 
 ## Example
 

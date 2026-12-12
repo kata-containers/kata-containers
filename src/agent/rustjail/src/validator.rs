@@ -624,6 +624,8 @@ mod tests {
             rootless_cgroup: false,
             spec: Some(spec),
             container_name: "container1".to_owned(),
+            guest_device_hardening: false,
+            assigned_devices: Vec::new(),
         };
 
         validate(&config).unwrap_err();

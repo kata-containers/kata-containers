@@ -3,6 +3,8 @@ kind: Pod
 apiVersion: v1
 metadata:
   name: trusted-ephemeral-data-storage
+  annotations:
+    io.katacontainers.container.guest_device_hardening_exemptions: '["busybox"]'
 spec:
   # Explicit security context values keep guest-pull requests aligned with policy.
   # See docs/Limitations.md#guest-pulled-container-images.

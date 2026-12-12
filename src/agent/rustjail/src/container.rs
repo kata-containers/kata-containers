@@ -76,6 +76,7 @@ use kata_sys_util::validate::valid_env;
 pub const EXEC_FIFO_FILENAME: &str = "exec.fifo";
 
 const INIT: &str = "INIT";
+const GUEST_DEVICE_HARDENING: &str = "GUEST_DEVICE_HARDENING";
 const NO_PIVOT: &str = "NO_PIVOT";
 const CRFD_FD: &str = "CRFD_FD";
 const CWFD_FD: &str = "CWFD_FD";
@@ -351,11 +352,37 @@ pub fn init_child() {
     }
 }
 
+fn validate_mount_namespace(
+    init: bool,
+    hardened: bool,
+    namespaces: &[LinuxNamespace],
+) -> Result<()> {
+    if init && hardened {
+        let mut mounts = namespaces
+            .iter()
+            .filter(|ns| ns.typ() == oci::LinuxNamespaceType::Mount);
+        let private = mounts.next().is_some_and(|ns| {
+            ns.path()
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+        });
+        if !private || mounts.next().is_some() {
+            return Err(anyhow!(
+                "hardened containers must create exactly one private mount namespace"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn do_init_child(cwfd: RawFd) -> Result<()> {
     lazy_static::initialize(&NAMESPACES);
     lazy_static::initialize(&DEFAULT_DEVICES);
 
     let init = std::env::var(INIT)?.eq(format!("{}", true).as_str());
+    let guest_device_hardening = std::env::var(GUEST_DEVICE_HARDENING)?
+        .parse::<bool>()
+        .context("invalid child guest device hardening mode")?;
 
     let no_pivot = std::env::var(NO_PIVOT)?.eq(format!("{}", true).as_str());
     let crfd = std::env::var(CRFD_FD)?.parse::<i32>().unwrap();
@@ -402,7 +429,8 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     log_child!(cfd_log, "child process start run");
     let buf = read_sync(crfd)?;
     let spec_str = std::str::from_utf8(&buf)?;
-    let spec: oci::Spec = serde_json::from_str(spec_str)?;
+    let (spec, assigned_devices): (oci::Spec, Vec<oci::LinuxDevice>) =
+        serde_json::from_str(spec_str)?;
     log_child!(cfd_log, "notify parent to send oci process");
     write_sync(cwfd, SYNC_SUCCESS, "")?;
 
@@ -434,6 +462,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
 
     // get namespace vector to join/new
     let nses = get_namespaces(linux);
+    validate_mount_namespace(init, guest_device_hardening, &nses)?;
 
     let mut userns = false;
     let mut to_new = CloneFlags::empty();
@@ -600,10 +629,20 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 &systemd_cm.paths,
                 &systemd_cm.mounts,
                 bind_device,
+                guest_device_hardening,
+                &assigned_devices,
             )?;
         } else {
             let fs_cm = fs_cm.unwrap();
-            mount::init_rootfs(cfd_log, &spec, &fs_cm.paths, &fs_cm.mounts, bind_device)?;
+            mount::init_rootfs(
+                cfd_log,
+                &spec,
+                &fs_cm.paths,
+                &fs_cm.mounts,
+                bind_device,
+                guest_device_hardening,
+                &assigned_devices,
+            )?;
         }
     }
 
@@ -657,7 +696,13 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     }
 
     if to_new.contains(CloneFlags::CLONE_NEWNS) {
-        mount::finish_rootfs(cfd_log, &spec, &oci_process, selinux_enabled)?;
+        mount::finish_rootfs(
+            cfd_log,
+            &spec,
+            &oci_process,
+            selinux_enabled,
+            guest_device_hardening,
+        )?;
     }
 
     if !oci_process.cwd().as_os_str().is_empty() {
@@ -1016,19 +1061,7 @@ impl BaseContainer for LinuxContainer {
         }
         let linux = spec.linux().as_ref().unwrap();
 
-        if p.oci.capabilities().is_none() {
-            // No capabilities, inherit from container process
-            let process = spec
-                .process()
-                .as_ref()
-                .ok_or_else(|| anyhow!("no process config"))?;
-            p.oci.set_capabilities(Some(
-                process
-                    .capabilities()
-                    .clone()
-                    .ok_or_else(|| anyhow!("missing process capabilities"))?,
-            ));
-        }
+        self.prepare_process(&mut p.oci)?;
 
         let (pfd_log, cfd_log) = unistd::pipe().context("failed to create pipe")?;
 
@@ -1182,6 +1215,10 @@ impl BaseContainer for LinuxContainer {
             .stdout(child_stdout)
             .stderr(child_stderr)
             .env(INIT, format!("{}", p.init))
+            .env(
+                GUEST_DEVICE_HARDENING,
+                self.config.guest_device_hardening.to_string(),
+            )
             .env(NO_PIVOT, format!("{}", self.config.no_pivot_root))
             .env(CRFD_FD, format!("{}", crfd.as_fd().as_raw_fd()))
             .env(CWFD_FD, format!("{}", cwfd.as_fd().as_raw_fd()))
@@ -1232,7 +1269,7 @@ impl BaseContainer for LinuxContainer {
 
         join_namespaces(
             &logger,
-            spec,
+            (spec, &self.config.assigned_devices),
             &p,
             self.cgroup_manager.as_ref(),
             self.config.use_systemd_cgroup,
@@ -1587,7 +1624,7 @@ pub fn setup_child_logger(
 #[allow(clippy::too_many_arguments)]
 async fn join_namespaces(
     logger: &Logger,
-    spec: &Spec,
+    spec_and_devices: (&Spec, &[oci::LinuxDevice]),
     p: &Process,
     cm: &(dyn Manager + Send + Sync),
     use_systemd_cgroup: bool,
@@ -1596,6 +1633,7 @@ async fn join_namespaces(
     pipe_r: &mut PipeStream,
 ) -> Result<()> {
     let logger = logger.new(o!("action" => "join-namespaces"));
+    let (spec, _) = spec_and_devices;
 
     let linux = spec
         .linux()
@@ -1606,7 +1644,7 @@ async fn join_namespaces(
     let userns = is_userns_enabled(linux);
 
     info!(logger, "try to send spec from parent to child");
-    let spec_str = serde_json::to_string(spec)?;
+    let spec_str = serde_json::to_string(&spec_and_devices)?;
     write_async(pipe_w, SYNC_DATA, spec_str.as_str()).await?;
 
     info!(logger, "wait child received oci spec");
@@ -1736,16 +1774,46 @@ fn setid(uid: Uid, gid: Gid) -> Result<()> {
 }
 
 impl LinuxContainer {
+    fn prepare_process(&self, process: &mut oci::Process) -> Result<()> {
+        if process.capabilities().is_none() {
+            let init = self
+                .config
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.process().as_ref())
+                .ok_or_else(|| anyhow!("no process config"))?;
+            process.set_capabilities(Some(
+                init.capabilities()
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing process capabilities"))?,
+            ));
+        }
+        if self.config.guest_device_hardening {
+            capabilities::harden_process(process);
+        }
+        Ok(())
+    }
+
     pub fn new<T: Into<String> + Display + Clone>(
         id: T,
         base: T,
         devcg_info: Option<Arc<RwLock<DevicesCgroupInfo>>>,
-        config: Config,
+        mut config: Config,
         logger: &Logger,
     ) -> Result<Self> {
         let base = base.into();
         let id = id.into();
         let root = format!("{}/{}", base.as_str(), id.as_str());
+        info!(logger, "container guest device hardening"; "cid" => &id, "enabled" => config.guest_device_hardening);
+        if config.guest_device_hardening {
+            if let Some(process) = config
+                .spec
+                .as_mut()
+                .and_then(|spec| spec.process_mut().as_mut())
+            {
+                capabilities::harden_process(process);
+            }
+        }
 
         // validate oci spec
         validator::validate(&config)?;
@@ -2064,6 +2132,8 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            guest_device_hardening: false,
+            assigned_devices: Vec::new(),
         }
     }
 
@@ -2091,6 +2161,113 @@ mod tests {
     ) -> Result<U, anyhow::Error> {
         let (container, _dir) = new_linux_container();
         container.and_then(op)
+    }
+
+    #[test]
+    fn hardened_init_requires_a_new_mount_namespace() {
+        let private = LinuxNamespaceBuilder::default()
+            .typ(oci::LinuxNamespaceType::Mount)
+            .build()
+            .unwrap();
+        let joined = LinuxNamespaceBuilder::default()
+            .typ(oci::LinuxNamespaceType::Mount)
+            .path("/proc/1/ns/mnt")
+            .build()
+            .unwrap();
+        for namespaces in [
+            vec![],
+            vec![joined.clone()],
+            vec![private.clone(), joined.clone()],
+            vec![joined, private.clone()],
+            vec![private.clone(), private.clone()],
+        ] {
+            assert!(validate_mount_namespace(true, true, &namespaces).is_err());
+            assert!(validate_mount_namespace(true, false, &namespaces).is_ok());
+            assert!(validate_mount_namespace(false, true, &namespaces).is_ok());
+        }
+        assert!(validate_mount_namespace(true, true, &[private]).is_ok());
+    }
+
+    #[test]
+    fn guest_device_hardening_applies_to_init_and_exec() {
+        use kata_types::annotations::{
+            cri_containerd, KATA_ANNO_CONTAINER_GUEST_DEVICE_HARDENING_EXEMPTIONS,
+        };
+        use std::collections::HashSet;
+
+        let all = HashSet::from([oci::Capability::Chown, oci::Capability::SysAdmin]);
+        let mut requested = oci::LinuxCapabilities::default();
+        requested.set_bounding(Some(all.clone()));
+        requested.set_effective(Some(all.clone()));
+        requested.set_permitted(Some(all.clone()));
+        requested.set_inheritable(Some(all.clone()));
+        requested.set_ambient(Some(all.clone()));
+        for configured in [false, true] {
+            for name in ["my-container", "sidecar"] {
+                let dir = tempdir().unwrap();
+                let mut opts = create_dummy_opts();
+                let spec = opts.spec.as_mut().unwrap();
+                spec.set_annotations(Some(HashMap::from([
+                    (
+                        KATA_ANNO_CONTAINER_GUEST_DEVICE_HARDENING_EXEMPTIONS.into(),
+                        r#"["my-container"]"#.into(),
+                    ),
+                    (cri_containerd::CONTAINER_NAME_LABEL_KEY.into(), name.into()),
+                ])));
+                let mut init = oci::Process::default();
+                init.set_capabilities(Some(requested.clone()));
+                spec.set_process(Some(init));
+                opts.guest_device_hardening =
+                    crate::guest_hardening::enabled(spec, configured).unwrap();
+                let hardened = opts.guest_device_hardening;
+                let container =
+                    LinuxContainer::new(name, dir.path().to_str().unwrap(), None, opts, &sl())
+                        .unwrap();
+                let init_caps = container
+                    .config
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .process()
+                    .as_ref()
+                    .unwrap()
+                    .capabilities()
+                    .clone();
+                for caps in [None, Some(requested.clone())] {
+                    let mut exec = oci::Process::default();
+                    exec.set_capabilities(caps);
+                    container.prepare_process(&mut exec).unwrap();
+                    assert_eq!(exec.capabilities(), &init_caps);
+                    let caps = exec.capabilities().as_ref().unwrap();
+                    for set in [
+                        caps.bounding(),
+                        caps.effective(),
+                        caps.permitted(),
+                        caps.inheritable(),
+                        caps.ambient(),
+                    ] {
+                        assert_eq!(
+                            set.as_ref().unwrap().contains(&oci::Capability::SysAdmin),
+                            !hardened
+                        );
+                        assert!(set.as_ref().unwrap().contains(&oci::Capability::Chown));
+                    }
+                }
+                let mut reduced = oci::Process::default();
+                let mut caps = requested.clone();
+                caps.set_effective(Some(HashSet::new()));
+                reduced.set_capabilities(Some(caps));
+                container.prepare_process(&mut reduced).unwrap();
+                assert!(reduced
+                    .capabilities()
+                    .as_ref()
+                    .unwrap()
+                    .effective()
+                    .as_ref()
+                    .unwrap()
+                    .is_empty());
+            }
+        }
     }
 
     #[test]

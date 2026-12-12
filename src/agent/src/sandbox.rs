@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use std::{thread, time};
@@ -64,8 +64,10 @@ type UeventWatcher = (Box<dyn UeventMatcher>, oneshot::Sender<Uevent>);
 #[derive(Clone)]
 pub struct StorageState {
     count: Arc<AtomicU32>,
+    committed: Arc<AtomicBool>,
     device: Arc<dyn StorageDevice>,
     initialized: bool,
+    cleanup_failed: bool,
 
     /// Whether the storage is shared across multiple containers (e.g.
     /// block-based emptyDirs). Shared storages should not be cleaned up
@@ -84,8 +86,10 @@ impl StorageState {
     fn new(shared: bool) -> Self {
         StorageState {
             count: Arc::new(AtomicU32::new(1)),
+            committed: Arc::new(AtomicBool::new(false)),
             device: Arc::new(StorageDeviceGeneric::default()),
             initialized: false,
+            cleanup_failed: false,
             shared,
         }
     }
@@ -131,6 +135,9 @@ pub struct Sandbox {
     pub sandbox_pidns: Option<Namespace>,
     pidns_keeper: Option<PidNamespaceKeeper>,
     pub storages: HashMap<String, StorageState>,
+    pub block_devices: crate::storage::device_claims::BlockDeviceClaims,
+    pub raw_block_claims: HashMap<String, crate::storage::device_claims::BlockDeviceClaim>,
+    pub trusted_image_storage: Option<(String, crate::storage::device_claims::BlockDeviceClaim)>,
     pub running: bool,
     pub no_pivot_root: bool,
     pub sender: Option<tokio::sync::oneshot::Sender<i32>>,
@@ -167,6 +174,9 @@ impl Sandbox {
             sandbox_pidns: None,
             pidns_keeper: None,
             storages: HashMap::new(),
+            block_devices: Default::default(),
+            raw_block_claims: HashMap::new(),
+            trusted_image_storage: None,
             running: false,
             no_pivot_root: fs_type.eq(TYPE_ROOTFS),
             sender: None,
@@ -185,8 +195,20 @@ impl Sandbox {
     /// The `shared` flag indicates if this storage is shared across multiple containers;
     /// if true, cleanup will be skipped when containers exit.
     #[instrument]
-    pub async fn add_sandbox_storage(&mut self, path: &str, shared: bool) -> StorageState {
-        match self.storages.entry(path.to_string()) {
+    pub async fn add_sandbox_storage(&mut self, path: &str, shared: bool) -> Result<StorageState> {
+        let path = crate::storage::storage_target_key(path)?;
+        if self
+            .storages
+            .get(&path)
+            .is_some_and(|state| state.cleanup_failed)
+        {
+            self.storages[&path]
+                .device
+                .cleanup()
+                .with_context(|| format!("pending storage cleanup for {path}"))?;
+            self.storages.remove(&path);
+        }
+        Ok(match self.storages.entry(path) {
             Entry::Occupied(e) => {
                 let state = e.get().clone();
                 state.inc_ref_count().await;
@@ -197,7 +219,7 @@ impl Sandbox {
                 e.insert(state.clone());
                 state
             }
-        }
+        })
     }
 
     /// Update the storage device associated with a path.
@@ -207,7 +229,14 @@ impl Sandbox {
         path: &str,
         device: Arc<dyn StorageDevice>,
     ) -> std::result::Result<Arc<dyn StorageDevice>, Arc<dyn StorageDevice>> {
-        match self.storages.get(path) {
+        let path = match crate::storage::storage_target_key(path) {
+            Ok(path) => path,
+            Err(error) => {
+                error!(self.logger, "failed to resolve storage identity"; "path" => path, "error" => ?error);
+                return Err(device);
+            }
+        };
+        match self.storages.get(&path) {
             None => Err(device),
             Some(existing) => {
                 let state = StorageState {
@@ -216,7 +245,7 @@ impl Sandbox {
                     ..existing.clone()
                 };
                 // Safe to unwrap() because we have just ensured existence of entry via get().
-                let state = self.storages.insert(path.to_string(), state).unwrap();
+                let state = self.storages.insert(path, state).unwrap();
                 Ok(state.device)
             }
         }
@@ -234,17 +263,47 @@ impl Sandbox {
     /// removed.
     #[instrument]
     pub async fn remove_sandbox_storage(&mut self, path: &str) -> Result<bool> {
-        match self.storages.get(path) {
+        self.release_sandbox_storage(path, true).await
+    }
+
+    pub fn commit_sandbox_storage(&self, path: &str) -> Result<()> {
+        let path = crate::storage::storage_target_key(path)?;
+        let state = self
+            .storages
+            .get(&path)
+            .ok_or_else(|| anyhow!("storage {path} not found during commit"))?;
+        state.committed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub async fn rollback_sandbox_storage(&mut self, path: &str) -> Result<bool> {
+        let path = crate::storage::storage_target_key(path)?;
+        let committed = self
+            .storages
+            .get(&path)
+            .is_some_and(|state| state.committed.load(Ordering::Acquire));
+        self.release_sandbox_storage(&path, committed).await
+    }
+
+    async fn release_sandbox_storage(&mut self, path: &str, retain_shared: bool) -> Result<bool> {
+        let path = crate::storage::storage_target_key(path)?;
+        match self.storages.get(&path).cloned() {
             None => Err(anyhow!("Sandbox storage with path {} not found", path)),
             Some(state) => {
-                if state.dec_and_test_ref_count().await {
-                    if state.is_shared() && state.initialized {
+                if state.cleanup_failed || state.dec_and_test_ref_count().await {
+                    if !state.cleanup_failed
+                        && retain_shared
+                        && state.is_shared()
+                        && state.initialized
+                    {
                         state.count.store(1, Ordering::Release);
                         return Ok(false);
                     }
-                    if let Some(storage) = self.storages.remove(path) {
-                        storage.device.cleanup()?;
+                    if let Err(error) = state.device.cleanup() {
+                        self.storages.get_mut(&path).unwrap().cleanup_failed = true;
+                        return Err(error);
                     }
+                    self.storages.remove(&path);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -787,7 +846,7 @@ mod tests {
         let tmpdir_path = tmpdir.path().to_str().unwrap();
 
         // Add a new sandbox storage
-        let new_storage = s.add_sandbox_storage(tmpdir_path, false).await;
+        let new_storage = s.add_sandbox_storage(tmpdir_path, false).await.unwrap();
 
         // Check the reference counter
         let ref_count = new_storage.ref_count().await;
@@ -797,7 +856,7 @@ mod tests {
         );
 
         // Use the existing sandbox storage
-        let new_storage = s.add_sandbox_storage(tmpdir_path, false).await;
+        let new_storage = s.add_sandbox_storage(tmpdir_path, false).await.unwrap();
 
         // Since we are using existing storage, the reference counter
         // should be 2 by now.
@@ -815,17 +874,17 @@ mod tests {
         let root = tempdir().unwrap();
         let path = root.path().to_str().unwrap();
 
-        sandbox.add_sandbox_storage(path, true).await;
+        sandbox.add_sandbox_storage(path, true).await.unwrap();
         assert!(sandbox.remove_sandbox_storage(path).await.unwrap());
         assert!(!sandbox.storages.contains_key(path));
 
-        let state = sandbox.add_sandbox_storage(path, true).await;
+        let state = sandbox.add_sandbox_storage(path, true).await.unwrap();
         assert_eq!(state.ref_count().await, 1);
         // Successful handlers can return a device with an empty path.
         let device = Arc::new(StorageDeviceGeneric::new(String::new()));
         assert!(sandbox.update_sandbox_storage(path, device).is_ok());
         assert!(!sandbox.remove_sandbox_storage(path).await.unwrap());
-        let state = sandbox.add_sandbox_storage(path, true).await;
+        let state = sandbox.add_sandbox_storage(path, true).await.unwrap();
         assert_eq!(state.ref_count().await, 2);
         assert_eq!(state.path(), Some(""));
     }
@@ -860,7 +919,7 @@ mod tests {
 
         assert!(bind_mount(srcdir_path, destdir_path, &logger).is_ok());
 
-        s.add_sandbox_storage(destdir_path, false).await;
+        s.add_sandbox_storage(destdir_path, false).await.unwrap();
         let storage = StorageDeviceGeneric::new(destdir_path.to_string());
         assert!(s
             .update_sandbox_storage(destdir_path, Arc::new(storage))
@@ -878,7 +937,7 @@ mod tests {
             let other_dir_path = other_dir.path().to_str().unwrap();
             other_dir_str = other_dir_path.to_string();
 
-            s.add_sandbox_storage(other_dir_path, false).await;
+            s.add_sandbox_storage(other_dir_path, false).await.unwrap();
             let storage = StorageDeviceGeneric::new(other_dir_path.to_string());
             assert!(s
                 .update_sandbox_storage(other_dir_path, Arc::new(storage))
@@ -897,9 +956,9 @@ mod tests {
         let storage_path = "/tmp/testEphe";
 
         // Add a new sandbox storage
-        s.add_sandbox_storage(storage_path, false).await;
+        s.add_sandbox_storage(storage_path, false).await.unwrap();
         // Use the existing sandbox storage
-        let state = s.add_sandbox_storage(storage_path, false).await;
+        let state = s.add_sandbox_storage(storage_path, false).await.unwrap();
         assert!(
             state.ref_count().await > 1,
             "Expects false as the storage is not new."
@@ -980,6 +1039,8 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            guest_device_hardening: false,
+            assigned_devices: Vec::new(),
         }
     }
 

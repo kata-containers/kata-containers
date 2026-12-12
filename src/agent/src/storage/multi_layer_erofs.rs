@@ -129,8 +129,7 @@ impl StorageHandler for MultiLayerErofsHandler {
             "mount-point" => &storage.mount_point,
         );
 
-        let path = crate::storage::common_storage_handler(ctx.logger, &storage)?;
-        crate::storage::new_device(path)
+        crate::storage::common_storage_handler(ctx, &storage).await
     }
 }
 
@@ -393,7 +392,16 @@ pub async fn handle_multi_layer_erofs_group(
 
         #[cfg(feature = "devicemapper")]
         if !failed_verity_devices.is_empty() {
-            cleanup_dmverity_devices(&failed_verity_devices, &logger);
+            let remaining = cleanup_dmverity_devices(&failed_verity_devices, &logger);
+            if !remaining.is_empty() {
+                let mut sandbox = sandbox.lock().await;
+                let owner = cid.clone().unwrap_or_else(|| sandbox.id.clone());
+                sandbox
+                    .container_verity_devices
+                    .entry(owner)
+                    .or_default()
+                    .extend(remaining);
+            }
         }
 
         return Err(e.context("failed to mount one or more EROFS layers concurrently"));
@@ -514,7 +522,7 @@ pub async fn handle_multi_layer_erofs_group(
         temp_mount_points.push(lm.display().to_string());
     }
     // Track the parent directory last so cleanup removes it only once empty.
-    track_temporary_mount_for_cleanup(sandbox, &temp_base, &logger).await?;
+    track_temporary_mount_for_cleanup(sandbox, &temp_base, &logger, None).await?;
     temp_mount_points.push(temp_base.display().to_string());
 
     Ok(MultiLayerErofsResult {
@@ -529,15 +537,21 @@ async fn track_temporary_mount_for_cleanup(
     sandbox: &Arc<tokio::sync::Mutex<Sandbox>>,
     mount_point: &Path,
     logger: &Logger,
+    claim: Option<super::device_claims::BlockDeviceClaim>,
 ) -> Result<()> {
     let mount_point_str = mount_point.display().to_string();
     let mut sandbox = sandbox.lock().await;
     if !sandbox.storages.contains_key(&mount_point_str) {
-        sandbox.add_sandbox_storage(&mount_point_str, false).await;
+        sandbox.add_sandbox_storage(&mount_point_str, false).await?;
 
-        let device = crate::storage::StorageDeviceGeneric::new(mount_point_str.clone());
+        let device = super::device_claims::protect(
+            Arc::new(crate::storage::StorageDeviceGeneric::new(
+                mount_point_str.clone(),
+            )),
+            claim,
+        );
         sandbox
-            .update_sandbox_storage(&mount_point_str, Arc::new(device))
+            .update_sandbox_storage(&mount_point_str, device)
             .map_err(|_| anyhow!("failed to update sandbox storage for {}", mount_point_str))?;
 
         info!(
@@ -849,6 +863,13 @@ async fn wait_and_mount_layer(
         None
     };
 
+    let claim = super::reserve_storage_source(
+        partition_path.as_deref().unwrap_or(&base_dev_path),
+        sandbox,
+        logger,
+    )
+    .await?;
+
     // Determine the device path to mount
     // If dm-verity is enabled, we'll create a verity device and mount that instead
     let (dev_path, verity_device_path) = if dmverity_enabled {
@@ -929,7 +950,7 @@ async fn wait_and_mount_layer(
     .context("failed to mount layer")?;
 
     // After successfully mounting the layer, we track the mount point for cleanup.
-    track_temporary_mount_for_cleanup(sandbox, layer_mount, logger).await?;
+    track_temporary_mount_for_cleanup(sandbox, layer_mount, logger, claim).await?;
 
     Ok(LayerMountInfo {
         verity_device: verity_device_path,

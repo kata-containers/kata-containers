@@ -504,6 +504,8 @@ disable_guest_selinux = @DEFDISABLEGUESTSELINUX@
 
 
 [agent.@PROJECT_TYPE@]
+# Restrict container capabilities, mounts and guest device access.
+guest_device_hardening = true
 # If enabled, make the agent display debug-level messages.
 # (default: disabled)
 enable_debug = false

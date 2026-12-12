@@ -8,6 +8,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: hostpath-kmsg
+  annotations:
+    io.katacontainers.container.guest_device_hardening_exemptions: '["container"]'
 spec:
   runtimeClassName: kata
   securityContext:
