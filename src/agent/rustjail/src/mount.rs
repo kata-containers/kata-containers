@@ -21,7 +21,7 @@ use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::mem::MaybeUninit;
 use std::os::unix;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 
@@ -514,7 +514,11 @@ pub fn init_rootfs(
         }
     }
 
-    let olddir = unistd::getcwd()?;
+    let olddir = scopeguard::guard(unistd::getcwd()?, |path| {
+        if let Err(error) = unistd::chdir(&path) {
+            log_child!(cfd_log, "restore working directory: {}", error);
+        }
+    });
     unistd::chdir(rootfs)?;
 
     // in case the /dev directory was binded mount from guest,
@@ -528,7 +532,8 @@ pub fn init_rootfs(
         ensure_ptmx()?;
     }
 
-    unistd::chdir(&olddir)?;
+    unistd::chdir(&*olddir)?;
+    scopeguard::ScopeGuard::into_inner(olddir);
 
     Ok(())
 }
@@ -1138,6 +1143,9 @@ fn create_devices(devices: &[LinuxDevice], bind: bool, hardened: bool) -> Result
         (false, _) => mknod_dev,
     };
     let old = stat::umask(Mode::from_bits_truncate(0o000));
+    defer! {
+        stat::umask(old);
+    }
     for dev in DEFAULT_DEVICES.iter() {
         let dev_path = dev.path().display().to_string();
         let path = Path::new(&dev_path[1..]);
@@ -1157,7 +1165,6 @@ fn create_devices(devices: &[LinuxDevice], bind: bool, hardened: bool) -> Result
         }
         op(dev, path).context(format!("Creating container device {dev:?}"))?;
     }
-    stat::umask(old);
     Ok(())
 }
 
@@ -1232,10 +1239,12 @@ fn bind_dev(dev: &LinuxDevice, relpath: &Path) -> Result<()> {
 }
 
 fn bind_dev_hardened(dev: &LinuxDevice, relpath: &Path) -> Result<()> {
-    let source = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-        .open(dev.path())?;
+    // musl includes O_PATH in O_ACCMODE, which std OpenOptions masks out.
+    let source = File::from(fcntl::open(
+        dev.path(),
+        OFlag::O_PATH | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?);
     let metadata = source.metadata()?;
     let typ = metadata.file_type();
     let matches_type = match dev.typ() {
@@ -1478,6 +1487,11 @@ mod tests {
             .build()
             .unwrap();
         bind_dev_hardened(&dev, &target).unwrap();
+        let mut tty = dev.clone();
+        tty.set_path("/dev/tty".into());
+        tty.set_major(5);
+        tty.set_minor(0);
+        bind_dev_hardened(&tty, &target).unwrap();
         dev.set_typ(oci::LinuxDeviceType::B);
         assert!(bind_dev_hardened(&dev, &target)
             .unwrap_err()
@@ -1920,6 +1934,51 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    #[serial(chdir)]
+    fn failed_device_setup_restores_cwd_and_umask() {
+        let root = tempdir().unwrap();
+        create_dir(root.path().join("dev")).unwrap();
+        let mut spec = oci::Spec::default();
+        spec.set_root(Some(
+            oci::RootBuilder::default()
+                .path(root.path())
+                .build()
+                .unwrap(),
+        ));
+        spec.set_linux(Some(
+            oci::LinuxBuilder::default()
+                .devices(vec![oci::LinuxDeviceBuilder::default()
+                    .path("/outside-dev")
+                    .typ(oci::LinuxDeviceType::C)
+                    .major(1i64)
+                    .minor(3i64)
+                    .build()
+                    .unwrap()])
+                .build()
+                .unwrap(),
+        ));
+        let cwd = unistd::getcwd().unwrap();
+        let mask = Mode::from_bits_truncate(0o077);
+        let old_mask = stat::umask(mask);
+        defer! {
+            stat::umask(old_mask);
+        }
+        let error = init_rootfs(
+            std::io::stdout().as_raw_fd(),
+            &spec,
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not a valid device path"));
+        assert_eq!(unistd::getcwd().unwrap(), cwd);
+        assert_eq!(stat::umask(mask), mask);
     }
 
     #[test]

@@ -176,8 +176,9 @@ Names match the containerd or CRI-O container-name OCI annotation exactly.
 Unmatched names do not affect other containers; missing identity does not
 grant an exemption. The Pod sandbox cannot be exempted by name. Configure the
 container engine to forward the Pod annotation and container identity.
-`kata-deploy` forwards this exact Pod annotation by default for both containerd
-and CRI-O, independently of the hypervisor `enable_annotations` list. For other
+`kata-deploy` configures containerd to forward this exact Pod annotation by
+default. CRI-O already copies ordinary Pod annotations into the container OCI
+spec. Neither mechanism uses the hypervisor `enable_annotations` list. For other
 deployments, see [containerd configuration](#containerd-configuration) or
 [CRI-O configuration](#cri-o-configuration).
 
@@ -252,16 +253,11 @@ For config version 3:
 
 ## CRI-O Configuration
 
-For deployments not managed by `kata-deploy`, add the exact exemption key to
-the selected runtime handler's existing `allowed_annotations` list:
-
-```toml
-[crio.runtime.runtimes.kata]
-  allowed_annotations = ["io.katacontainers.container.guest_device_hardening_exemptions"]
-```
-
-Replace `kata` in these examples with the runtime handler used by the workload.
-Retain any other annotation keys required by your deployment.
+CRI-O copies ordinary Pod annotations, including the guest device hardening
+exemption, into the container OCI spec without an additional allowlist entry.
+Do not add Kata annotation keys to CRI-O's `allowed_annotations`: that list is
+for recognized CRI-O-specific annotations, and an invalid key can cause CRI-O
+to reject the runtime handler.
 
 ## Example
 
