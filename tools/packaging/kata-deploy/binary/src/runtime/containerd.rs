@@ -29,6 +29,8 @@ struct ContainerdRuntimeParams {
 }
 
 const DEFAULT_CONTAINER_ANNOTATIONS: &str = "[\"io.kubernetes.container.terminationMessage*\"]";
+const DEFAULT_POD_ANNOTATIONS: &[&str] =
+    &["io.katacontainers.container.guest_device_hardening_exemptions"];
 
 fn format_toml_string_array(values: &[String]) -> String {
     let quoted: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
@@ -82,7 +84,10 @@ fn pod_annotations_for_kata_config(kata_config_file: &Path, extra: &[String]) ->
         );
     }
 
-    let mut annotations = Vec::new();
+    let mut annotations: Vec<String> = DEFAULT_POD_ANNOTATIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     for name in effective_enable_annotations(kata_config_file)? {
         if name.trim().is_empty() {
@@ -1282,6 +1287,7 @@ mod tests {
         let rendered = pod_annotations_for_kata_config(&config_file, &[]).unwrap();
         assert!(rendered.contains("io.katacontainers.config.hypervisor.default_vcpus"));
         assert!(rendered.contains("io.katacontainers.config.hypervisor.cc_init_data"));
+        assert!(rendered.contains("io.katacontainers.container.guest_device_hardening_exemptions"));
         assert!(!rendered.contains("io.katacontainers.config.agent."));
         assert!(!rendered.contains("io.katacontainers.config.runtime."));
         assert!(!rendered.contains("io.katacontainers.container.resource."));
@@ -1295,7 +1301,7 @@ mod tests {
     #[case(CONTAINERD_V3_RUNTIME_PLUGIN_ID)]
     #[case(CONTAINERD_V2_CRI_PLUGIN_ID)]
     #[case(CONTAINERD_LEGACY_CRI_PLUGIN_ID)]
-    fn empty_derived_annotations_remain_empty_in_containerd(#[case] pluginid: &str) {
+    fn empty_hypervisor_allowlist_still_forwards_hardening_exemptions(#[case] pluginid: &str) {
         let dir = tempfile::tempdir().unwrap();
         let config_file = dir.path().join("configuration-qemu.toml");
         std::fs::write(
@@ -1331,9 +1337,15 @@ mod tests {
             ["kata-qemu"]["pod_annotations"]
             .as_array()
             .unwrap();
-        assert!(
-            annotations.is_empty(),
-            "unexpected entries: {annotations:?}"
+        assert_eq!(
+            annotations
+                .iter()
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>(),
+            vec![Some(
+                "io.katacontainers.container.guest_device_hardening_exemptions"
+            )],
+            "only the exact exemption key should remain"
         );
     }
 
@@ -1348,6 +1360,7 @@ mod tests {
             &[
                 "sgx.intel.com/epc".to_string(),
                 "io.katacontainers.*".to_string(),
+                "io.katacontainers.container.guest_device_hardening_exemptions".to_string(),
             ],
         )
         .unwrap();
@@ -1355,6 +1368,13 @@ mod tests {
         assert!(rendered.contains("io.katacontainers.*"));
         assert!(!rendered.contains("io.katacontainers.config.agent."));
         assert!(!rendered.contains("io.katacontainers.config.hypervisor."));
+        assert_eq!(
+            rendered
+                .matches("io.katacontainers.container.guest_device_hardening_exemptions")
+                .count(),
+            1,
+            "the default and extras must not duplicate the exemption key"
+        );
     }
 
     #[test]
