@@ -6,7 +6,7 @@
 
 use crate::linux_abi::pcipath_from_dev_tree_path;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,8 +31,7 @@ use crate::device::block_device_handler::{
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::storage::{
-    common_storage_handler, mount_rollback_guard, new_device, set_ownership, StorageContext,
-    StorageHandler,
+    common_storage_handler, mount_rollback_guard, set_ownership, StorageContext, StorageHandler,
 };
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
@@ -42,6 +41,127 @@ const EPHEMERAL_ENCRYPTION_DRIVER_OPTION: &str = "encryption_key=ephemeral";
 const MKFS_EXT4: &str = "mkfs.ext4";
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
+
+pub(crate) fn validate_pmem_storage(storage: &Storage, hardened: bool) -> Result<()> {
+    validate_pmem_options(storage, hardened && storage.driver == DRIVER_NVDIMM_TYPE)
+}
+
+fn validate_pmem_options(storage: &Storage, pmem: bool) -> Result<()> {
+    if pmem {
+        let (flags, _) = kata_sys_util::mount::parse_mount_options(&storage.options)?;
+        if !flags.contains(nix::mount::MsFlags::MS_RDONLY) {
+            return Err(anyhow!("pmem storage must be mounted read-only"));
+        }
+        let options = block_storage_driver_options(storage)?;
+        if options.has_ephemeral_encryption || options.should_create_filesystem {
+            return Err(anyhow!("pmem storage must not be formatted or encrypted"));
+        }
+    }
+    Ok(())
+}
+
+use kata_sys_util::device::is_pmem_device;
+
+fn path_is_pmem(path: &Path, sysfs: &Path) -> Result<bool> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("inspect storage {}", path.display()))?;
+    let dev = if metadata.file_type().is_block_device() {
+        metadata.rdev()
+    } else {
+        metadata.dev()
+    };
+    Ok(is_pmem_device(
+        &format!("{}:{}", major(dev), minor(dev)),
+        sysfs,
+    )?)
+}
+
+pub(crate) fn validate_pmem_source(storage: &Storage, hardened: bool) -> Result<bool> {
+    let pmem = hardened
+        && (storage.driver == DRIVER_NVDIMM_TYPE
+            || (Path::new(&storage.source).is_absolute()
+                && path_is_pmem(Path::new(&storage.source), Path::new("/sys"))?));
+    validate_pmem_options(storage, pmem)?;
+    Ok(pmem)
+}
+
+pub(crate) fn validate_pmem_mount(
+    storage: &Storage,
+    path: &str,
+    required: bool,
+    hardened: bool,
+    sysfs: &Path,
+) -> Result<()> {
+    if !hardened {
+        return Ok(());
+    }
+    validate_pmem_mount_tree(storage, path, required, sysfs, path_is_pmem)
+}
+
+fn validate_pmem_mount_tree(
+    storage: &Storage,
+    path: &str,
+    required: bool,
+    sysfs: &Path,
+    is_pmem: fn(&Path, &Path) -> Result<bool>,
+) -> Result<()> {
+    validate_pmem_mount_path(storage, path, required, sysfs, is_pmem)?;
+    let root = fs::canonicalize(path)?;
+    for mount in rustjail::mount::parse_mount_table("/proc/thread-self/mountinfo")? {
+        let mount = kata_sys_util::mount::unescape_mount_field(&mount.mount_point);
+        let mount = Path::new(&mount);
+        if mount != root && mount.starts_with(&root) {
+            validate_pmem_mount_path(
+                storage,
+                mount.to_str().context("non-UTF8 mount path")?,
+                false,
+                sysfs,
+                is_pmem,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_pmem_mount_path(
+    storage: &Storage,
+    path: &str,
+    required: bool,
+    sysfs: &Path,
+    is_pmem: fn(&Path, &Path) -> Result<bool>,
+) -> Result<()> {
+    let pmem = required || is_pmem(Path::new(path), sysfs)?;
+    validate_pmem_options(storage, pmem)?;
+    if pmem {
+        validate_reused_pmem_mount(path)?;
+    }
+    Ok(())
+}
+
+fn validate_resolved_block_storage(
+    storage: &Storage,
+    dev_num: &str,
+    hardened: bool,
+    sysfs: &Path,
+) -> Result<()> {
+    validate_pmem_options(storage, hardened && is_pmem_device(dev_num, sysfs)?)
+}
+
+pub(crate) fn validate_reused_pmem_mount(path: &str) -> Result<()> {
+    use nix::sys::statvfs::{statvfs, FsFlags};
+    kata_sys_util::mount::get_linux_mount_info(path)
+        .with_context(|| format!("inspect reused pmem mount {path}"))?;
+    if !statvfs(path)
+        .with_context(|| format!("inspect reused pmem mount {path}"))?
+        .flags()
+        .contains(FsFlags::ST_RDONLY)
+    {
+        return Err(anyhow!(
+            "reused pmem storage {path} is not mounted read-only"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Eq, PartialEq)]
 struct BlockStorageDriverOptions {
@@ -62,13 +182,21 @@ fn get_device_number(dev_path: &str, metadata: Option<&fs::Metadata>) -> Result<
 }
 
 async fn handle_block_storage(
-    logger: &Logger,
+    ctx: &StorageContext<'_>,
     storage: &Storage,
     dev_num: &str,
 ) -> Result<Arc<dyn StorageDevice>> {
+    let logger = ctx.logger;
+    validate_resolved_block_storage(
+        storage,
+        dev_num,
+        crate::AGENT_CONFIG.guest_device_hardening,
+        Path::new("/sys"),
+    )?;
+    let claim = super::reserve_block_storage(dev_num, ctx.sandbox, logger).await?;
     let options = block_storage_driver_options(storage)?;
 
-    if options.has_ephemeral_encryption {
+    let device = if options.has_ephemeral_encryption {
         let mkfs_opts = BLOCK_EMPTYDIR_EXT4_MKFS_OPTS.join(" ");
         crate::rpc::cdh_secure_mount(
             "block-device",
@@ -84,16 +212,18 @@ async fn handle_block_storage(
             nix::mount::MsFlags::empty(),
         );
         set_ownership(logger, storage)?;
-        let device = new_device(storage.mount_point.clone())?;
-        scopeguard::ScopeGuard::into_inner(mount);
-        Ok(device)
+        super::finish_mount_device(storage.mount_point.clone(), mount)
     } else {
         if options.should_create_filesystem {
             ensure_block_filesystem(logger, storage).await?;
         }
-        let path = common_storage_handler(logger, storage)?;
-        new_device(path)
-    }
+        super::common_storage_handler_with_hardening(
+            logger,
+            storage,
+            crate::AGENT_CONFIG.guest_device_hardening,
+        )?
+    };
+    Ok(super::device_claims::protect(device, claim))
 }
 
 fn block_storage_driver_options(storage: &Storage) -> Result<BlockStorageDriverOptions> {
@@ -174,6 +304,233 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pmem_validation_checks_nested_mount_flags() {
+        test_utils::skip_if_not_root!();
+        if crate::storage::tests::run_in_mount_namespace(
+            "storage::block_handler::tests::pmem_validation_checks_nested_mount_flags",
+        ) {
+            return;
+        }
+        fn fixture_pmem(path: &Path, _: &Path) -> Result<bool> {
+            Ok(path.ends_with("nested pmem"))
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let child = source.join("nested pmem");
+        let target = root.path().join("target");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&target).unwrap();
+        use nix::mount::{mount, umount, MsFlags};
+        mount(
+            Some("tmpfs"),
+            &child,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .unwrap();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let guard = mount_rollback_guard(
+            &logger,
+            Some(target.to_str().unwrap().into()),
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+        );
+        let storage = Storage {
+            options: vec!["ro".into(), "rbind".into()],
+            ..Default::default()
+        };
+        assert!(validate_pmem_mount_tree(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            root.path(),
+            fixture_pmem
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not mounted read-only"));
+        mount(
+            None::<&str>,
+            &target.join("nested pmem"),
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        validate_pmem_mount_tree(
+            &storage,
+            target.to_str().unwrap(),
+            false,
+            root.path(),
+            fixture_pmem,
+        )
+        .unwrap();
+        assert!(!nix::sys::statvfs::statvfs(&child)
+            .unwrap()
+            .flags()
+            .contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
+        drop(guard);
+        umount(&child).unwrap();
+    }
+
+    #[test]
+    fn pmem_mount_requires_effective_readonly_flags() {
+        test_utils::skip_if_not_root!();
+        let sysfs = tempfile::tempdir().unwrap();
+        let sysfs_path = sysfs.path().canonicalize().unwrap();
+        let node = sysfs.path().join("renamed-device");
+        fs::File::create(&node).unwrap();
+        let target = sysfs.path().join("mount");
+        fs::File::create(&target).unwrap();
+        nix::mount::mount(
+            Some(&node),
+            &target,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        let guard = mount_rollback_guard(
+            &slog::Logger::root(slog::Discard, o!()),
+            Some(target.to_str().unwrap().into()),
+            nix::mount::MsFlags::empty(),
+        );
+        let mut storage = Storage {
+            driver: DRIVER_BLK_PCI_TYPE.into(),
+            options: vec!["ro".into()],
+            ..Default::default()
+        };
+        assert!(
+            validate_pmem_mount(&storage, target.to_str().unwrap(), true, true, &sysfs_path)
+                .unwrap_err()
+                .to_string()
+                .contains("not mounted read-only")
+        );
+        validate_pmem_mount(&storage, target.to_str().unwrap(), true, false, &sysfs_path).unwrap();
+        nix::mount::mount(
+            None::<&str>,
+            &target,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND
+                | nix::mount::MsFlags::MS_REMOUNT
+                | nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        validate_pmem_mount(&storage, target.to_str().unwrap(), true, true, &sysfs_path).unwrap();
+        storage.options = vec!["rw".into()];
+        assert!(
+            validate_pmem_mount(&storage, target.to_str().unwrap(), true, true, &sysfs_path)
+                .is_err()
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn pmem_identity_follows_partitions_and_device_mapper_backing_devices() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let sysfs_path = sysfs.path().canonicalize().unwrap();
+        let sysfs = sysfs_path.as_path();
+        let nd = sysfs.join("bus/nd");
+        let namespace = sysfs.join("devices/namespace");
+        let disk = namespace.join("block/renamed-disk");
+        let partition = disk.join("partition");
+        let ordinary = sysfs.join("devices/ordinary");
+        let mapper = sysfs.join("devices/mapper");
+        let mapper_partition = mapper.join("partition");
+        for path in [
+            &nd,
+            &partition,
+            &ordinary,
+            &mapper.join("slaves"),
+            &mapper_partition,
+            &sysfs.join("dev/block"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        std::os::unix::fs::symlink(&nd, namespace.join("subsystem")).unwrap();
+        fs::write(partition.join("dev"), "259:3\n").unwrap();
+        fs::write(mapper.join("dev"), "253:0\n").unwrap();
+        for (number, target) in [
+            ("259:2", &disk),
+            ("259:3", &partition),
+            ("8:0", &ordinary),
+            ("253:0", &mapper),
+            ("259:4", &mapper_partition),
+        ] {
+            std::os::unix::fs::symlink(target, sysfs.join("dev/block").join(number)).unwrap();
+        }
+        std::os::unix::fs::symlink(&partition, mapper.join("slaves/backing")).unwrap();
+        std::os::unix::fs::symlink(&mapper, mapper.join("slaves/cycle")).unwrap();
+        for number in ["259:2", "259:3", "253:0", "259:4"] {
+            assert!(is_pmem_device(number, sysfs).unwrap());
+            for options in [vec![], vec!["ro", "rw"], vec!["rw", "ro"]] {
+                let readonly = options.last() == Some(&"ro");
+                let storage = Storage {
+                    driver: DRIVER_BLK_PCI_TYPE.into(),
+                    source: "/dev/not-named-pmem".into(),
+                    options: options.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    validate_resolved_block_storage(&storage, number, true, sysfs).is_ok(),
+                    readonly
+                );
+                validate_resolved_block_storage(&storage, number, false, sysfs).unwrap();
+                if readonly {
+                    let storage = Storage {
+                        driver_options: vec![KATA_BLOCK_VOLUME_CREATE_FS.into()],
+                        ..storage
+                    };
+                    assert!(
+                        validate_resolved_block_storage(&storage, number, true, sysfs)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("formatted")
+                    );
+                }
+            }
+        }
+        assert!(!is_pmem_device("8:0", sysfs).unwrap());
+        assert!(!is_pmem_device("0:23", sysfs).unwrap());
+        assert!(is_pmem_device("259:99", sysfs).is_err());
+        fs::remove_file(mapper.join("slaves/backing")).unwrap();
+        assert!(!is_pmem_device("253:0", sysfs).unwrap());
+    }
+
+    #[test]
+    fn pmem_requires_effective_readonly_options_only_when_enabled() {
+        for driver in [DRIVER_NVDIMM_TYPE, DRIVER_BLK_PCI_TYPE] {
+            for hardened in [false, true] {
+                for (options, readonly) in [
+                    (vec![], false),
+                    (vec!["rw"], false),
+                    (vec!["ro", "rw"], false),
+                    (vec!["rw", "ro", "dax"], true),
+                ] {
+                    let storage = Storage {
+                        driver: driver.into(),
+                        options: options.into_iter().map(String::from).collect(),
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        validate_pmem_storage(&storage, hardened).is_ok(),
+                        !hardened || driver != DRIVER_NVDIMM_TYPE || readonly
+                    );
+                }
+            }
+        }
+    }
+
     struct TestSecureMountService;
 
     #[async_trait::async_trait]
@@ -247,7 +604,16 @@ mod tests {
             ])
         };
 
-        let error = handle_block_storage(&logger, &storage, "1:3")
+        let sandbox = Arc::new(tokio::sync::Mutex::new(
+            crate::sandbox::Sandbox::new(&logger).unwrap(),
+        ));
+        let ctx = StorageContext {
+            cid: &None,
+            is_pod_sandbox: false,
+            logger: &logger,
+            sandbox: &sandbox,
+        };
+        let error = handle_block_storage(&ctx, &storage, "1:3")
             .await
             .err()
             .expect("secure mounting without a CDH client should fail");
@@ -301,7 +667,16 @@ mod tests {
                 ])
             };
 
-            let result = handle_block_storage(&logger, &storage, "1:3").await;
+            let sandbox = Arc::new(tokio::sync::Mutex::new(
+                crate::sandbox::Sandbox::new(&logger).unwrap(),
+            ));
+            let ctx = StorageContext {
+                cid: &None,
+                is_pod_sandbox: false,
+                logger: &logger,
+                sandbox: &sandbox,
+            };
+            let result = handle_block_storage(&ctx, &storage, "1:3").await;
             if fail_ownership {
                 let error = result
                     .err()
@@ -408,7 +783,7 @@ impl StorageHandler for VirtioBlkMmioHandler {
                 .context("failed to get mmio device name")?;
         }
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 }
 
@@ -446,7 +821,7 @@ impl StorageHandler for VirtioBlkPciHandler {
             get_device_number(&storage.source, None)?
         };
 
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 }
 
@@ -473,7 +848,7 @@ impl StorageHandler for VirtioBlkCcwHandler {
         let dev_path = get_virtio_blk_ccw_device_name(ctx.sandbox, &ccw_device).await?;
         storage.source = dev_path;
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 
     #[cfg(not(target_arch = "s390x"))]
@@ -508,7 +883,7 @@ impl StorageHandler for ScsiHandler {
         storage.source = dev_path.clone();
 
         let dev_num = get_device_number(&dev_path, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num).await
+        handle_block_storage(ctx, &storage, &dev_num).await
     }
 }
 
@@ -528,10 +903,10 @@ impl StorageHandler for PmemHandler {
         storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
+        validate_pmem_storage(&storage, crate::AGENT_CONFIG.guest_device_hardening)?;
         // Retrieve the device for pmem storage
         wait_for_pmem_device(ctx.sandbox, &storage.source).await?;
 
-        let path = common_storage_handler(ctx.logger, &storage)?;
-        new_device(path)
+        common_storage_handler(ctx, &storage).await
     }
 }

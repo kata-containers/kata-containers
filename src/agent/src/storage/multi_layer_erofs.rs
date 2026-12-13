@@ -129,8 +129,7 @@ impl StorageHandler for MultiLayerErofsHandler {
             "mount-point" => &storage.mount_point,
         );
 
-        let path = crate::storage::common_storage_handler(ctx.logger, &storage)?;
-        crate::storage::new_device(path)
+        crate::storage::common_storage_handler(ctx, &storage).await
     }
 }
 
@@ -380,20 +379,20 @@ pub async fn handle_multi_layer_erofs_group(
         }
 
         // Unmount layers before destroying dm-verity devices.
-        for mp in failed_mount_points.iter().rev() {
-            if let Err(umount_err) = nix::mount::umount(mp) {
-                warn!(
-                    logger,
-                    "failed to unmount layer during concurrent-mount cleanup";
-                    "mount-point" => mp.display(),
-                    "error" => format!("{:#}", umount_err),
-                );
-            }
-        }
+        cleanup_failed_layers(sandbox, cid, &failed_mount_points, &logger).await;
 
         #[cfg(feature = "devicemapper")]
         if !failed_verity_devices.is_empty() {
-            cleanup_dmverity_devices(&failed_verity_devices, &logger);
+            let remaining = cleanup_dmverity_devices(&failed_verity_devices, &logger);
+            if !remaining.is_empty() {
+                let mut sandbox = sandbox.lock().await;
+                let owner = cid.clone().unwrap_or_else(|| sandbox.id.clone());
+                sandbox
+                    .container_verity_devices
+                    .entry(owner)
+                    .or_default()
+                    .extend(remaining);
+            }
         }
 
         return Err(e.context("failed to mount one or more EROFS layers concurrently"));
@@ -514,7 +513,7 @@ pub async fn handle_multi_layer_erofs_group(
         temp_mount_points.push(lm.display().to_string());
     }
     // Track the parent directory last so cleanup removes it only once empty.
-    track_temporary_mount_for_cleanup(sandbox, &temp_base, &logger).await?;
+    track_temporary_mount_for_cleanup(sandbox, &temp_base, &logger, None).await?;
     temp_mount_points.push(temp_base.display().to_string());
 
     Ok(MultiLayerErofsResult {
@@ -525,19 +524,45 @@ pub async fn handle_multi_layer_erofs_group(
     })
 }
 
+async fn cleanup_failed_layers(
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: &Option<String>,
+    mount_points: &[PathBuf],
+    logger: &Logger,
+) {
+    let mut sandbox = sandbox.lock().await;
+    for mp in mount_points.iter().rev() {
+        let key = mp.display().to_string();
+        if let Err(error) = sandbox.remove_sandbox_storage(&key).await {
+            let owner = cid.clone().unwrap_or_else(|| sandbox.id.clone());
+            sandbox.container_mounts.entry(owner).or_default().push(key);
+            warn!(
+                logger, "failed to clean up layer during concurrent-mount cleanup";
+                "mount-point" => mp.display(), "error" => format!("{error:#}"),
+            );
+        }
+    }
+}
+
 async fn track_temporary_mount_for_cleanup(
     sandbox: &Arc<tokio::sync::Mutex<Sandbox>>,
     mount_point: &Path,
     logger: &Logger,
+    claim: Option<super::device_claims::BlockDeviceClaim>,
 ) -> Result<()> {
     let mount_point_str = mount_point.display().to_string();
     let mut sandbox = sandbox.lock().await;
     if !sandbox.storages.contains_key(&mount_point_str) {
-        sandbox.add_sandbox_storage(&mount_point_str, false).await;
+        sandbox.add_sandbox_storage(&mount_point_str, false).await?;
 
-        let device = crate::storage::StorageDeviceGeneric::new(mount_point_str.clone());
+        let device = super::device_claims::protect(
+            Arc::new(crate::storage::StorageDeviceGeneric::new(
+                mount_point_str.clone(),
+            )),
+            claim,
+        );
         sandbox
-            .update_sandbox_storage(&mount_point_str, Arc::new(device))
+            .update_sandbox_storage(&mount_point_str, device)
             .map_err(|_| anyhow!("failed to update sandbox storage for {}", mount_point_str))?;
 
         info!(
@@ -849,6 +874,13 @@ async fn wait_and_mount_layer(
         None
     };
 
+    let claim = super::reserve_storage_source(
+        partition_path.as_deref().unwrap_or(&base_dev_path),
+        sandbox,
+        logger,
+    )
+    .await?;
+
     // Determine the device path to mount
     // If dm-verity is enabled, we'll create a verity device and mount that instead
     let (dev_path, verity_device_path) = if dmverity_enabled {
@@ -929,7 +961,7 @@ async fn wait_and_mount_layer(
     .context("failed to mount layer")?;
 
     // After successfully mounting the layer, we track the mount point for cleanup.
-    track_temporary_mount_for_cleanup(sandbox, layer_mount, logger).await?;
+    track_temporary_mount_for_cleanup(sandbox, layer_mount, logger, claim).await?;
 
     Ok(LayerMountInfo {
         verity_device: verity_device_path,
@@ -1044,6 +1076,65 @@ async fn wait_for_partition_device(device_path: &str, logger: &Logger) -> Result
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[tokio::test]
+    async fn failed_layer_group_releases_claims_only_after_successful_cleanup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Device(Arc<AtomicBool>);
+        impl StorageDevice for Device {
+            fn path(&self) -> Option<&str> {
+                None
+            }
+            fn cleanup(&self) -> Result<()> {
+                if self.0.load(Ordering::Acquire) {
+                    return Err(anyhow!("injected layer cleanup failure"));
+                }
+                Ok(())
+            }
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempfile::tempdir().unwrap();
+        let sysfs = root.path().canonicalize().unwrap();
+        fs::create_dir_all(sysfs.join("dev/block")).unwrap();
+        fs::create_dir_all(sysfs.join("devices/disk")).unwrap();
+        std::os::unix::fs::symlink(sysfs.join("devices/disk"), sysfs.join("dev/block/8:0"))
+            .unwrap();
+        let raw = oci_spec::runtime::LinuxDeviceBuilder::default()
+            .path("/dev/workload")
+            .typ(oci_spec::runtime::LinuxDeviceType::B)
+            .major(8i64)
+            .minor(0i64)
+            .build()
+            .unwrap();
+        let claims = sandbox.lock().await.block_devices.clone();
+        let target = root.path().join("lower");
+        let key = target.to_str().unwrap();
+        let fail = Arc::new(AtomicBool::new(true));
+        let device = super::super::device_claims::protect(
+            Arc::new(Device(fail.clone())),
+            Some(claims.storage("8:0", &sysfs, &logger).unwrap()),
+        );
+        {
+            let mut sandbox = sandbox.lock().await;
+            sandbox.add_sandbox_storage(key, false).await.unwrap();
+            assert!(sandbox.update_sandbox_storage(key, device).is_ok());
+        }
+        let owner = Some("failed-container".into());
+        cleanup_failed_layers(&sandbox, &owner, std::slice::from_ref(&target), &logger).await;
+        assert!(claims
+            .raw(std::slice::from_ref(&raw), &sysfs, &logger)
+            .is_err());
+        assert_eq!(
+            sandbox.lock().await.container_mounts["failed-container"],
+            vec![key.to_string()]
+        );
+        fail.store(false, Ordering::Release);
+        cleanup_failed_layers(&sandbox, &owner, std::slice::from_ref(&target), &logger).await;
+        assert!(!sandbox.lock().await.storages.contains_key(key));
+        assert!(sandbox.lock().await.container_mounts["failed-container"].is_empty());
+        claims.raw(&[raw], &sysfs, &logger).unwrap();
+    }
 
     // --- validate_container_id ---
 

@@ -306,11 +306,8 @@ impl AgentService {
         // updates the devices listed in the OCI spec, so that they actually
         // match real devices inside the VM. This step is necessary since we
         // cannot predict everything from the caller.
-        let assigned_devices =
+        let mut assigned_devices =
             add_devices(&cid, &sl(), &req.devices, &mut oci, &self.sandbox).await?;
-        if guest_device_hardening {
-            rustjail::guest_hardening::validate_assigned_block_devices(&assigned_devices)?;
-        }
 
         // In guest-kernel mode some devices need extra handling. Taking the
         // GPU as an example the shim will inject CDI annotations that will
@@ -337,10 +334,25 @@ impl AgentService {
         )
         .await?;
 
-        // Handle trusted storage configuration before mounting any storage
-        cdh_handler_trusted_storage(&mut oci)
-            .await
-            .map_err(|e| anyhow!("failed to handle trusted storage: {}", e))?;
+        let trusted_storage_lock = if guest_device_hardening {
+            Some(crate::storage::lock_storage_target(KATA_IMAGE_WORK_DIR).await?)
+        } else {
+            None
+        };
+        let (raw_claim, trusted_storage) = if guest_device_hardening {
+            prepare_hardened_devices(&mut oci, &mut assigned_devices, &self.sandbox).await?
+        } else {
+            (None, None)
+        };
+        if let Some((number, claim)) = trusted_storage {
+            mount_trusted_image_storage(&number).await?;
+            self.sandbox.lock().await.trusted_image_storage = Some((number, claim));
+        } else if !guest_device_hardening {
+            cdh_handler_trusted_storage(&mut oci)
+                .await
+                .map_err(|e| anyhow!("failed to handle trusted storage: {}", e))?;
+        }
+        drop(trusted_storage_lock);
 
         // Both rootfs and volumes (invoked with --volume for instance) will
         // be processed the same way. The idea is to always mount any provided
@@ -349,12 +361,17 @@ impl AgentService {
         // After all those storages have been processed, no matter the order
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
-        let m = add_storages(
+        let m = crate::storage::add_storages_with_assigned_devices(
             sl(),
             req.storages.clone(),
             &self.sandbox,
             Some(req.container_id),
             is_pod_sandbox,
+            if guest_device_hardening {
+                &assigned_devices
+            } else {
+                &[]
+            },
         )
         .await?;
 
@@ -428,24 +445,36 @@ impl AgentService {
 
         let new_p = confidential_data_hub::image::get_process(p, is_pod_sandbox, &req.storages)?;
         let p = Process::new(&sl(), &new_p, cid.as_str(), true, pipe_size, proc_io)?;
+        if let Some(claim) = raw_claim {
+            s.raw_block_claims.insert(cid.clone(), claim);
+        }
 
         // if starting container failed, we will do some rollback work
         // to ensure no resources are leaked.
         if let Err(err) = ctr.start(p).await {
             error!(sl(), "failed to start container: {:?}", err);
-            if let Err(e) = ctr.destroy().await {
-                error!(sl(), "failed to destroy container: {:?}", e);
-            }
-            if let Err(e) = remove_container_resources(&mut s, &cid).await {
-                error!(sl(), "failed to remove container resources: {:?}", e);
+            match ctr.destroy().await {
+                Ok(()) => {
+                    if let Err(e) = remove_container_resources(&mut s, &cid).await {
+                        error!(sl(), "failed to remove container resources: {:?}", e);
+                    }
+                }
+                Err(e) => {
+                    error!(sl(), "failed to destroy container: {:?}", e);
+                    s.add_container(ctr);
+                    scopeguard::ScopeGuard::into_inner(sandbox_files);
+                }
             }
             return Err(err);
         }
 
-        s.update_shared_pidns(&ctr)?;
-        s.setup_shared_mounts(&ctr, &req.shared_mounts)?;
+        let setup = match s.update_shared_pidns(&ctr) {
+            Ok(()) => s.setup_shared_mounts(&ctr, &req.shared_mounts),
+            Err(error) => Err(error),
+        };
         s.add_container(ctr);
         scopeguard::ScopeGuard::into_inner(sandbox_files);
+        setup?;
         info!(sl(), "created container!");
 
         Ok(())
@@ -2200,19 +2229,22 @@ fn update_container_namespaces(
 
 async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<()> {
     let mut cmounts: Vec<String> = vec![];
+    let mut remaining_mounts = Vec::new();
 
     // Find the sandbox storage used by this container
     let mounts = sandbox.container_mounts.get(cid);
     if let Some(mounts) = mounts {
-        for m in mounts.iter() {
-            if sandbox.storages.contains_key(m) {
-                cmounts.push(m.to_string());
+        for mount in mounts.iter() {
+            let key = crate::storage::storage_target_key(mount)?;
+            if sandbox.storages.contains_key(&key) {
+                cmounts.push(key);
             }
         }
     }
 
     for m in cmounts.iter() {
         if let Err(err) = sandbox.remove_sandbox_storage(m).await {
+            remaining_mounts.push(m.clone());
             error!(
                 sl(),
                 "failed to unset_and_remove_sandbox_storage for container {}, error: {:?}",
@@ -2225,16 +2257,28 @@ async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<
     // Cleanup dm-verity devices for this container (after all mounts are unmounted)
     if let Some(verity_devices) = sandbox.container_verity_devices.remove(cid) {
         #[cfg(feature = "devicemapper")]
+        let verity_devices = if remaining_mounts.is_empty() {
+            cleanup_dmverity_devices(&verity_devices, &sandbox.logger)
+        } else {
+            verity_devices
+        };
         if !verity_devices.is_empty() {
-            cleanup_dmverity_devices(&verity_devices, &sandbox.logger);
+            sandbox
+                .container_verity_devices
+                .insert(cid.to_owned(), verity_devices);
         }
-        let _ = verity_devices;
     }
 
     sandbox.container_mounts.remove(cid);
+    if !remaining_mounts.is_empty() {
+        sandbox
+            .container_mounts
+            .insert(cid.to_owned(), remaining_mounts);
+    }
     sandbox.containers.remove(cid);
     // Remove any host -> guest mappings for this container
     sandbox.pcimap.remove(cid);
+    sandbox.raw_block_claims.remove(cid);
     Ok(())
 }
 
@@ -2670,19 +2714,96 @@ async fn cdh_handler_trusted_storage(oci: &mut Spec) -> Result<()> {
         for specdev in devices.iter() {
             if specdev.path().as_path().to_str() == Some(TRUSTED_IMAGE_STORAGE_DEVICE) {
                 let dev_major_minor = format!("{}:{}", specdev.major(), specdev.minor());
-                cdh_secure_mount(
-                    "block-device",
-                    &dev_major_minor,
-                    "luks2",
-                    KATA_IMAGE_WORK_DIR,
-                    "-E lazy_journal_init",
-                )
-                .await?;
+                mount_trusted_image_storage(&dev_major_minor).await?;
                 break;
             }
         }
     }
     Ok(())
+}
+
+fn take_trusted_image_device(
+    oci: &mut Spec,
+    assigned: &mut Vec<oci_spec::runtime::LinuxDevice>,
+) -> Result<Option<oci_spec::runtime::LinuxDevice>> {
+    use oci_spec::runtime::LinuxDeviceType;
+    let devices = oci
+        .linux()
+        .as_ref()
+        .context("missing Linux spec")?
+        .devices()
+        .as_deref()
+        .unwrap_or_default();
+    for device in devices.iter().filter(|device| {
+        device.typ() == LinuxDeviceType::B
+            || device.path() == Path::new(TRUSTED_IMAGE_STORAGE_DEVICE)
+    }) {
+        if !assigned
+            .iter()
+            .any(|resolved| rustjail::guest_hardening::same_device(device, resolved))
+        {
+            bail!("unresolved block device {}", device.path().display());
+        }
+    }
+    let trusted = devices
+        .iter()
+        .find(|device| device.path() == Path::new(TRUSTED_IMAGE_STORAGE_DEVICE))
+        .cloned();
+    if let Some(device) = &trusted {
+        if device.typ() != LinuxDeviceType::B {
+            bail!("trusted image storage must be a resolved block device");
+        }
+    }
+    if let Some(devices) = oci.linux_mut().as_mut().unwrap().devices_mut().as_mut() {
+        devices.retain(|device| device.path() != Path::new(TRUSTED_IMAGE_STORAGE_DEVICE));
+    }
+    assigned.retain(|device| device.path() != Path::new(TRUSTED_IMAGE_STORAGE_DEVICE));
+    Ok(trusted)
+}
+
+async fn prepare_hardened_devices(
+    oci: &mut Spec,
+    assigned: &mut Vec<oci_spec::runtime::LinuxDevice>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+) -> Result<(
+    Option<crate::storage::device_claims::BlockDeviceClaim>,
+    Option<(String, crate::storage::device_claims::BlockDeviceClaim)>,
+)> {
+    let trusted_device = take_trusted_image_device(oci, assigned)?;
+    let mut trusted = None;
+    let state = sandbox.lock().await;
+    let claims = state.block_devices.clone();
+    if let Some(device) = &trusted_device {
+        let number = format!("{}:{}", device.major(), device.minor());
+        match &state.trusted_image_storage {
+            Some((existing, _)) if *existing == number => {}
+            Some(_) => bail!("trusted image storage is already initialized with another device"),
+            None => {
+                rustjail::guest_hardening::validate_assigned_block_devices(std::slice::from_ref(
+                    device,
+                ))?;
+                trusted = Some((
+                    number.clone(),
+                    claims.storage(&number, Path::new("/sys"), &sl())?,
+                ));
+            }
+        }
+    }
+    drop(state);
+    rustjail::guest_hardening::validate_assigned_block_devices(assigned)?;
+    let raw = claims.raw(assigned, Path::new("/sys"), &sl())?;
+    Ok((raw, trusted))
+}
+
+async fn mount_trusted_image_storage(number: &str) -> Result<()> {
+    cdh_secure_mount(
+        "block-device",
+        number,
+        "luks2",
+        KATA_IMAGE_WORK_DIR,
+        "-E lazy_journal_init",
+    )
+    .await
 }
 
 pub(crate) async fn cdh_secure_mount(
@@ -2823,6 +2944,59 @@ mod tests {
 
     const CGROUP_PARENT: &str = "kata.agent.test.k8s.io";
 
+    #[test]
+    fn trusted_image_storage_is_internal_and_requires_a_resolved_block_assignment() {
+        use oci_spec::runtime::{LinuxDeviceBuilder, LinuxDeviceType};
+        let trusted = LinuxDeviceBuilder::default()
+            .path(TRUSTED_IMAGE_STORAGE_DEVICE)
+            .typ(LinuxDeviceType::B)
+            .major(8i64)
+            .minor(0i64)
+            .build()
+            .unwrap();
+        let mut workload = trusted.clone();
+        workload.set_path(PathBuf::from("/dev/workload"));
+        workload.set_minor(16);
+        let spec = || {
+            SpecBuilder::default()
+                .linux(
+                    LinuxBuilder::default()
+                        .devices(vec![trusted.clone(), workload.clone()])
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap()
+        };
+        assert!(take_trusted_image_device(&mut spec(), &mut vec![workload.clone()]).is_err());
+        let mut oci = spec();
+        let mut assigned = vec![trusted.clone(), workload.clone()];
+        assert_eq!(
+            take_trusted_image_device(&mut oci, &mut assigned).unwrap(),
+            Some(trusted.clone())
+        );
+        assert_eq!(assigned, vec![workload.clone()]);
+        assert_eq!(
+            oci.linux().as_ref().unwrap().devices().as_ref().unwrap(),
+            &vec![workload.clone()]
+        );
+        assert!(take_trusted_image_device(&mut oci, &mut assigned)
+            .unwrap()
+            .is_none());
+        let mut invalid = trusted;
+        invalid.set_typ(LinuxDeviceType::C);
+        let mut oci = SpecBuilder::default()
+            .linux(
+                LinuxBuilder::default()
+                    .devices(vec![invalid.clone()])
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(take_trusted_image_device(&mut oci, &mut vec![invalid]).is_err());
+    }
+
     fn check_command(cmd: &str) -> bool {
         which(cmd).is_ok()
     }
@@ -2909,9 +3083,18 @@ mod tests {
         let other_cid = "other-container";
         let private_storage = "/test/failed-create/private";
         let shared_storage = "/test/shared";
-        sandbox.add_sandbox_storage(private_storage, false).await;
-        sandbox.add_sandbox_storage(shared_storage, false).await;
-        let shared_state = sandbox.add_sandbox_storage(shared_storage, false).await;
+        sandbox
+            .add_sandbox_storage(private_storage, false)
+            .await
+            .unwrap();
+        sandbox
+            .add_sandbox_storage(shared_storage, false)
+            .await
+            .unwrap();
+        let shared_state = sandbox
+            .add_sandbox_storage(shared_storage, false)
+            .await
+            .unwrap();
         sandbox.container_mounts.insert(
             cid.to_string(),
             vec![private_storage.to_string(), shared_storage.to_string()],
