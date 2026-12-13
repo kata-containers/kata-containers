@@ -306,7 +306,11 @@ impl AgentService {
         // updates the devices listed in the OCI spec, so that they actually
         // match real devices inside the VM. This step is necessary since we
         // cannot predict everything from the caller.
-        add_devices(&cid, &sl(), &req.devices, &mut oci, &self.sandbox).await?;
+        let assigned_devices =
+            add_devices(&cid, &sl(), &req.devices, &mut oci, &self.sandbox).await?;
+        if guest_device_hardening {
+            rustjail::guest_hardening::validate_assigned_block_devices(&assigned_devices)?;
+        }
 
         // In guest-kernel mode some devices need extra handling. Taking the
         // GPU as an example the shim will inject CDI annotations that will
@@ -404,6 +408,7 @@ impl AgentService {
             rootless_cgroup: false,
             container_name,
             guest_device_hardening,
+            assigned_devices,
         };
 
         let mut ctr: LinuxContainer = LinuxContainer::new(
@@ -2876,6 +2881,7 @@ mod tests {
             rootless_cgroup: false,
             container_name: "".to_string(),
             guest_device_hardening: false,
+            assigned_devices: Vec::new(),
         }
     }
 

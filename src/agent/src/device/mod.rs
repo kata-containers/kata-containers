@@ -188,7 +188,7 @@ pub async fn add_devices(
     devices: &[Device],
     spec: &mut Spec,
     sandbox: &Arc<Mutex<Sandbox>>,
-) -> Result<()> {
+) -> Result<Vec<oci::LinuxDevice>> {
     let mut dev_updates = HashMap::<&str, DevUpdate>::with_capacity(devices.len());
 
     for device in devices.iter() {
@@ -727,12 +727,13 @@ fn update_spec_devices(
     logger: &Logger,
     spec: &mut Spec,
     mut updates: HashMap<&str, DevUpdate>,
-) -> Result<()> {
+) -> Result<Vec<oci::LinuxDevice>> {
     let linux = spec
         .linux_mut()
         .as_mut()
         .ok_or_else(|| anyhow!("Spec didn't contain linux field"))?;
     let mut res_updates = HashMap::<(String, i64, i64), DeviceInfo>::with_capacity(updates.len());
+    let mut assigned = Vec::new();
 
     let mut default_devices = Vec::new();
     let linux_devices = linux.devices_mut().as_mut().unwrap_or(&mut default_devices);
@@ -757,8 +758,16 @@ fn update_spec_devices(
 
             specdev.set_major(update.info.guest_major);
             specdev.set_minor(update.info.guest_minor);
+            let resolved_type = match specdev.typ() {
+                oci::LinuxDeviceType::B => "b",
+                oci::LinuxDeviceType::C | oci::LinuxDeviceType::U => "c",
+                _ => "",
+            };
             if let Some(final_path) = update.final_path {
                 specdev.set_path(PathBuf::from(&final_path));
+            }
+            if resolved_type == update.info.cgroup_type {
+                assigned.push(specdev.clone());
             }
 
             if res_updates
@@ -812,7 +821,7 @@ fn update_spec_devices(
         }
     }
 
-    Ok(())
+    Ok(assigned)
 }
 
 fn parse_pci_bdf_name(name: &str) -> Option<pci::Address> {
@@ -1542,6 +1551,45 @@ mod tests {
     }
 
     #[test]
+    fn resolved_assignments_exclude_oci_only_block_devices() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let device = LinuxDeviceBuilder::default()
+            .path("/dev/workload")
+            .typ(LinuxDeviceType::B)
+            .major(99i64)
+            .minor(1i64)
+            .build()
+            .unwrap();
+        let mut unrelated = device.clone();
+        unrelated.set_path("/dev/guest-system".into());
+        let mut spec = SpecBuilder::default()
+            .linux(
+                LinuxBuilder::default()
+                    .devices(vec![device, unrelated])
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let assigned = update_spec_devices(
+            &logger,
+            &mut spec,
+            HashMap::from([(
+                "/dev/workload",
+                DevUpdate::from(DeviceInfo {
+                    cgroup_type: "b".into(),
+                    guest_major: 8,
+                    guest_minor: 16,
+                }),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].path(), &PathBuf::from("/dev/workload"));
+        assert_eq!((assigned[0].major(), assigned[0].minor()), (8, 16));
+    }
+
+    #[test]
     fn test_update_spec_devices_guest_host_conflict() {
         let logger = create_test_logger();
 
@@ -1811,6 +1859,7 @@ mod tests {
         assert_eq!(guest_major, specdevices[0].major());
         assert_eq!(guest_minor, specdevices[0].minor());
         assert_eq!(&PathBuf::from(final_path), specdevices[0].path());
+        assert_eq!(res.unwrap(), *specdevices);
     }
 
     #[test]

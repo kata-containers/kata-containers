@@ -981,6 +981,7 @@ mod tests {
             rootless_cgroup: false,
             container_name: "".to_string(),
             guest_device_hardening: false,
+            assigned_devices: Vec::new(),
         }
     }
 

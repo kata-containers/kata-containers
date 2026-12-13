@@ -311,6 +311,26 @@ restrictions, and existing `nosuid`, `noexec` and read-only flags are preserved.
 This requires Linux `mount_setattr` support (5.12 or later); unsupported kernels
 fail container setup rather than silently using weaker protection.
 
+Raw block devices require a device assignment resolved by the agent for this
+container, not merely an OCI device entry. The agent checks the resolved
+identity before trusted-storage setup and passes the authorized path, type
+and major/minor separately from the OCI spec to container setup. It rejects
+pmem and devices backing mounted guest filesystems or swap, including related
+partitions and device-mapper backing devices. Unknown identities fail setup.
+Unassigned block devices and device-DAX character devices remain prohibited.
+Assigned raw volumes support direct I/O without an exemption; mounting a
+filesystem inside the container still needs the otherwise filtered `SYS_ADMIN`.
+
+Character device identity comes from its major/minor sysfs
+subsystem, not its requested pathname. If the per-device subsystem is absent,
+NVIDIA devices can instead be identified by their character major registered
+in `/proc/devices` as `nvidia`, `nvidiactl`, `nvidia-frontend`, `nvidia-uvm`
+or `nvidia-caps`. Other unresolved identities fail setup.
+Ordinary devices such as GPUs remain available through explicit OCI requests.
+Device binds pin the source and verify its actual type and numbers against
+the validated declaration before mounting it.
+Disabled or exempt containers retain legacy device handling.
+
 Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
 restore legacy handling without adding capabilities or devices. Kubernetes
 privileged mode does not imply an exemption. Anyone allowed to set the
