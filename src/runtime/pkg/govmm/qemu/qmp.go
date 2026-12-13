@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -150,12 +151,50 @@ type qmpCommand struct {
 // the go routines it spwans.  All the contents of this structure are private.
 // nolint: govet
 type QMP struct {
+	deviceDeleteMu sync.Mutex
+	deviceDeletes  map[string]*deviceDeleteState
 	cmdCh          chan qmpCommand
 	conn           io.ReadWriteCloser
 	cfg            QMPConfig
 	connectedCh    chan<- *QMPVersion
 	disconnectedCh chan struct{}
 	version        *QMPVersion
+}
+
+// deviceDeleteState survives caller timeouts because QEMU may still be finalizing
+// the device after its QOM entry has disappeared.
+type deviceDeleteState struct {
+	lock         chan struct{}
+	events       chan struct{}
+	response     chan qmpResult
+	pending      bool
+	complete     bool
+	notification bool
+}
+
+func (q *QMP) deviceDeleteState(id string) *deviceDeleteState {
+	q.deviceDeleteMu.Lock()
+	defer q.deviceDeleteMu.Unlock()
+	if q.deviceDeletes == nil {
+		q.deviceDeletes = make(map[string]*deviceDeleteState)
+	}
+	state := q.deviceDeletes[id]
+	if state == nil {
+		state = &deviceDeleteState{lock: make(chan struct{}, 1), events: make(chan struct{}, 1)}
+		q.deviceDeletes[id] = state
+	}
+	return state
+}
+
+func (q *QMP) recordDeviceDeleted(id string) {
+	q.deviceDeleteMu.Lock()
+	defer q.deviceDeleteMu.Unlock()
+	if state := q.deviceDeletes[id]; state != nil {
+		select {
+		case state.events <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // QMPVersion contains the version number and the capabailities of a QEMU
@@ -318,6 +357,12 @@ func (q *QMP) processQMPEvent(cmdQueue *list.List, name interface{}, data interf
 	var eventData map[string]interface{}
 	if data != nil {
 		eventData, _ = data.(map[string]interface{})
+	}
+
+	if strname == "DEVICE_DELETED" {
+		if id, ok := eventData["device"].(string); ok {
+			q.recordDeviceDeleted(id)
+		}
 	}
 
 	cmdEl := cmdQueue.Front()
@@ -1139,17 +1184,106 @@ func (q *QMP) ExecuteNetCCWDeviceAdd(ctx context.Context, netdevID, devID, macAd
 // Typically it would match the devID parameter passed to an earlier call
 // to ExecuteDeviceAdd.  It must be a valid QMP identidier.
 //
-// This method blocks until a DEVICE_DELETED event is received for devID.
+// This method requires a completion event and confirmation that the current
+// device is absent from QOM. A timed-out removal remains pending for retries.
 func (q *QMP) ExecuteDeviceDel(ctx context.Context, devID string) error {
-	args := map[string]interface{}{
-		"id": devID,
+	state := q.deviceDeleteState(devID)
+	select {
+	case state.lock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	filter := &qmpEventFilter{
-		eventName: "DEVICE_DELETED",
-		dataKey:   "device",
-		dataValue: devID,
+	defer func() { <-state.lock }()
+	if state.complete {
+		return nil
 	}
-	return q.executeCommand(ctx, "device_del", args, filter)
+	if err := q.requestDeviceDel(ctx, devID, state); err != nil {
+		return err
+	}
+	for {
+		if !state.notification {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-q.disconnectedCh:
+				return errors.New("exiting QMP loop, command cancelled")
+			case <-state.events:
+				state.notification = true
+			}
+		}
+		response, err := q.executeCommandWithResponse(ctx, "qom-list", map[string]interface{}{"path": "/machine/peripheral"}, nil, nil)
+		if err != nil {
+			return err
+		}
+		devices, ok := response.([]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected qom-list response for device %s: %v", devID, response)
+		}
+		present := false
+		for _, device := range devices {
+			entry, ok := device.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("unexpected qom-list entry: %v", device)
+			}
+			name, ok := entry["name"].(string)
+			if !ok {
+				return fmt.Errorf("qom-list entry has no name: %v", entry)
+			}
+			if name == devID {
+				present = true
+			}
+		}
+		if present {
+			state.notification = false
+			// This notification belongs to an earlier incarnation. It cannot satisfy
+			// this removal even if the current QOM entry disappears later.
+			continue
+		}
+		state.complete = true
+		q.deviceDeleteMu.Lock()
+		delete(q.deviceDeletes, devID)
+		q.deviceDeleteMu.Unlock()
+		return nil
+	}
+}
+
+// Keep the command response with the removal, even if its caller stops waiting.
+// A retry must distinguish a late rejection from an accepted unplug.
+func (q *QMP) requestDeviceDel(ctx context.Context, devID string, state *deviceDeleteState) error {
+	if !state.pending {
+		response := make(chan qmpResult, 1)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-q.disconnectedCh:
+			return errors.New("exiting QMP loop, command cancelled")
+		case q.cmdCh <- qmpCommand{
+			// Caller cancellation does not cancel the QEMU request. Keep its
+			// eventual response instead of discarding it with that context.
+			ctx:  context.Background(),
+			res:  response,
+			name: "device_del",
+			args: map[string]interface{}{"id": devID},
+		}:
+			state.pending = true
+			state.response = response
+		}
+	}
+	if state.response != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-q.disconnectedCh:
+			return errors.New("exiting QMP loop, command cancelled")
+		case result := <-state.response:
+			state.response = nil
+			if result.err != nil {
+				state.pending = false
+				return result.err
+			}
+		}
+	}
+	return nil
 }
 
 // ExecutePCIDeviceAdd is the PCI version of ExecuteDeviceAdd. This function can be used

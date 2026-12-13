@@ -769,6 +769,7 @@ func TestQMPDeviceDel(t *testing.T) {
 	disconnectedCh := make(chan struct{})
 	buf := newQMPTestCommandBuffer(t)
 	buf.AddCommand("device_del", nil, "return", nil)
+	buf.AddCommand("qom-list", map[string]interface{}{"path": "/machine/peripheral"}, "return", []interface{}{})
 	buf.AddEvent("DEVICE_DELETED", time.Millisecond*200,
 		map[string]interface{}{
 			"path": path,
@@ -2056,4 +2057,294 @@ func TestExecuteDumpGuestMemory(t *testing.T) {
 
 	q.Shutdown()
 	<-disconnectedCh
+}
+
+// A notification from an older device cannot finish removal of its replacement.
+func TestQMPDeviceDelRejectsStaleEvent(t *testing.T) {
+	var wg sync.WaitGroup
+	connected := make(chan *QMPVersion)
+	disconnected := make(chan struct{})
+	buf := newQMPTestCommandBuffer(t)
+	buf.AddCommand("device_del", nil, "return", nil)
+	buf.AddCommand("qom-list", nil, "return", []map[string]interface{}{{"name": "reused"}})
+	buf.AddCommand("qom-list", nil, "return", []interface{}{})
+	buf.AddEvent("DEVICE_DELETED", 10*time.Millisecond, map[string]interface{}{"device": "reused"}, nil)
+	buf.AddEvent("DEVICE_DELETED", 30*time.Millisecond, map[string]interface{}{"device": "reused"}, nil)
+	q := startQMPLoop(buf, QMPConfig{Logger: qmpTestLogger{}}, connected, disconnected)
+	checkVersion(t, connected)
+	buf.startEventLoop(&wg)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := q.ExecuteDeviceDel(ctx, "reused"); err != nil {
+		t.Fatal(err)
+	}
+	if buf.currentCmd != 3 {
+		t.Fatalf("stale event completed removal: %d commands", buf.currentCmd)
+	}
+	wg.Wait()
+	q.Shutdown()
+	<-disconnected
+}
+
+// QOM disappearance is not completion while deferred finalization is pending.
+// A retry must wait for the original command's notification instead of issuing
+// another device_del and interpreting DeviceNotFound as success.
+func TestQMPDeviceDelRetryWaitsForFinalization(t *testing.T) {
+	var wg sync.WaitGroup
+	connected := make(chan *QMPVersion)
+	disconnected := make(chan struct{})
+	buf := newQMPTestCommandBuffer(t)
+	buf.AddCommand("device_del", nil, "return", nil)
+	buf.AddCommand("qom-list", nil, "return", []interface{}{})
+	buf.AddEvent("DEVICE_DELETED", 60*time.Millisecond, map[string]interface{}{"device": "late"}, nil)
+	q := startQMPLoop(buf, QMPConfig{Logger: qmpTestLogger{}}, connected, disconnected)
+	checkVersion(t, connected)
+	buf.startEventLoop(&wg)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	err := q.ExecuteDeviceDel(ctx, "late")
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := q.ExecuteDeviceDel(ctx, "late"); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	q.Shutdown()
+	<-disconnected
+}
+
+// A failed QOM query must not consume the only completion notification.
+func TestQMPDeviceDelRetryRetainsNotificationAfterQueryError(t *testing.T) {
+	var wg sync.WaitGroup
+	connected := make(chan *QMPVersion)
+	disconnected := make(chan struct{})
+	buf := newQMPTestCommandBuffer(t)
+	buf.AddCommand("device_del", nil, "return", nil)
+	buf.AddCommand("qom-list", nil, "error", map[string]string{"class": "GenericError", "desc": "temporary query failure"})
+	buf.AddCommand("qom-list", nil, "return", []interface{}{})
+	buf.AddEvent("DEVICE_DELETED", 10*time.Millisecond, map[string]interface{}{"device": "gone"}, nil)
+	q := startQMPLoop(buf, QMPConfig{Logger: qmpTestLogger{}}, connected, disconnected)
+	checkVersion(t, connected)
+	buf.startEventLoop(&wg)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := q.ExecuteDeviceDel(ctx, "gone"); err == nil {
+		t.Fatal("expected query error")
+	}
+	if err := q.ExecuteDeviceDel(ctx, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	q.Shutdown()
+	<-disconnected
+}
+
+// Hold the first response so another caller can queue behind the delete lock.
+type delayedDeleteResponse struct {
+	*qmpTestCommandBuffer
+	started chan struct{}
+	release chan struct{}
+	written chan struct{}
+	once    sync.Once
+}
+
+func (b *delayedDeleteResponse) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started); <-b.release })
+	n, err := b.qmpTestCommandBuffer.Write(p)
+	if b.written != nil {
+		b.written <- struct{}{}
+	}
+	return n, err
+}
+
+// Let the test receive each command before supplying its response.
+type controlledQMPResponse struct {
+	*qmpTestCommandBuffer
+	commands chan []byte
+	stop     chan struct{}
+}
+
+func (b *controlledQMPResponse) Write(p []byte) (int, error) {
+	select {
+	case b.commands <- append([]byte(nil), p...):
+		return len(p), nil
+	case <-b.stop:
+		return len(p), nil
+	}
+}
+
+// An early event must be retained, but cannot override command rejection or
+// complete removal while the device remains in QOM.
+func TestQMPDeviceDelEventBeforeResponse(t *testing.T) {
+	for _, rejected := range []bool{false, true} {
+		name := "accepted"
+		if rejected {
+			name = "rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			connected := make(chan *QMPVersion)
+			disconnected := make(chan struct{})
+			events := make(chan QMPEvent, 2)
+			buf := newQMPTestCommandBuffer(t)
+			if rejected {
+				buf.AddCommand("device_del", nil, "error", map[string]string{"class": "GenericError", "desc": "rejected"})
+			} else {
+				buf.AddCommand("device_del", nil, "return", nil)
+				buf.AddCommand("qom-list", nil, "return", []map[string]interface{}{{"name": "early"}})
+				buf.AddCommand("qom-list", nil, "return", []interface{}{})
+			}
+			controlled := &controlledQMPResponse{qmpTestCommandBuffer: buf, commands: make(chan []byte), stop: make(chan struct{})}
+			q := startQMPLoop(controlled, QMPConfig{Logger: qmpTestLogger{}, EventCh: events}, connected, disconnected)
+			checkVersion(t, connected)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer func() { cancel(); close(controlled.stop); q.Shutdown(); <-disconnected }()
+			result := make(chan error, 1)
+			go func() { result <- q.ExecuteDeviceDel(ctx, "early") }()
+			command := <-controlled.commands
+			buf.newDataCh <- []byte("{\"event\":\"DEVICE_DELETED\",\"data\":{\"device\":\"early\"}}\n")
+			// Event forwarding follows tracker recording. This establishes receipt
+			// before we supply the command acceptance or rejection.
+			<-events
+			if _, err := buf.Write(command); err != nil {
+				t.Fatal(err)
+			}
+			if rejected {
+				var qmpErr *QMPError
+				if err := <-result; !errors.As(err, &qmpErr) || qmpErr.Class != "GenericError" {
+					t.Fatalf("early event overrode rejection: %v", err)
+				}
+				return
+			}
+			for query := 0; query < 2; query++ {
+				select {
+				case command = <-controlled.commands:
+				case err := <-result:
+					t.Fatalf("removal completed before QOM absence: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if _, err := buf.Write(command); err != nil {
+					t.Fatal(err)
+				}
+				if query == 0 {
+					// The first QOM reply still contains the ID. A second event
+					// and an absent QOM entry are required to finish removal.
+					buf.newDataCh <- []byte("{\"event\":\"DEVICE_DELETED\",\"data\":{\"device\":\"early\"}}\n")
+					<-events
+				}
+			}
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Caller cancellation must preserve a late command reply for the next attempt.
+func TestQMPDeviceDelLateResponse(t *testing.T) {
+	for _, rejected := range []bool{false, true} {
+		name := "accepted"
+		if rejected {
+			name = "rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			connected := make(chan *QMPVersion)
+			disconnected := make(chan struct{})
+			buf := newQMPTestCommandBuffer(t)
+			if rejected {
+				buf.AddCommand("device_del", nil, "error", map[string]string{"class": "GenericError", "desc": "try again"})
+			}
+			buf.AddCommand("device_del", nil, "return", nil)
+			buf.AddCommand("qom-list", nil, "return", []interface{}{})
+			blocked := &delayedDeleteResponse{
+				qmpTestCommandBuffer: buf,
+				started:              make(chan struct{}),
+				release:              make(chan struct{}),
+				written:              make(chan struct{}, 3),
+			}
+			q := startQMPLoop(blocked, QMPConfig{Logger: qmpTestLogger{}}, connected, disconnected)
+			checkVersion(t, connected)
+			defer func() { q.Shutdown(); <-disconnected }()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			results := make(chan error, 1)
+			go func() { results <- q.ExecuteDeviceDel(ctx, "late-response") }()
+			<-blocked.started
+			cancel()
+			err := <-results
+			close(blocked.release)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation before the response, got %v", err)
+			}
+			<-blocked.written
+
+			ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if rejected {
+				// The first retry reports the saved rejection. Another retry may
+				// submit a new request instead of waiting for an impossible event.
+				var qmpErr *QMPError
+				if err := q.ExecuteDeviceDel(ctx, "late-response"); !errors.As(err, &qmpErr) || qmpErr.Class != "GenericError" {
+					t.Fatalf("expected the late QMP rejection, got %v", err)
+				}
+			}
+			go func() { results <- q.ExecuteDeviceDel(ctx, "late-response") }()
+			if rejected {
+				<-blocked.written
+			}
+			buf.newDataCh <- []byte("{\"event\":\"DEVICE_DELETED\",\"data\":{\"device\":\"late-response\"}}\n")
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Done is evaluated in the lock select after ExecuteDeviceDel obtains its tracker.
+type lockAttemptContext struct {
+	context.Context
+	attempted chan struct{}
+	once      sync.Once
+}
+
+func (c *lockAttemptContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.attempted) })
+	return c.Context.Done()
+}
+
+// Concurrent callers must keep observing the same tracker after rejection.
+func TestQMPDeviceDelConcurrentRetryAfterCommandError(t *testing.T) {
+	connected := make(chan *QMPVersion)
+	disconnected := make(chan struct{})
+	buf := newQMPTestCommandBuffer(t)
+	buf.AddCommand("device_del", nil, "error", map[string]string{"class": "GenericError", "desc": "try again"})
+	buf.AddCommand("device_del", nil, "return", nil)
+	buf.AddCommand("qom-list", nil, "return", []interface{}{})
+	blocked := &delayedDeleteResponse{qmpTestCommandBuffer: buf, started: make(chan struct{}), release: make(chan struct{})}
+	q := startQMPLoop(blocked, QMPConfig{Logger: qmpTestLogger{}}, connected, disconnected)
+	checkVersion(t, connected)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	results := make(chan error, 2)
+	go func() { results <- q.ExecuteDeviceDel(ctx, "retry") }()
+	<-blocked.started
+	retryCtx := &lockAttemptContext{Context: ctx, attempted: make(chan struct{})}
+	go func() { results <- q.ExecuteDeviceDel(retryCtx, "retry") }()
+	// The second caller has obtained its tracker before the first rejection.
+	<-retryCtx.attempted
+	close(blocked.release)
+	if err := <-results; err == nil {
+		t.Fatal("expected the first command to fail")
+	}
+	// Deliver a burst, which may coalesce in the notification channel. A single
+	// QOM verification must still complete the pending removal.
+	buf.newDataCh <- []byte("{\"event\":\"DEVICE_DELETED\",\"data\":{\"device\":\"retry\"}}\n{\"event\":\"DEVICE_DELETED\",\"data\":{\"device\":\"retry\"}}\n")
+	if err := <-results; err != nil {
+		t.Fatal(err)
+	}
+	q.Shutdown()
+	<-disconnected
 }
