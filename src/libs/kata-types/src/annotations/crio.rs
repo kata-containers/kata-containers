@@ -10,6 +10,8 @@ use serde::Deserialize;
 
 pub const CONTAINER_TYPE_LABEL_KEY: &str = "io.kubernetes.cri-o.ContainerType";
 pub const CONTAINER_NAME_LABEL_KEY: &str = "io.kubernetes.cri-o.ContainerName";
+// CRI-O copies the Kubelet container-name label into the OCI annotations.
+pub const KUBERNETES_CONTAINER_NAME_LABEL_KEY: &str = "io.kubernetes.container.name";
 pub const SANDBOX: &str = "sandbox";
 pub const CONTAINER: &str = "container";
 

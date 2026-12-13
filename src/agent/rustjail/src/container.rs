@@ -1751,6 +1751,7 @@ impl LinuxContainer {
         let base = base.into();
         let id = id.into();
         let root = format!("{}/{}", base.as_str(), id.as_str());
+        info!(logger, "container guest device hardening"; "cid" => &id, "enabled" => config.guest_device_hardening);
 
         // validate oci spec
         validator::validate(&config)?;

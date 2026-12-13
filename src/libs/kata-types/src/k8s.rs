@@ -93,6 +93,7 @@ pub fn container_name(spec: &oci::Spec) -> String {
     for k in [
         annotations::cri_containerd::CONTAINER_NAME_LABEL_KEY,
         annotations::crio::CONTAINER_NAME_LABEL_KEY,
+        annotations::crio::KUBERNETES_CONTAINER_NAME_LABEL_KEY,
     ]
     .iter()
     {
