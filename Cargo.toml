@@ -235,7 +235,7 @@ semver = "1.0"
 sendfd = "0.4.3"
 serde = { features = ["derive"], version = "1.0.145" }
 serde_derive = "1.0.131"
-serde_json = "1.0.91"
+serde_json = "1.0.157"
 serial_test = "0.10.0"
 sha2 = "0.11.0"
 slog = "2.5.2"
