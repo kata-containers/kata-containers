@@ -303,6 +303,14 @@ or join one. A requested mount at `/dev` must be a private `tmpfs`; binding
 guest `/dev` is rejected. Disabled or exempt containers retain legacy mount
 handling, including existing `/dev` bind mounts.
 
+The rootfs and workload mounts are recursively `nodev`, including nested
+mounts in bind-mounted volumes. Only private `/dev` tmpfs and `/dev/pts`
+`devpts` mounts permit device nodes. Sysfs mounts and bind aliases of sysfs
+are recursively read-only. Requested `dev` or `rw` options cannot undo these
+restrictions, and existing `nosuid`, `noexec` and read-only flags are preserved.
+This requires Linux `mount_setattr` support (5.12 or later); unsupported kernels
+fail container setup rather than silently using weaker protection.
+
 Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
 restore legacy handling without adding capabilities or devices. Kubernetes
 privileged mode does not imply an exemption. Anyone allowed to set the

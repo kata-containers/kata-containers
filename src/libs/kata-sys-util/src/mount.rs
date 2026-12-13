@@ -69,7 +69,7 @@ const PROC_TYPE_INDEX: usize = 2;
 const PROC_OPTIONS_INDEX: usize = 3;
 
 // /proc/mounts uses the fstab(5) field escaping convention; see getmntent(3).
-fn unescape_mount_field(field: &str) -> String {
+pub fn unescape_mount_field(field: &str) -> String {
     let mut unescaped = String::with_capacity(field.len());
     let mut chars = field.chars();
 
