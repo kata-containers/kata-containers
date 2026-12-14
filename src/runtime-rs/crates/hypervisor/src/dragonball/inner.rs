@@ -280,6 +280,15 @@ impl DragonballInner {
 
     fn set_vm_base_config(&mut self) -> Result<()> {
         let serial_path = [&self.run_dir, "console.sock"].join("/");
+        let boot_vcpu_count = self.config.cpu_info.default_vcpus.ceil() as u32;
+        let boot_vcpu_count = u8::try_from(boot_vcpu_count)
+            .map_err(|_| anyhow!("vCPU count {boot_vcpu_count} cannot be represented as u8"))?;
+        let max_vcpu_count = u8::try_from(self.config.cpu_info.default_maxvcpus).map_err(|_| {
+            anyhow!(
+                "max vCPU count {} cannot be represented as u8",
+                self.config.cpu_info.default_maxvcpus
+            )
+        })?;
         let (mem_type, mem_file_path) = if self.config.memory_info.enable_hugepages {
             match self.config.memory_info.hugepage_type {
                 HugePageType::THP => (String::from(HUGE_SHMEM), String::from("")),
@@ -291,8 +300,8 @@ impl DragonballInner {
         let vm_config = VmConfigInfo {
             serial_path: Some(serial_path),
             mem_size_mib: self.config.memory_info.default_memory as usize,
-            vcpu_count: self.config.cpu_info.default_vcpus.ceil() as u8,
-            max_vcpu_count: self.config.cpu_info.default_maxvcpus as u8,
+            vcpu_count: boot_vcpu_count,
+            max_vcpu_count,
             mem_type,
             mem_file_path,
             pci_hotplug_enabled: true,
@@ -488,8 +497,10 @@ impl DragonballInner {
             "check_resize_vcpus passed, passing new_vcpus = {:?} to vmm", new_vcpus
         );
 
+        let vcpu_count = u8::try_from(new_vcpus)
+            .map_err(|_| anyhow!("resize vCPU count {new_vcpus} cannot be represented as u8"))?;
         let cpu_resize_info = VcpuResizeInfo {
-            vcpu_count: Some(new_vcpus as u8),
+            vcpu_count: Some(vcpu_count),
         };
         self.vmm_instance
             .resize_vcpu(
