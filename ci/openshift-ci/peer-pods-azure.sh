@@ -181,26 +181,18 @@ fi
 
 # Get latest PP image
 #
-# We use the latest *released* podvm image and run it as a confidential VM
-# (DISABLECVM="false"). All published CoCo image definitions advertise
-# "SecurityType=ConfidentialVmSupported", which can only boot as a CVM - CAA
-# always requests TrustedLaunch for non-CVMs, so the released images can not be
-# used with DISABLECVM="true" (Azure rejects them with a BadRequest). The nightly
-# gallery is no longer updated, therefore we default to the maintained release
-# line and simply pick its newest version.
+# Use the newest published Ubuntu podvm image.
 #
-# You can list the (no longer updated) CI images by:
-#     az sig image-version list-community --location "eastus" --public-gallery-name "cocopodvm-d0e4f35f-5530-4b9c-8596-112487cdea85" --gallery-image-definition "podvm_image0" --output table
-# or the release images by:
-#     az sig image-version list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --gallery-image-definition "peerpod-podvm-fedora" --output table
-# or the release debug images by:
-#     az sig image-version list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --gallery-image-definition "peerpod-podvm-fedora-debug" --output table
+# You can list the Ubuntu release images by:
+#     az sig image-version list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --gallery-image-definition "peerpod-podvm" --output table
+# or the Ubuntu debug images by:
+#     az sig image-version list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --gallery-image-definition "peerpod-podvm-debug" --output table
 #
 # Note there are other flavours of the released images, you can list them by:
 #     az sig image-definition list-community --location "eastus" --public-gallery-name "cococommunity-42d8482d-92cd-415b-b332-7648bd978eff" --output table
 if [[ -z "${PP_IMAGE_ID}" ]]; then
 	PP_GALLERY="cococommunity-42d8482d-92cd-415b-b332-7648bd978eff"
-	PP_IMAGE_DEF="peerpod-podvm-fedora"
+	PP_IMAGE_DEF="peerpod-podvm"
 	PP_IMAGE_VER=$(az sig image-version list-community \
 	  --location "${PP_REGION}" \
 	  --public-gallery-name "${PP_GALLERY}" \
