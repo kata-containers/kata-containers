@@ -4,7 +4,7 @@
 
 Confidential Container Operations (`cc-op`) provides authenticated and encrypted support for the `exec` and `cp` operations in Confidential Containers (CoCo) environments. It establishes an end-to-end cryptographic channel between the workload owner and the `kata-agent` inside the confidential guest VM, preventing the host OS, container runtime, and Kubernetes control plane from observing or tampering with operational traffic.
 
-For the full design, see the [cc-op Design Document](../design/ccop.md).
+For the full design, see the [cc-op Design Document](./ccop.md).
 
 ---
 
@@ -13,8 +13,8 @@ For the full design, see the [cc-op Design Document](../design/ccop.md).
 Before enabling cc-op you will need:
 
 - A Kubernetes cluster with Confidential Containers support (AMD SEV, Intel TDX, or compatible TEE).
-- A `kata-agent` image built with the `cc-op` functionality. The feature can be enabled when building the `rootfs` by running the [rootfs.sh](../../tools/osbuilder/rootfs-builder/rootfs.sh) script  with`CC_OP=yes`, see the [Developer Guide](../Developer-Guide.md).
-- [A Trustee / Key Broker Service (KBS)](https://github.com/salmanyam/trustee/blob/2b011e9ba0e2bf50533be66e6e58aa77071558d4/kbs/docs/plugins/credgen.md) that can attest the guest and provision key material.
+- A `kata-agent` image built with the `cc-op` functionality. The feature can be enabled when building the `rootfs` by running the [rootfs.sh](../../../tools/osbuilder/rootfs-builder/rootfs.sh) script  with`CC_OP=yes`, see the [Developer Guide](../../Developer-Guide.md).
+- [A Trustee / Key Broker Service (KBS)](https://github.com/confidential-containers/trustee/pull/585) with `credgen` plugin support that can attest the guest and provision key material.
 
 - The `ccop` client tool, released in a separate [repository](https://github.com/IBM/ccop).
 - `openssl` available on the workload owner's workstation.
@@ -48,7 +48,7 @@ subjectKeyIdentifier = hash
 
 ### Generate the key pair and self-signed certificate
 
-```
+```bash
 # Generate the EC private key
 $ openssl ecparam -name prime256v1 -genkey -noout -out key.priv
 
@@ -71,14 +71,14 @@ Keep `key.priv` secret. `cert.crt` is the public artifact embedded in the initda
 
 Before building the initdata, export the KBS URL and the path to the KBS admin bearer token. These are used in the shell commands that follow.
 
-```
+```bash
 $ export KBS_URL=<KBS_SERVER_URL>          # e.g. http://1.2.3.4:8080
 $ export KBS_ADMIN_TOKEN=/path/to/admin-token
 ```
 
 Also set the pod name and namespace used in the pod configuration deployed in Step 3 (this example uses `ccop-demo` and `default`):
 
-```
+```bash
 $ export PODNAME=ccop-demo
 $ export NAMESPACE=default
 ```
@@ -94,12 +94,12 @@ The initdata is delivered to the guest VM at boot. It contains:
 - `aa.toml` and `cdh.toml` — Attestation Agent and Confidential Data Hub configuration, pointing at `KBS_URL`.
 - `name` and `ns` — the pod's name and namespace.
 
-> [!NOTE]
-> The initdata must specify the pod's `name` and `ns` (namespace). The credential generator plugin (`credgen`) uses them to verify that a credential request comes from the pod that owns them. They must match the pod's `metadata.name` and namespace.
+!!! note
+    The initdata must specify the pod's `name` and `ns` (namespace). The credential generator plugin (`credgen`) uses them to verify that a credential request comes from the pod that owns them. They must match the pod's `metadata.name` and namespace.
 
 Read the certificate into a shell variable, then create `initdata.toml`:
 
-```
+```bash
 $ CERTDATA=$(cat cert.crt)
 
 $ tee initdata.toml <<EOF
@@ -116,7 +116,7 @@ default CopyFileRequest := true
 default CreateContainerRequest := true
 default CreateSandboxRequest := true
 default DestroySandboxRequest := true
-default ExecProcessRequest := true 
+default ExecProcessRequest := true
 default GetMetricsRequest := true
 default GetOOMEventRequest := true
 default GuestDetailsRequest := true
@@ -172,7 +172,7 @@ EOF
 
 Compress and base64-encode the initdata, then embed it in the pod annotation `io.katacontainers.config.hypervisor.cc_init_data`:
 
-```
+```bash
 $ INITDATA=$(cat initdata.toml | gzip | base64 -w0)
 
 $ tee pod.yaml <<EOF
@@ -195,23 +195,27 @@ spec:
 EOF
 ```
 
+!!! note
+    Before any workload VM is started, the Key Broker Service (KBS) must be configured to allow the `credgen` plugin (which supports the `cc-op` feature) through its resource policy so that the pod's `name` and `ns` can be attested and used for credential generation. See the [CredGen Plugin PR](https://github.com/confidential-containers/trustee/pull/585) for details.
+
 ---
 
 ## Step 4 — Deploy the Workload
 
-```
+```bash
 $ kubectl apply -f pod.yaml
 ```
 
 Wait for the pod to reach the `Running` state:
 
-```
+```bash
 $ kubectl wait pod/ccop-demo --for=condition=Ready --timeout=120s
 ```
 
 At startup, the `kata-agent` reads `ccop.toml` from the initdata, parses the owner's certificate, and stores the public verifying key. From this point on, any `ExecProcess` request must carry a valid HPKE-encrypted payload signed with the owner's private key.
 
-> **Note:** pod creation fails if the guest VM cannot retrieve its credential from Trustee at boot. This also happens if the `name`/`ns` in the initdata don't match the pod's actual name and namespace. Confirm the pod reaches `Running` before proceeding.
+!!! note
+    Pod creation fails if the guest VM cannot retrieve its credential from Trustee at boot. This also happens if the `name`/`ns` in the initdata don't match the pod's actual name and namespace. Confirm the pod reaches `Running` before proceeding.
 
 ---
 
@@ -221,13 +225,14 @@ At boot, the guest VM retrieves the agent's **private key** from Trustee (via th
 
 Fetch the agent's public key certificate and save it to `./receiver.crt`:
 
-```
+```bash
 $ ccop fetch --url "${KBS_URL}" --admin-token-file "${KBS_ADMIN_TOKEN}" \
     --namespace "${NAMESPACE}" --pod "${PODNAME}" \
     secret_name=ccop_p256 secret_type=cert kind=self_signed_ca algorithm=ec_p256 --out ./receiver.crt
 ```
 
-> **Note:** This step must be completed before running any `ccop exec` or `ccop cp` command. The certificate in `./receiver.crt` is the agent's public key and is distinct from `cert.crt` (the workload owner's certificate embedded in the initdata).
+!!! note
+    This step must be completed before running any `ccop exec` or `ccop cp` command. The certificate in `./receiver.crt` is the agent's public key and is distinct from `cert.crt` (the workload owner's certificate embedded in the initdata).
 
 ---
 
@@ -235,13 +240,13 @@ $ ccop fetch --url "${KBS_URL}" --admin-token-file "${KBS_ADMIN_TOKEN}" \
 
 ### Non-interactive exec
 
-```
+```bash
 $ ccop exec ccop-demo --privkey ./key.priv --pubkeycert ./receiver.crt -- ls /
 ```
 
 ### Interactive shell
 
-```
+```bash
 $ ccop exec ccop-demo -it --privkey ./key.priv --pubkeycert ./receiver.crt -- /bin/sh
 ```
 
@@ -255,7 +260,7 @@ Once you have verified the basic workflow above, you can set up a persistent con
 
 ### Create the configuration directory
 
-```
+```bash
 $ ccop config -c
 ```
 
@@ -274,29 +279,29 @@ UserPrivateKey    = "/path/to/key.priv"
 
 Run `ccop config` once for the pod. It extracts the KBS URL from the running pod's initdata, retrieves the public key certificate from KBS, and stores it in `~/.ccop/cache/`:
 
-```
+```bash
 $ ccop config ccop-demo --admin-token-file "${KBS_ADMIN_TOKEN}"
 ```
 
 With both the key paths and the certificate cached, all key flags can be omitted:
 
-```
+```bash
 $ ccop exec ccop-demo -- ls /
 ```
 
-```
+```bash
 $ ccop exec ccop-demo -it -- /bin/sh
 ```
 
 ### Inspect cc-op status across all running pods
 
-```
+```bash
 $ ccop config -l
 ```
 
 ### Check a specific pod's cc-op status
 
-```
+```bash
 $ ccop config -l ccop-demo
 ```
 
@@ -308,7 +313,7 @@ $ ccop config -l ccop-demo
 
 When cc-op is enabled, the `ExecProcessRequest` policy must allow the payload (see Step 3), so the policy does not block a direct `kubectl exec`. The agent rejects it because it carries no HPKE-encrypted payload, with an error similar to:
 
-```
+```text
 error: … rpc error: … missing arguments: --payload
 ```
 

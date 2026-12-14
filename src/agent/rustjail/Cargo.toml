@@ -62,4 +62,4 @@ test-utils.workspace = true
 
 [features]
 seccomp = ["libseccomp"]
-cc-op = ["kata-agent-cc-op"]
+cc-op = ["kata-agent-cc-op", "kata-agent-cc-op/cc-op"]

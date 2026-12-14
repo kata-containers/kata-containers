@@ -23,6 +23,7 @@ nav:
       - Local Builds & Deployment: how-to/how-to-build-and-deploy-local-artifacts.md
       - virtio-fs with Kata: how-to/how-to-use-virtio-fs-with-kata.md
       - Rootless VMM: how-to/how-to-run-rootless-vmm.md
+      - Confidential Operations (cc-op): design/proposals/how-to-use-ccop.md
     - Contributing:
       - Documentation: doc-contributing.md
   - Releases:
@@ -32,4 +33,5 @@ nav:
     - "4.1.0": releases/4.1.0.md
   - Misc:
     - Architecture: design/architecture_4.0/architecture.md
+    - Confidential Operations (cc-op) Design: design/proposals/ccop.md
     - Config Migration (runtime to runtime-rs): migrating-config-go-runtime-to-runtime-rs.md

@@ -94,7 +94,7 @@ To support the CoCo threat model, `exec` and `cp` interfaces must:
 | `exec` / `cp` | Authentication, Confidentiality, Integrity | Owner public/private key pair | Agent public/private key pair | Yes (stdin/stdout/stderr) | Authenticated encryption; replay resistant on IO Streams and on exec payloads |
 
 ### Operational Diagram
-```
+```text
 ┌──────────────────────────────────────────────────────────────────┐
 │  User workstation                                                │
 │  ┌─────────────────┐   ┌──────────────────────────────────────┐  │
@@ -132,7 +132,7 @@ Workload owner ── cc-op client ──▶ generates payload ──▶ kubectl
 
 ### Deployment Diagram
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Kubernetes Control Plane                                                │
 │  API-Server ── Scheduler ── Controller ── etcd                          │
@@ -173,7 +173,7 @@ Workload owner ── cc-op client ──▶ generates payload ──▶ kubectl
 
 ### High-Level Flow
 
-```
+```text
 User                          kata-agent               Trustee/KBS
  │                                 │                        │
  │  1. Obtain agent's public key   │                        │
@@ -210,7 +210,7 @@ The pod `name` and `ns` that the agent uses to request credentials come from CRI
 - **Enforcement point:** `credgen` derives the VM's identity from the attested initdata. The `name` and `ns` in the query string are only checked against that identity, and the credentials are released only if they match. If the host alters the annotations to name another pod, the request is refused, the agent does not receive its credentials, and sandbox creation fails.
 - **No retrieval of another pod's key:** `credgen` never returns a stored private key. Each `GET /credentials` request generates fresh material, returns the private part only to the attested caller, and keeps only the public part. A VM can therefore receive credentials only under its own attested identity.
 - **Exec payloads are bound to the VM through the receiver key:** the exec payload does not carry the pod name or namespace. The HPKE envelope is encrypted to the public key of `ccop_p256`, which is unique to this VM instance (see [Agent Receiver Key](#agent-receiver-key)). An envelope made for another pod, or for an earlier incarnation of the same pod, was encrypted to a different key and cannot be decrypted by this agent. The key is per pod and not per container, so the container name in the payload is still checked against the container being exec'd.
-- **Precondition:** `credgen` trusts the `name` and `ns` in the initdata that the attestation token carries. The KBS resource policy must therefore pin the initdata (including `auth_cert`) to the expected reference value. Otherwise a host could boot its own VM with the victim's `name` and `ns` and a different `auth_cert`, and be issued credentials under that identity.
+- **Precondition:** `credgen` trusts the `name` and `ns` in the initdata that the attestation token carries. The KBS resource policy must be configured to allow the `credgen` plugin for attested guests, allowing `name` and `ns` to be attested (see [Trustee PR #585: CredGen Plugin](https://github.com/confidential-containers/trustee/pull/585)).
 
 ### Agent Policy Interaction
 

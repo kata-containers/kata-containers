@@ -7,8 +7,8 @@ use async_trait::async_trait;
 #[cfg(feature = "agent-policy")]
 use kata_agent_policy::policy::PolicyCopyFileRequest;
 use pathrs::flags::OpenFlags;
-use rustjail::{pipestream::PipeStream, process::StreamType};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf};
+use rustjail::process::StreamType;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 
@@ -980,14 +980,21 @@ impl AgentService {
 
             let data = req.data.as_slice();
 
+            // Lock the per-process writer before decrypting so that decryption
+            // and pipe writing are serialized together for this process across
+            // concurrent WriteStdin requests, ensuring writes match the verified
+            // record sequence.
+            let mut w = writer.lock().await;
+
             #[cfg(feature = "cc-op")]
             if is_ccop_set() {
                 // Decrypt the data (process_input) while holding the sandbox lock,
-                // then drop the lock before writing.  Holding the lock across
-                // write_all() would block the signal handler (which also needs the
-                // sandbox lock) if the container's stdin pipe buffer is full,
-                // causing WaitProcess to never return and the pod to hang on
-                // deletion.
+                // then drop the sandbox lock before writing to the pipe. Holding the
+                // sandbox lock across write_all() would block the signal handler
+                // (which also needs the sandbox lock) if the container's stdin pipe
+                // buffer is full, causing WaitProcess to never return and the pod
+                // to hang on deletion. Holding writer.lock() serializes input for
+                // this process without blocking other processes or signal handling.
                 //
                 // Attach/logs mode does not support en/decryption in this release;
                 // for it the result is None and the plain write below is used.
@@ -1012,15 +1019,15 @@ impl AgentService {
                 };
 
                 match processed {
-                    Some(decrypted) => writer.lock().await.write_all(&decrypted).await?,
-                    None => writer.lock().await.write_all(data).await?,
+                    Some(decrypted) => w.write_all(&decrypted).await?,
+                    None => w.write_all(data).await?,
                 }
             } else {
-                writer.lock().await.write_all(data).await?;
+                w.write_all(data).await?;
             }
 
             #[cfg(not(feature = "cc-op"))]
-            writer.lock().await.write_all(data).await?;
+            w.write_all(data).await?;
         }
 
         Ok(resp)
@@ -1040,11 +1047,16 @@ impl AgentService {
         #[allow(unused_assignments)]
         // initialised as default; overwritten inside the sandbox lock below
         let mut attach_logs_mode = false;
+        #[cfg(feature = "cc-op")]
+        let stream_processor;
+        let is_tty;
         let reader = {
             let mut sandbox = self.sandbox.lock().await;
             let p = sandbox
                 .find_container_process(cid.as_str(), eid.as_str())
                 .map_err(sandbox_err_to_ttrpc)?;
+
+            is_tty = p.term_master.is_some();
 
             #[cfg(feature = "cc-op")]
             {
@@ -1078,6 +1090,8 @@ impl AgentService {
                 } else {
                     req.len as usize
                 };
+
+                stream_processor = p.stream_processor.clone();
             }
 
             #[cfg(not(feature = "cc-op"))]
@@ -1087,7 +1101,7 @@ impl AgentService {
 
             term_exit_notifier = p.term_exit_notifier.clone();
 
-            if p.term_master.is_some() {
+            if is_tty {
                 p.get_reader(StreamType::TermMaster)
             } else if stdout {
                 if p.parent_stdout.is_some() {
@@ -1101,8 +1115,13 @@ impl AgentService {
         };
         let reader = reader.ok_or_else(|| anyhow!("cannot get stream reader"))?;
 
-        // Create one in-flight read future and reuse it in both branches.
-        let read_fut = read_stream(&reader, adjusted_len);
+        // Lock the stream reader across the read and encryption so that read chunks
+        // are encrypted in the exact order they are read from the pipe, without
+        // needing to re-acquire the global sandbox lock.
+        let mut r = reader.lock().await;
+        let mut content = vec![0u8; adjusted_len];
+
+        let read_fut = r.read(&mut content);
         tokio::pin!(read_fut);
 
         // Cancellation and polling model: Rust async is polled, not preempted.
@@ -1131,7 +1150,11 @@ impl AgentService {
             // https://docs.rs/tokio/latest/src/tokio/macros/select.rs.html#67
             biased;
 
-            v = &mut read_fut => v?,
+            res = &mut read_fut => {
+                let len = res?;
+                content.resize(len, 0);
+                content
+            }
 
             _ = term_exit_notifier.notified() => {
                 // Drain-after-exit rationale:
@@ -1149,7 +1172,11 @@ impl AgentService {
                 // Attempt to drain remaining buffered output after process exit
                 // Try reading with timeout
                 match timeout(deadline, &mut read_fut).await {
-                    Ok(v) => v?, // got data or EOF (empty)
+                    Ok(res) => {
+                        let len = res?;
+                        content.resize(len, 0);
+                        content
+                    }
                     _ => {
                         warn!(sl(), "exit-drain timeout, return EOF"; "container-id" => cid, "exec-id" => eid);
                         Vec::new() // Return empty as EOF
@@ -1165,14 +1192,9 @@ impl AgentService {
             // process_output() would encrypt zero bytes into a non-empty
             // ciphertext, which the shim would treat as real data and loop
             // forever calling ReadStdout/ReadStderr without ever seeing EOF.
-            let mut sandbox = self.sandbox.lock().await;
-            let p = sandbox
-                .find_container_process(cid.as_str(), eid.as_str())
-                .map_err(sandbox_err_to_ttrpc)?;
-
-            if let Some(proc) = &p.stream_processor {
+            if let Some(proc) = &stream_processor {
                 let mut guard = proc.lock().await;
-                if stdout {
+                if is_tty || stdout {
                     guard.process_output(&data)?
                 } else {
                     guard.process_error(&data)?
@@ -1183,6 +1205,8 @@ impl AgentService {
         } else {
             data
         };
+
+        drop(r);
 
         let mut resp = ReadStreamResponse::new();
         resp.set_data(data);
@@ -2393,16 +2417,6 @@ fn ccop_adjusted_read_len(req_len: usize) -> Result<usize> {
     }
 
     Ok(len)
-}
-
-async fn read_stream(reader: &Mutex<ReadHalf<PipeStream>>, l: usize) -> Result<Vec<u8>> {
-    let mut content = vec![0u8; l];
-
-    let mut reader = reader.lock().await;
-    let len = reader.read(&mut content).await?;
-    content.resize(len, 0);
-
-    Ok(content)
 }
 
 pub async fn start(
