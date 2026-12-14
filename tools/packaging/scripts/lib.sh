@@ -67,16 +67,17 @@ get_repo_hash() {
 	popd >>/dev/null || return
 }
 
+# Convert an architecture name as reported by `uname -m` to the name used
+# by golang (GOARCH). Defaults to the host architecture when no argument
+# is given.
 arch_to_golang()
 {
-	local -r arch="$1"
+	local -r arch="${1:-$(uname -m)}"
 
 	case "${arch}" in
-		aarch64) echo "arm64";;
-		ppc64le) echo "${arch}";;
-		riscv64) echo "${arch}";;
+		aarch64|arm64) echo "arm64";;
 		x86_64) echo "amd64";;
-		s390x) echo "s390x";;
+		ppc64le|riscv64|s390x) echo "${arch}";;
 		*) die "unsupported architecture: ${arch}";;
 	esac
 }

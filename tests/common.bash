@@ -1475,18 +1475,9 @@ function install_docker() {
 	sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 }
 
-# Convert architecture to the name used by golang
+# Convert the host architecture to the name used by golang
 function arch_to_golang() {
-	local -r arch="$(uname -m)"
-
-	case "${arch}" in
-		aarch64|arm64) echo "arm64";;
-		ppc64le) echo "${arch}";;
-		riscv64) echo "${arch}";;
-		x86_64) echo "amd64";;
-		s390x) echo "s390x";;
-		*) die "unsupported architecture: ${arch}";;
-	esac
+	"${repo_root_dir}/tests/kata-arch.sh" -g
 }
 
 # Convert architecture to the name used by rust

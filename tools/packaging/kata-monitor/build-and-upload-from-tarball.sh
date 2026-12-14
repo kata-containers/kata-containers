@@ -16,13 +16,10 @@ image_ref="${1:?image ref is required (e.g. quay.io/org/repo:tag)}"
 source_tarball="${2:?path to kata-static.tar.zst is required}"
 push_image="${3:-true}"
 
-case "$(uname -m)" in
-	x86_64) platform_arch="amd64" ;;
-	aarch64) platform_arch="arm64" ;;
-	s390x) platform_arch="s390x" ;;
-	ppc64le) platform_arch="ppc64le" ;;
-	*) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
+# shellcheck source=tools/packaging/scripts/lib.sh
+source "${repo_root_dir}/tools/packaging/scripts/lib.sh"
+
+platform_arch="$(arch_to_golang)"
 
 tmpdir="$(mktemp -d)"
 cleanup() {
