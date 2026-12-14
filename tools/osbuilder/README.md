@@ -254,14 +254,6 @@ Run its filesystem checks on Linux with e2fsprogs, fdisk and jq installed:
 bash tools/osbuilder/image-builder/tests/substrate.sh
 ```
 
-## Testing
-
-```
-$ make test
-```
-
-For further details, see [the tests documentation](tests/README.md).
-
 ## Platform-Distro Compatibility Matrix
 
 The following table illustrates what target architecture is supported for each
