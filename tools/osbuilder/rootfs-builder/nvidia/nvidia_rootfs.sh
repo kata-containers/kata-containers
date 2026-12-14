@@ -701,6 +701,35 @@ readonly nvidia_gpu_extension_lib_globs=(
 	'libnvidia-nscq.so*'
 )
 
+# The packaged Fabric Manager and subnet manager configuration files name
+# their other files under /usr/share/nvidia. That directory is empty in the
+# base image: the guest only sees the files below the extension mount. A
+# daemon that misses one exits and NVRC then powers the VM off, so a path
+# that would still miss fails the build here.
+nvidia_gpu_extension_point_configs_at_mount() {
+	local extension="${1:?extension root required}"
+	local share="usr/share/nvidia"
+	local mount="/run/kata-extensions/gpu"
+	# A path may sit inside a quoted value, so quotes end it like white space.
+	local stop="[:space:]\"'"
+	local cfg path
+
+	for cfg in "${extension}/${share}/nvswitch/fabricmanager.cfg" \
+		   "${extension}/${share}"/nvlsm/*.conf; do
+		[[ -f "${cfg}" ]] || continue
+
+		sed -i -E "s#(^|[${stop}=])/${share}(/|[${stop}]|\$)#\1${mount}/${share}\2#g" "${cfg}"
+
+		while read -r path; do
+			[[ -e "${extension}${path#"${mount}"}" ]] \
+				|| die "nvidia: ${cfg#"${extension}"} names ${path}, which the gpu extension does not ship"
+		# A file that names nothing under the mount is fine. rootfs.sh's ERR
+		# trap prints to stdout, so a failing grep here would feed its
+		# message to the loop as a path.
+		done < <(grep -v '^[[:space:]]*#' "${cfg}" | grep -oE "${mount}/[^${stop}]*" || true)
+	done
+}
+
 # Assemble the GPU extension directly from the package-installed Ubuntu rootfs.
 # This deliberately reuses the capability selection from f4b0e1a88c instead of
 # first building a chiseled monolith and then selecting its files with globs.
@@ -808,13 +837,7 @@ assemble_nvidia_gpu_extension() {
 	mkdir -p "${extension}/etc"
 	ldconfig -r "${extension}" 2>/dev/null || true
 
-	# The topology files are only available under the GPU extension mount.
-	# Point Fabric Manager there so it can find them.
-	local fm_cfg="${extension}/usr/share/nvidia/nvswitch/fabricmanager.cfg"
-	if [[ -f "${fm_cfg}" ]]; then
-		sed -i 's|^TOPOLOGY_FILE_PATH=.*|TOPOLOGY_FILE_PATH=/run/kata-extensions/gpu/usr/share/nvidia/nvswitch|' \
-			"${fm_cfg}"
-	fi
+	nvidia_gpu_extension_point_configs_at_mount "${extension}"
 
 	# GPU firmware (GSP, ...); NVRC binds this onto /lib/firmware/nvidia.
 	[[ -d "${source}/lib/firmware/nvidia" ]] \
