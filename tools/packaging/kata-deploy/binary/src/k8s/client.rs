@@ -13,12 +13,16 @@ use kube::{
 };
 use log::info;
 use serde_json::json;
+use std::time::Duration;
 
 /// A concurrent taint update is a lost race, not a broken node.
 const TAINT_PATCH_ATTEMPTS: u32 = 3;
 
 /// Same for labels another install rewrote while we were deciding what to write.
 const LABEL_PATCH_ATTEMPTS: u32 = 5;
+
+/// How long to wait for the apiserver to send data before giving up.
+const READ_TIMEOUT: Duration = Duration::from_secs(295);
 
 /// A rejected precondition, as opposed to a request that failed on its merits.
 /// The apiserver answers a failing JSON Patch `test` with 422, and a genuine write
@@ -41,9 +45,13 @@ pub struct K8sClient {
 
 impl K8sClient {
     pub async fn new(node_name: &str) -> Result<Self> {
-        let client = Client::try_default()
+        let mut config = kube::Config::infer()
             .await
-            .context("Failed to create Kubernetes client")?;
+            .context("Failed to infer Kubernetes client config")?;
+        // kube 4 defaults to no read timeout, so a stalled apiserver connection
+        // would hang install/cleanup forever. Keep the 295s that kube 2 used.
+        config.read_timeout = Some(READ_TIMEOUT);
+        let client = Client::try_from(config).context("Failed to create Kubernetes client")?;
         // Node is a cluster-scoped resource
         let node_api: Api<Node> = Api::all(client.clone());
 

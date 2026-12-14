@@ -48,3 +48,6 @@ service = { workspace = true }
 [dev-dependencies]
 serial_test = "0.10.0"
 tempfile = { workspace = true }
+
+[features]
+default = ["service/default"]

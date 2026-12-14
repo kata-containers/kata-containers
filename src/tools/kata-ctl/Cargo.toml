@@ -35,7 +35,7 @@ kata-types.workspace = true
 libc.workspace = true
 serial_test.workspace = true
 shim-interface.workspace = true
-virt_container.workspace = true
+virt_container = { features = ["default"], workspace = true }
 vmm-sys-util.workspace = true
 
 # Note: this crate sets the slog 'max_*' features which allows the log level

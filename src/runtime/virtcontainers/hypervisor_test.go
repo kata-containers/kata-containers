@@ -8,12 +8,23 @@ package virtcontainers
 import (
 	"fmt"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 	"github.com/stretchr/testify/assert"
 )
+
+func assertX86KernelParams(t *testing.T, cmdline, msg string) {
+	t.Helper()
+	params := strings.Fields(cmdline)
+	assert.NotContains(t, params, "noreplace-smp", msg)
+	for _, option := range []string{"no_timer_check", "noreplace-smp=1"} {
+		assert.Equalf(t, runtime.GOARCH == "amd64", slices.Contains(params, option), "%s: %s", msg, option)
+	}
+}
 
 func TestGetKernelRootParams(t *testing.T) {
 	assert := assert.New(t)

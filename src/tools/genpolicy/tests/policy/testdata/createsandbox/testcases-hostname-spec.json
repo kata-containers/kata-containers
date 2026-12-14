@@ -1,0 +1,28 @@
+{
+  "cases": [
+    {
+      "description": "pod name is rejected when the pod spec sets a hostname",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy"
+        }
+      ]
+    },
+    {
+      "description": "hostname from the pod spec",
+      "base": "create-sandbox",
+      "allowed": true,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "web"
+        }
+      ]
+    }
+  ]
+}

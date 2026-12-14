@@ -109,6 +109,27 @@ type QMPEvent struct {
 	Timestamp time.Time
 }
 
+// QMPError is the error QEMU returned for a failed QMP command.
+type QMPError struct {
+	// Class is the QAPI error class, such as "GenericError" or
+	// "DeviceNotFound".
+	Class string
+
+	// Desc is the human-readable description.
+	Desc string
+}
+
+func (e *QMPError) Error() string {
+	return e.Desc
+}
+
+// IsDeviceNotFound reports whether err is QEMU's DeviceNotFound error, which
+// commands such as device_del return for an ID that names no device.
+func IsDeviceNotFound(err error) bool {
+	var qmpErr *QMPError
+	return errors.As(err, &qmpErr) && qmpErr.Class == "DeviceNotFound"
+}
+
 type qmpResult struct {
 	response interface{}
 	err      error
@@ -346,6 +367,8 @@ func (q *QMP) finaliseCommandWithResponse(cmdEl *list.Element, cmdQueue *list.Li
 	default:
 		if succeeded {
 			cmd.res <- qmpResult{response: response}
+		} else if qmpErr, ok := response.(*QMPError); ok {
+			cmd.res <- qmpResult{err: fmt.Errorf("QMP command failed: %w", qmpErr)}
 		} else {
 			cmd.res <- qmpResult{err: fmt.Errorf("QMP command failed: %v", response)}
 		}
@@ -359,21 +382,21 @@ func (q *QMP) finaliseCommand(cmdEl *list.Element, cmdQueue *list.List, succeede
 	q.finaliseCommandWithResponse(cmdEl, cmdQueue, succeeded, nil)
 }
 
-func (q *QMP) errorDesc(errorData interface{}) (string, error) {
+func (q *QMP) qmpError(errorData interface{}) (*QMPError, error) {
 	// convert error to json
 	data, err := json.Marshal(errorData)
 	if err != nil {
-		return "", fmt.Errorf("unable to extract error information: %v", err)
+		return nil, fmt.Errorf("unable to extract error information: %v", err)
 	}
 
 	// see: https://github.com/qemu/qemu/blob/stable-2.12/qapi/qmp-dispatch.c#L125
 	var qmpErr map[string]string
 	// convert json to qmpError
 	if err = json.Unmarshal(data, &qmpErr); err != nil {
-		return "", fmt.Errorf("unable to convert json to qmpError: %v", err)
+		return nil, fmt.Errorf("unable to convert json to qmpError: %v", err)
 	}
 
-	return qmpErr["desc"], nil
+	return &QMPError{Class: qmpErr["class"], Desc: qmpErr["desc"]}, nil
 }
 
 func (q *QMP) processQMPInput(line []byte, cmdQueue *list.List) {
@@ -405,11 +428,11 @@ func (q *QMP) processQMPInput(line []byte, cmdQueue *list.List) {
 	cmd := cmdEl.Value.(*qmpCommand)
 	if failed || cmd.filter == nil {
 		if errData != nil {
-			desc, err := q.errorDesc(errData)
+			qmpErr, err := q.qmpError(errData)
 			if err != nil {
 				q.cfg.Logger.Infof("Get error description failed: %v", err)
 			} else {
-				response = desc
+				response = qmpErr
 			}
 		}
 		q.finaliseCommandWithResponse(cmdEl, cmdQueue, succeeded, response)

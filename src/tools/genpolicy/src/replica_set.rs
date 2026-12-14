@@ -53,8 +53,7 @@ impl yaml::K8sResource for ReplicaSet {
 
     fn get_sandbox_name(&self) -> Option<String> {
         // https://github.com/kubernetes/kubernetes/blob/b35c5c0a301d326fdfa353943fca077778544ac6/pkg/controller/controller_utils.go#L541
-        let suffix = yaml::GENERATE_NAME_SUFFIX_REGEX;
-        yaml::name_regex_from_meta(&self.metadata).map(|prefix| format!("{prefix}-{suffix}"))
+        yaml::owned_pod_name_regex(&self.metadata, &[])
     }
 
     fn get_namespace(&self) -> Option<String> {
@@ -88,6 +87,10 @@ impl yaml::K8sResource for ReplicaSet {
 
     fn get_containers(&self) -> &Vec<pod::Container> {
         &self.spec.template.spec.containers
+    }
+
+    fn get_pod_spec(&self) -> &pod::PodSpec {
+        &self.spec.template.spec
     }
 
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {

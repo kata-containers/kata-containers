@@ -1686,10 +1686,19 @@ CreateSandboxRequest := {"ops": [add_sandbox_to_state], "allowed": true} if {
     print("CreateSandboxRequest: i_pidns =", i_pidns)
     i_pidns == false
     allow_sandbox_storages(input.storages)
+    allow_sandbox_hostname(input.hostname)
 
     state := get_state()
     not state["sandbox_created"]
     add_sandbox_to_state := state_allows("sandbox_created", true)
+}
+
+# The agent uses it for the sandbox UTS namespace and, in case the Sandbox API
+# is used, for populating the /etc/hostname bind mount of every container.
+allow_sandbox_hostname(i_hostname) if {
+    p_hostname := policy_data.sandbox.hostname
+    print("allow_sandbox_hostname: p_hostname =", p_hostname, "i_hostname =", i_hostname)
+    regex.match(p_hostname, i_hostname)
 }
 
 allow_exec(p_container, i_process) if {

@@ -3,23 +3,12 @@
     "create-sandbox": {
       "kind": "CreateSandboxRequest",
       "request": {
-        "sandbox_pidns": false
+        "sandbox_pidns": false,
+        "hostname": "dummy"
       }
     }
   },
   "cases": [
-    {
-      "description": "no pidns",
-      "base": "create-sandbox",
-      "allowed": true,
-      "patch": []
-    },
-    {
-      "description": "reject a second sandbox because it would violate the policy state",
-      "base": "create-sandbox",
-      "allowed": false,
-      "patch": []
-    },
     {
       "description": "pidns",
       "base": "create-sandbox",
@@ -59,6 +48,78 @@
           "value": "/attacker/controlled/path"
         }
       ]
+    },
+    {
+      "description": "empty hostname",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": ""
+        }
+      ]
+    },
+    {
+      "description": "hostname with a newline",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy\nevil"
+        }
+      ]
+    },
+    {
+      "description": "hostname with invalid characters",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy_1"
+        }
+      ]
+    },
+    {
+      "description": "hostname longer than 64 characters",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "description": "hostname of another pod",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "other"
+        }
+      ]
+    },
+    {
+      "description": "hostname of the pod",
+      "base": "create-sandbox",
+      "allowed": true,
+      "patch": []
+    },
+    {
+      "description": "reject a second sandbox because it would violate the policy state",
+      "base": "create-sandbox",
+      "allowed": false,
+      "patch": []
     }
   ]
 }

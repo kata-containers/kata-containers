@@ -231,7 +231,7 @@ externals:
     # "oci://ghcr.io/nvidia/nvrc/nvrc-pr" and version to its head sha
     # (published by adding the "publish-nvrc-from-pr" label there). The
     # check-nvrc-is-released static check blocks merging that.
-    version: "v0.1.7"
+    version: "v0.1.9"
     url: "https://github.com/NVIDIA/nvrc/releases/download/"
 
   nvidia:
@@ -360,6 +360,11 @@ externals:
     url: "https://github.com/hadolint/hadolint"
     version: "2.15.1"
 
+  shellcheck:
+    description: "the shell script linter used by shellcheck-required"
+    url: "https://github.com/koalaman/shellcheck"
+    version: "v0.12.0"
+
   libseccomp:
     description: "High level interface to Linux seccomp filter"
     url: "https://github.com/seccomp/libseccomp"
@@ -439,16 +444,16 @@ externals:
   virtiofsd:
     description: "vhost-user virtio-fs device backend written in Rust"
     url: "https://gitlab.com/virtio-fs/virtiofsd"
-    version: "v1.14.0"
+    version: "v1.15.0"
     toolchain: "1.85.1"
     meta:
-      # From https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.14.0,
-      # this is the link labelled virtiofsd-v1.14.0.zip
+      # From https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.15.0,
+      # this is the link labelled virtiofsd-v1.15.0.zip
       #
       # yamllint disable-line rule:line-length
-      binary: "https://gitlab.com/-/project/21523468/uploads/f505704014ae7a816e515f2a05a93d8b/virtiofsd-v1.14.0.zip"
+      binary: "https://gitlab.com/-/project/21523468/uploads/6b2e3aa5a9eca867555753993fcaf407/virtiofsd-v1.15.0.zip"
       # yamllint disable-line rule:line-length
-      binary_sha256: "2e4fe9571f492b00baa34bc4e708e950039c5da05b830b31a8d179cb6ac8978e"
+      binary_sha256: "e31a0a22e811d30a24d528b7082f1b46ca2564cec1c4980d7c85306c717744c7"
 
 languages:
   description: |
@@ -459,12 +464,12 @@ languages:
     description: "Google's 'go' language"
     notes: "'version' is the default minimum version used by this project."
     # When updating this, also update in go.mod files.
-    version: "1.26.11"
+    version: "1.26.12"
     meta:
       description: |
         'newest-version' is the latest version known to work when
         building Kata
-      newest-version: "1.26.11"
+      newest-version: "1.26.12"
 
   rust:
     description: "Rust language"

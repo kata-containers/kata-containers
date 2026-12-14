@@ -6,9 +6,8 @@
 
 use super::vmm_instance::VmmInstance;
 use crate::{
-    device::DeviceType, firecracker::sl, hypervisor_persist::HypervisorState,
-    kernel_param::KernelParams, MemoryConfig, VmmState, DEV_HUGEPAGES, HUGETLBFS, HUGE_SHMEM,
-    HYPERVISOR_DRAGONBALL, SHMEM,
+    device::DeviceType, hypervisor_persist::HypervisorState, kernel_param::KernelParams,
+    MemoryConfig, VmmState, DEV_HUGEPAGES, HUGETLBFS, HUGE_SHMEM, HYPERVISOR_DRAGONBALL, SHMEM,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -140,7 +139,10 @@ impl DragonballInner {
             f_reporting: true,
         };
         if let Err(e) = self.vmm_instance.insert_balloon_device(balloon_config) {
-            error!(sl(), "failed to insert f_reporting balloon device: {:?}", e);
+            error!(
+                sl!(),
+                "failed to insert f_reporting balloon device: {:?}", e
+            );
         }
     }
 

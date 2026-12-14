@@ -5,7 +5,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Checks that runtime-rs exports traces: runs a Kata container with tracing
-# enabled and waits for its spans to reach a local Jaeger.
+# enabled, waits for its spans to reach a local Jaeger, then removes it and
+# waits for the root span.
 #
 
 # KATA_HYPERVISOR and KATA_CONFIG_PATH are set by common.bash and enabling_hypervisor.
@@ -71,6 +72,16 @@ function wait_for_traces() {
 	info "Traces received from ${service}"
 }
 
+# The root span is only exported once the shim has torn the sandbox down.
+function wait_for_root_span() {
+	local service="$1"
+
+	info "Waiting for the root span of ${service}"
+	waitForProcess 30 1 "curl -s '${jaeger_api}/operations?service=${service}' | grep -q '\"root-span\"'" ||
+		die "No root span received from ${service}"
+	info "Root span received from ${service}"
+}
+
 function cleanup() {
 	sudo nerdctl rm -f "${container_name}" "${jaeger_name}" &> /dev/null || true
 	if [[ -n "${dropin}" ]]; then
@@ -91,6 +102,10 @@ function run() {
 
 	# runtime-rs reports each sandbox as service "kata-sb-<first 8 chars of its ID>".
 	wait_for_traces "kata-sb-${cid:0:8}"
+
+	info "Removing the container"
+	sudo nerdctl rm -f "${container_name}"
+	wait_for_root_span "kata-sb-${cid:0:8}"
 }
 
 function main() {

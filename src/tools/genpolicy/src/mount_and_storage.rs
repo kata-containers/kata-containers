@@ -51,8 +51,18 @@ pub fn get_policy_mounts(
             if mount.source.is_empty() && mount.type_.eq("bind") {
                 if let Some(file_name) = Path::new(&mount.destination).file_name() {
                     if let Some(file_name) = file_name.to_str() {
-                        mount.source = format!("$(sfprefix){file_name}$");
+                        mount.source = format!("$(sfprefix){}$", regex::escape(file_name));
                     }
+                }
+            }
+
+            if !is_pause_container
+                && settings.cluster_config.runtime_api == policy::RuntimeApi::Sandbox
+            {
+                if let Some(guest_source) =
+                    settings.sandbox_api_mount_sources.get(&mount.destination)
+                {
+                    mount.source = guest_source.clone();
                 }
             }
 

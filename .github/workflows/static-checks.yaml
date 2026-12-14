@@ -55,6 +55,60 @@ jobs:
     with:
       instance: ubuntu-24.04
 
+  runtime-rs-backend:
+    name: runtime-rs-backend (${{ matrix.backend }})
+    needs: skipper
+    if: ${{ needs.skipper.outputs.skip_static != 'yes' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        backend:
+          - cloud-hypervisor
+          - dragonball
+          - firecracker
+          - openvmm
+          - qemu
+          - remote
+    env:
+      BACKEND: ${{ matrix.backend }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang lld libssl-dev pkg-config protobuf-compiler
+      - name: Install yq
+        run: ./ci/install_yq.sh
+        env:
+          INSTALL_IN_GOPATH: false
+      - name: Install Rust
+        run: |
+          ./tests/install_rust.sh
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+      - name: Generate runtime configuration sources
+        run: make -C src/runtime-rs LIBC=gnu static-checks-build
+      - name: Build the selected backend
+        run: |
+          cargo build --locked -p runtime-rs --bin containerd-shim-kata-v2 \
+            --no-default-features --features "${BACKEND}"
+      - name: Test the selected backend
+        run: |
+          cargo test --locked -p virt_container --lib \
+            --no-default-features --features "${BACKEND}"
+          cargo test --locked -p runtimes --lib \
+            --no-default-features --features "virt,${BACKEND}"
+
   build-checks-depending-on-kvm:
     name: build-checks-depending-on-kvm
     runs-on: ubuntu-24.04

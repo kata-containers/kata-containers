@@ -355,7 +355,7 @@ get_kernel_frag_path() {
 
 	# Did we request any entries that did not make it?
 	local missing
-	if echo "${results}" | grep -v -q "${not_in_string}"; then missing=0; else missing=$?; fi
+	if grep -v -q "${not_in_string}" <<< "${results}"; then missing=0; else missing=$?; fi
 	if [[ "${missing}" -ne 0 ]]; then
 		info "Some CONFIG elements failed to make the final .config:"
 		info "${results}"
@@ -365,7 +365,7 @@ get_kernel_frag_path() {
 
 	# Did we define something as two different values?
 	local redefined
-	if echo "${results}" | grep -v -q "${redefined_string}"; then redefined=0; else redefined=$?; fi
+	if grep -v -q "${redefined_string}" <<< "${results}"; then redefined=0; else redefined=$?; fi
 	if [[ "${redefined}" -ne 0 ]]; then
 		info "Some CONFIG elements are redefined in fragments:"
 		info "${results}"
@@ -376,7 +376,7 @@ get_kernel_frag_path() {
 	# Did we define something twice? Nominally this may not be an error, and it
 	# might be convenient to allow it, but for now, let's pick up on them.
 	local redundant
-	if echo "${results}" | grep -v -q "${redundant_string}"; then redundant=0; else redundant=$?; fi
+	if grep -v -q "${redundant_string}" <<< "${results}"; then redundant=0; else redundant=$?; fi
 	if [[ "${redundant}" -ne 0 ]]; then
 		info "Some CONFIG elements are redundant in fragments:"
 		info "${results}"

@@ -25,6 +25,9 @@ kata-types = { workspace = true }
 logging = { workspace = true }
 protocols = { features = ["async"], workspace = true }
 
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
+
 [features]
 default = []
 

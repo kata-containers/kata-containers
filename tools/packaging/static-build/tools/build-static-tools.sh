@@ -21,11 +21,11 @@ verify_static_binary() {
 
 	[[ -f "${binary}" ]] || die "Binary not found: ${binary}"
 
-	if readelf -l "${binary}" | grep -qE 'INTERP|program interpreter'; then
+	if grep -qE 'INTERP|program interpreter' < <(readelf -l "${binary}"); then
 		die "${binary} has an ELF interpreter (dynamically linked)"
 	fi
 
-	if readelf -d "${binary}" 2>/dev/null | grep -q '(NEEDED)'; then
+	if grep -q '(NEEDED)' < <(readelf -d "${binary}" 2>/dev/null); then
 		die "${binary} has shared-library dependencies"
 	fi
 }

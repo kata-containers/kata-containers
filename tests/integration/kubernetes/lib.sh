@@ -49,7 +49,7 @@ retry_kubectl_apply() {
         echo "${func_name}: Attempt ${attempt}/${retries}"
         echo "${output}"
 
-        if echo "${output}" | grep -iq "timed out"; then
+        if grep -iq "timed out" <<< "${output}"; then
             if [[ "${attempt}" -ge "${retries}" ]]; then
                 echo "${func_name}: Max ${retries} retries reached. Failed due to timeout."
                 return 1
@@ -60,7 +60,7 @@ retry_kubectl_apply() {
             continue
         fi
 
-        if echo "${output}" | grep -iq "error"; then
+        if grep -iq "error" <<< "${output}"; then
             echo "${func_name}: Error detected in kubectl output. Aborting."
             return 1
         fi
@@ -195,20 +195,24 @@ get_pod_sandbox_id() {
 	local pod_name="$1"
 	local node
 	local namespace
+	local crictl
 	local runtime_endpoint
 
 	node="$(kubectl get pod "${pod_name}" -o jsonpath='{.spec.nodeName}')"
 	[[ -n "${node}" ]] || die "No node found for pod ${pod_name}"
 	namespace="$(kubectl get pod "${pod_name}" -o jsonpath='{.metadata.namespace}')" || return 1
 	[[ -n "${namespace}" ]] || die "No namespace found for pod ${pod_name}"
-	exec_host "${node}" "command -v crictl >/dev/null" || \
-		die "crictl is required on Kubernetes node ${node}"
+	# k3s carries crictl in its own binary, which is all a node has when k3s
+	# was installed without its symlinks.
+	crictl="$(exec_host "${node}" "if command -v crictl >/dev/null; then echo crictl; \
+		elif command -v k3s >/dev/null; then echo 'k3s crictl'; fi")"
+	[[ -n "${crictl}" ]] || die "crictl is required on Kubernetes node ${node}"
 
 	# A pod of the same name in another namespace must not be picked up, and
 	# crictl takes both filters as unanchored regular expressions.
 	runtime_endpoint="$(get_cri_runtime_endpoint)"
 	exec_host "${node}" \
-		"crictl --runtime-endpoint ${runtime_endpoint} \
+		"${crictl} --runtime-endpoint ${runtime_endpoint} \
 		pods --name \"^${pod_name}\$\" --namespace \"^${namespace}\$\" --state ready -q | head -1"
 }
 

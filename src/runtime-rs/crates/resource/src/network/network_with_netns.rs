@@ -18,7 +18,6 @@ use async_trait::async_trait;
 use futures::stream::TryStreamExt;
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
 use kata_sys_util::netns;
-use netns_rs::get_from_path;
 use scopeguard::defer;
 use tokio::sync::{Mutex, RwLock};
 
@@ -99,8 +98,6 @@ struct NetworkCleanup {
     /// attached with their records gone.
     removal_started: bool,
     detached: HashSet<usize>,
-    netns_unmounted: bool,
-    path_removed: bool,
 }
 
 impl NetworkWithNetns {
@@ -314,21 +311,6 @@ impl Network for NetworkWithNetns {
             ));
         }
 
-        // Only delete the network namespace if kata created it.
-        // If the CNI created the netns, it will be cleaned up by the CNI.
-        if !inner.network_created {
-            return Ok(());
-        }
-        if !cleanup.netns_unmounted {
-            let netns = get_from_path(inner.netns_path.clone())?;
-            netns.remove()?;
-            cleanup.netns_unmounted = true;
-        }
-        if !cleanup.path_removed {
-            hypervisor::utils::remove_dir_all_if_exists(&inner.netns_path)
-                .context("failed to remove netns path")?;
-            cleanup.path_removed = true;
-        }
         Ok(())
     }
 

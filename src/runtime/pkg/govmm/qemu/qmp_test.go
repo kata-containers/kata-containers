@@ -1755,12 +1755,15 @@ func TestErrorDesc(t *testing.T) {
 	q := startQMPLoop(buf, cfg, connectedCh, disconnectedCh)
 	checkVersion(t, connectedCh)
 
-	desc, err := q.errorDesc(errData)
+	qmpErr, err := q.qmpError(errData)
 	if err != nil {
 		t.Fatalf("Unexpected error '%v'", err)
 	}
-	if desc != errDesc {
-		t.Fatalf("expected '%v'\n got '%v'", errDesc, desc)
+	if qmpErr.Desc != errDesc {
+		t.Fatalf("expected '%v'\n got '%v'", errDesc, qmpErr.Desc)
+	}
+	if qmpErr.Class != "GenericError" {
+		t.Fatalf("expected class 'GenericError'\n got '%v'", qmpErr.Class)
 	}
 
 	q.Shutdown()
@@ -1822,6 +1825,51 @@ func TestExecCommandFailedWithInnerError(t *testing.T) {
 
 	q.Shutdown()
 	<-disconnectedCh
+}
+
+// Checks that a failed command keeps QEMU's error class, so callers can
+// recognise DeviceNotFound.
+func TestExecCommandFailedKeepsErrorClass(t *testing.T) {
+	for _, tc := range []struct {
+		class          string
+		deviceNotFound bool
+	}{
+		{"DeviceNotFound", true},
+		{"GenericError", false},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			errDesc := "Device 'virtio-drive-0' not found"
+			errData := map[string]string{
+				"class": tc.class,
+				"desc":  errDesc,
+			}
+
+			connectedCh := make(chan *QMPVersion)
+			disconnectedCh := make(chan struct{})
+			buf := newQMPTestCommandBuffer(t)
+			buf.AddCommand("device_del", nil, "error", errData)
+			cfg := QMPConfig{Logger: qmpTestLogger{}}
+			q := startQMPLoop(buf, cfg, connectedCh, disconnectedCh)
+			checkVersion(t, connectedCh)
+
+			err := q.ExecuteDeviceDel(context.Background(), "virtio-drive-0")
+			if err == nil {
+				t.Fatalf("expected error but got nil")
+			}
+
+			expectedString := "QMP command failed: " + errDesc
+			if err.Error() != expectedString {
+				t.Fatalf("expected '%v' but got '%v'", expectedString, err)
+			}
+
+			if IsDeviceNotFound(err) != tc.deviceNotFound {
+				t.Fatalf("expected IsDeviceNotFound to be %v for %v", tc.deviceNotFound, err)
+			}
+
+			q.Shutdown()
+			<-disconnectedCh
+		})
+	}
 }
 
 // Checks NVDIMM device add

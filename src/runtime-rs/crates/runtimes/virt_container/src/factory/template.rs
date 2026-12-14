@@ -25,7 +25,7 @@ use crate::factory::{
 const TEMPLATE_WAIT_FOR_AGENT: Duration = Duration::from_secs(2);
 
 /// Preallocated size (in MB) for saving the device state snapshot of the template VM.
-const TEMPLATE_DEVICE_STATE_SIZE_MB: u32 = 8;
+const TEMPLATE_DEVICE_STATE_SIZE_MB: u64 = 8;
 const MIB: u64 = 1024 * 1024;
 
 /// Cloud Hypervisor already writes its own `config.json` here.
@@ -143,7 +143,7 @@ impl Template {
         // - Supporting QEMU's shared memory clone model
         let opts = format!(
             "size={}M",
-            self.config.hypervisor_config.memory_info.default_memory
+            u64::from(self.config.hypervisor_config.memory_info.default_memory)
                 + TEMPLATE_DEVICE_STATE_SIZE_MB
         );
         mount(

@@ -23,7 +23,7 @@ fn new_ttrpc_ctx(timeout: i64) -> ttrpc_ctx::Context {
 
 #[async_trait]
 impl AgentManager for KataAgent {
-    #[instrument]
+    #[instrument(name = "agent.start", skip_all)]
     async fn start(&self, address: &str) -> Result<()> {
         info!(sl!(), "begin to connect agent {:?}", address);
         self.set_socket_address(address)
@@ -79,18 +79,25 @@ macro_rules! impl_agent {
     ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*) => {
         #[async_trait]
         impl Agent for KataAgent {
-            #[instrument(skip(req))]
             $(async fn $name(&self, req: $req) -> Result<$resp> {
-                let r = req.into();
-                let (client, mut timeout, _) = self.get_agent_client().await.context("get client")?;
+                let result = async {
+                    let r = req.into();
+                    let (client, mut timeout, _) = self.get_agent_client().await.context("get client")?;
 
-                // update new timeout
-                if let Some(v) = $new_timeout {
-                    timeout = v;
+                    // update new timeout
+                    if let Some(v) = $new_timeout {
+                        timeout = v;
+                    }
+
+                    let resp = client.$name(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &r).await?;
+                    Ok(resp.into())
+                };
+                // Background callers such as shim-mgmt have no trace to join.
+                if tracing::Span::current().is_none() {
+                    return result.await;
                 }
-
-                let resp = client.$name(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &r).await?;
-                Ok(resp.into())
+                let span = tracing::info_span!(concat!("agent.", stringify!($name)));
+                tracing::Instrument::instrument(result, span).await
             })*
         }
     };
@@ -135,3 +142,68 @@ impl_agent!(
     set_policy | crate::SetPolicyRequest | crate::Empty | None,
     get_diagnostic_data | crate::GetDiagnosticDataRequest | crate::GetDiagnosticDataResponse | None
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::{span, Instrument, Subscriber};
+    use tracing_subscriber::{
+        layer::{Context, SubscriberExt},
+        registry::LookupSpan,
+        Layer, Registry,
+    };
+
+    // Name, number of fields and parent name of each new span.
+    type SpanInfo = (&'static str, usize, Option<&'static str>);
+
+    #[derive(Clone, Default)]
+    struct NewSpans(Arc<Mutex<Vec<SpanInfo>>>);
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for NewSpans {
+        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+            let parent = ctx.span(id).unwrap().parent().map(|parent| parent.name());
+            let meta = attrs.metadata();
+            self.0
+                .lock()
+                .unwrap()
+                .push((meta.name(), meta.fields().len(), parent));
+        }
+    }
+
+    #[test]
+    fn agent_calls_get_named_spans_only_inside_a_trace() {
+        let spans = NewSpans::default();
+        let dispatch = tracing::Dispatch::new(Registry::default().with(spans.clone()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Without a guest every call fails at once, after its span is made.
+        let agent = KataAgent::new(AgentConfig::default());
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            runtime.block_on(async {
+                let _ = agent.get_metrics(Default::default()).await;
+                assert!(spans.0.lock().unwrap().is_empty());
+
+                async {
+                    let _ = agent.start("").await;
+                    let _ = agent.create_container(Default::default()).await;
+                    let _ = agent.get_diagnostic_data(Default::default()).await;
+                }
+                .instrument(tracing::info_span!("request"))
+                .await;
+            })
+        });
+
+        assert_eq!(
+            *spans.0.lock().unwrap(),
+            vec![
+                ("request", 0, None),
+                ("agent.start", 0, Some("request")),
+                ("agent.create_container", 0, Some("request")),
+                ("agent.get_diagnostic_data", 0, Some("request")),
+            ]
+        );
+    }
+}

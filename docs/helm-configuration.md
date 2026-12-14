@@ -342,7 +342,8 @@ k8sDistribution: k8s   # k8s | k3s | rke2 | k0s | microk8s
 
 Any other value means the default location, `/etc/containerd/` — so `kubeadm` and
 `vanilla` are as good as `k8s`. Set `containerd.configDir` instead if your
-containerd matches none of the presets.
+containerd matches none of the presets or keeps its configuration in a
+non-standard directory.
 
 !!! warning "A wrong value stops the install before changing the node"
 

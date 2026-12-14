@@ -552,6 +552,8 @@ func TestClhCreateVM(t *testing.T) {
 
 		assert.Equal(d.wantNested, clh.vmconfig.Cpus.GetNested(), msg)
 
+		assertX86KernelParams(t, clh.vmconfig.Payload.GetCmdline(), msg)
+
 		if d.configMatch {
 			assert.Exactly(d.config, clh.config, msg)
 		}

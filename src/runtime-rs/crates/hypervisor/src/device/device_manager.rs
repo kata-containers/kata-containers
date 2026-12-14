@@ -801,10 +801,7 @@ mod tests {
         assert!(manager.read().await.devices.contains_key("shared"));
     }
 
-    #[cfg(all(
-        feature = "cloud-hypervisor",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(has_cloud_hypervisor)]
     #[tokio::test]
     async fn test_network_queue_pairs() {
         use crate::{ch::CloudHypervisor, Hypervisor};

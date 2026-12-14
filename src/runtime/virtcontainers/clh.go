@@ -307,9 +307,7 @@ type cloudHypervisor struct {
 }
 
 var clhKernelParams = []Param{
-	{"panic", "1"},         // upon kernel panic wait 1 second before reboot
-	{"no_timer_check", ""}, // do not Check broken timer IRQ resources
-	{"noreplace-smp", ""},  // do not replace SMP instructions
+	{"panic", "1"}, // upon kernel panic wait 1 second before reboot
 }
 
 var clhDebugKernelParams = []Param{
@@ -485,6 +483,9 @@ func getNonUserDefinedKernelParams(rootfstype string, disableNvdimm bool, dax bo
 		return []Param{}, err
 	}
 	params = append(params, clhKernelParams...)
+	if runtime.GOARCH == "amd64" {
+		params = append(params, x86NoTimerCheck, x86NoReplaceSMP)
+	}
 
 	if iommu {
 		params = append(params, Param{"iommu", "pt"})

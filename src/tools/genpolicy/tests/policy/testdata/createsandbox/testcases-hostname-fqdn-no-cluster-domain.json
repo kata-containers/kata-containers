@@ -1,0 +1,16 @@
+{
+  "cases": [
+    {
+      "description": "FQDN of a kubelet without a cluster domain",
+      "base": "create-sandbox",
+      "allowed": true,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/hostname",
+          "value": "dummy.db.default.svc."
+        }
+      ]
+    }
+  ]
+}

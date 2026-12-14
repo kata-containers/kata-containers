@@ -82,6 +82,15 @@ pub struct PodSpec {
     hostname: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
+    hostnameOverride: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subdomain: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setHostnameAsFQDN: Option<bool>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hostNetwork: Option<bool>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -692,6 +701,92 @@ struct TopologySpreadConstraint {
     nodeTaintsPolicy: Option<String>,
 }
 
+// Same truncation as kubelet's truncatePodHostnameIfNeeded().
+fn truncate_pod_hostname(hostname: &str) -> &str {
+    const HOSTNAME_MAX_LEN: usize = 63;
+    match hostname.get(..HOSTNAME_MAX_LEN) {
+        Some(truncated) if hostname.len() > HOSTNAME_MAX_LEN => {
+            truncated.trim_end_matches(['-', '.'])
+        }
+        _ => hostname,
+    }
+}
+
+const DNS_LABEL_REGEX: &str = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
+
+/// The pod name as a regex, the way kubelet turns it into a host name.
+pub fn pod_name_hostname(name: &str) -> String {
+    regex::escape(truncate_pod_hostname(name))
+}
+
+impl PodSpec {
+    /// Anchored regex of the host name kubelet sends for this pod in the CRI
+    /// sandbox config, which the runtime forwards in CreateSandboxRequest.
+    /// `pod_name` is an unanchored regex of the pod name, and `any_name` the
+    /// syntax accepted for the parts a manifest does not tell.
+    pub fn sandbox_hostname(
+        &self,
+        pod_name: Option<String>,
+        namespace: Option<&str>,
+        any_name: &str,
+    ) -> String {
+        // Either may have alternatives of its own, which must stay inside
+        // the anchors added here.
+        let any_name = format!("(?:{any_name})");
+
+        // Kubelet sends no hostname for a host network pod, and the runtime
+        // may send the one of the node. The rest of the policy is generated
+        // for such pods, so this does not get in their way either.
+        if self.hostNetwork == Some(true) {
+            return format!("^{any_name}?$");
+        }
+
+        if let Some(hostname) = &self.hostnameOverride {
+            return format!("^{}$", pod_name_hostname(hostname));
+        }
+
+        let hostname = self
+            .hostname
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(pod_name_hostname)
+            .or(pod_name.map(|name| format!("(?:{name})")))
+            .unwrap_or_else(|| any_name.clone());
+
+        match self.subdomain.as_deref().filter(|s| !s.is_empty()) {
+            Some(subdomain) if self.setHostnameAsFQDN == Some(true) => {
+                // <hostname>.<subdomain>.<namespace>.svc.<cluster domain>,
+                // where kubelet appends nothing when it has no cluster domain.
+                let namespace = namespace
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(|| DNS_LABEL_REGEX.to_string(), regex::escape);
+                format!(
+                    "^{hostname}\\.{}\\.{namespace}\\.svc\\.{any_name}?$",
+                    regex::escape(subdomain)
+                )
+            }
+            _ => format!("^{hostname}$"),
+        }
+    }
+
+    /// The StatefulSet controller sets the hostname of its pods to their
+    /// name and the subdomain to its service, whatever the template has.
+    pub fn stateful_set_pod(&self, service_name: &str) -> PodSpec {
+        let mut spec = self.clone();
+        spec.hostname = None;
+        spec.subdomain = Some(service_name.to_string());
+        spec
+    }
+
+    /// The Job controller sets the hostname of the pods of an Indexed Job,
+    /// whatever the template has.
+    pub fn indexed_job_pod(&self) -> PodSpec {
+        let mut spec = self.clone();
+        spec.hostname = None;
+        spec
+    }
+}
+
 impl Container {
     pub async fn init(&mut self, config: &Config) {
         // Load container image properties from the registry.
@@ -1058,6 +1153,21 @@ impl yaml::K8sResource for Pod {
 
     fn get_containers(&self) -> &Vec<Container> {
         &self.spec.containers
+    }
+
+    fn get_pod_spec(&self) -> &PodSpec {
+        &self.spec
+    }
+
+    // The name of a Pod is known exactly, unlike the names a controller
+    // generates, so it can be truncated the way kubelet does.
+    fn get_sandbox_hostname(&self, any_name: &str) -> String {
+        let pod_name = match &self.metadata.name {
+            Some(name) => Some(pod_name_hostname(name)),
+            None => yaml::name_regex_from_meta(&self.metadata),
+        };
+        self.spec
+            .sandbox_hostname(pod_name, self.get_namespace().as_deref(), any_name)
     }
 
     fn get_annotations(&self) -> &Option<BTreeMap<String, String>> {
@@ -1537,5 +1647,114 @@ mod tests {
 
         assert!(emitted.contains("port: 8080"), "{emitted}");
         assert!(!emitted.contains("\"8080\""), "{emitted}");
+    }
+
+    fn sandbox_hostname(spec: serde_json::Value, pod_name: Option<&str>) -> String {
+        let mut spec = spec;
+        spec["containers"] = serde_json::json!([]);
+        serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .sandbox_hostname(pod_name.map(str::to_string), None, "[a-z]+")
+    }
+
+    #[test]
+    fn sandbox_hostname_defaults_to_the_pod_name() {
+        let hostname = sandbox_hostname(serde_json::json!({}), Some("web-[0-9]+"));
+        assert_eq!(hostname, "^(?:web-[0-9]+)$");
+
+        let hostname = sandbox_hostname(serde_json::json!({}), None);
+        assert_eq!(hostname, "^(?:[a-z]+)$");
+    }
+
+    #[test]
+    fn sandbox_hostname_uses_the_truncated_spec_hostname() {
+        let hostname = sandbox_hostname(serde_json::json!({"hostname": "web.0"}), Some("pod"));
+        assert_eq!(hostname, "^web\\.0$");
+
+        let long = format!("{}-{}", "a".repeat(62), "b".repeat(10));
+        let hostname = sandbox_hostname(serde_json::json!({ "hostname": long }), Some("pod"));
+        assert_eq!(hostname, format!("^{}$", "a".repeat(62)));
+    }
+
+    #[test]
+    fn sandbox_hostname_override_wins() {
+        let hostname = sandbox_hostname(
+            serde_json::json!({
+                "hostname": "web",
+                "hostnameOverride": "override",
+                "subdomain": "svc",
+                "setHostnameAsFQDN": true
+            }),
+            Some("pod"),
+        );
+        assert_eq!(hostname, "^override$");
+    }
+
+    #[test]
+    fn sandbox_hostname_with_host_network_is_not_the_pod_name() {
+        let hostname = sandbox_hostname(
+            serde_json::json!({"hostNetwork": true, "hostname": "web"}),
+            Some("pod"),
+        );
+        assert_eq!(hostname, "^(?:[a-z]+)?$");
+    }
+
+    #[test]
+    fn sandbox_hostname_fqdn_needs_a_subdomain() {
+        let hostname = sandbox_hostname(
+            serde_json::json!({"subdomain": "svc", "setHostnameAsFQDN": true}),
+            Some("pod"),
+        );
+        assert_eq!(
+            hostname,
+            "^(?:pod)\\.svc\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.svc\\.(?:[a-z]+)?$"
+        );
+
+        for spec in [
+            serde_json::json!({ "setHostnameAsFQDN": true }),
+            serde_json::json!({ "subdomain": "svc" }),
+        ] {
+            assert_eq!(sandbox_hostname(spec, Some("pod")), "^(?:pod)$");
+        }
+    }
+
+    #[test]
+    fn sandbox_hostname_fqdn_names_the_namespace() {
+        let mut spec = serde_json::json!({
+            "hostname": "web",
+            "subdomain": "db",
+            "setHostnameAsFQDN": true
+        });
+        spec["containers"] = serde_json::json!([]);
+        let hostname = serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .sandbox_hostname(Some("pod".to_string()), Some("prod"), "[a-z]+");
+        assert_eq!(hostname, "^web\\.db\\.prod\\.svc\\.(?:[a-z]+)?$");
+    }
+
+    #[test]
+    fn sandbox_hostname_of_an_indexed_job_pod_ignores_the_template() {
+        let mut spec = serde_json::json!({"hostname": "web"});
+        spec["containers"] = serde_json::json!([]);
+        let hostname = serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .indexed_job_pod()
+            .sandbox_hostname(Some("worker-[0-9]+".to_string()), None, "[a-z]+");
+        assert_eq!(hostname, "^(?:worker-[0-9]+)$");
+    }
+
+    #[test]
+    fn sandbox_hostname_of_a_stateful_set_pod_ignores_the_template() {
+        let mut spec = serde_json::json!({
+            "hostname": "web",
+            "subdomain": "ignored",
+            "setHostnameAsFQDN": true
+        });
+        spec["containers"] = serde_json::json!([]);
+        let hostname = serde_json::from_value::<PodSpec>(spec)
+            .unwrap()
+            .stateful_set_pod("svc")
+            .sandbox_hostname(Some("db-[0-9]+".to_string()), Some("prod"), "[a-z]+");
+        assert_eq!(hostname, "^(?:db-[0-9]+)\\.svc\\.prod\\.svc\\.(?:[a-z]+)?$");
     }
 }

@@ -158,6 +158,18 @@ build_with_container() {
 		fi
 	fi
 
+	# Check, with the tools of the container, that a measured erofs image
+	# verifies against its root hash file, before building one.
+	# The builder arguments are passed separately, so that the command text
+	# holds no file names.
+	local -a build_args=("/osbuilder/${script_name}" -o "/image/${image_name}" /rootfs)
+	# shellcheck disable=SC2016
+	local build_command='bash "$@"'
+	if [[ "${MEASURED_ROOTFS}" == "yes" && "${fs_type}" == "erofs" ]]; then
+		# shellcheck disable=SC2016
+		build_command='bash /osbuilder/tests/measured_erofs.sh && bash "$@"'
+	fi
+
 	#Make sure we use a compatible runtime to build rootfs
 	# In case Clear Containers Runtime is installed we dont want to hit issue:
 	#https://github.com/clearcontainers/runtime/issues/828
@@ -190,7 +202,7 @@ build_with_container() {
 		   ${selinuxfs} \
 		   ${shared_files} \
 		   "${container_image_name}" \
-		   bash "/osbuilder/${script_name}" -o "/image/${image_name}" /rootfs
+		   bash -c "${build_command}" bash "${build_args[@]}"
 }
 
 check_rootfs() {
@@ -215,7 +227,7 @@ check_rootfs() {
 		"no")
 			# Check if we have alternative init systems installed
 			# For now check if we have NVRC
-			if readlink "${rootfs}/sbin/init" | grep -q "NVRC"; then
+			if grep -q "NVRC" < <(readlink "${rootfs}/sbin/init"); then
 				OK "init is NVRC"
 				return 0
 			fi
@@ -376,7 +388,7 @@ format_loop() {
 			# DAX and reflink cannot be used together!
 			# Explicitly disable reflink, if it fails then reflink
 			# is not supported and '-m reflink=0' is not needed.
-			if mkfs.xfs -m reflink=0 -q -f -b size="${block_size}" "${device}p1" 2>&1 | grep -q "unknown option"; then
+			if grep -q "unknown option" < <(mkfs.xfs -m reflink=0 -q -f -b size="${block_size}" "${device}p1" 2>&1); then
 				mkfs.xfs -q -f -b size="${block_size}" "${device}p1"
 			fi
       return 0
@@ -730,7 +742,9 @@ create_erofs_rootfs_image() {
 	OK "rootfs copied"
 
 	local -r fsimage="$(mktemp)"
-	mkfs.erofs -zlz4hc -Enoinline_data "${fsimage}" "${mount_dir}"
+	# mkfs.erofs defaults to the host page size, 16K on a 64K-page host; the
+	# 4K-page guest kernel rejects anything above its own page size.
+	mkfs.erofs -b "${block_size}" -zlz4hc -Enoinline_data "${fsimage}" "${mount_dir}"
 	local -r img_size="$(stat -c"%s" "${fsimage}")"
 	local img_size_mb="$(((("${img_size}" + 1048576) / 1048576) + 1 + "${rootfs_start}"))"
 
@@ -752,14 +766,40 @@ create_erofs_rootfs_image() {
 	erofs_img_size_mb="${img_size_mb}"
 }
 
+# Give the DAX header image the partitions of the image, moved past the DAX
+# header, since the image follows the header in the final image. Recomputing
+# them for the larger final image instead could move the partition boundaries,
+# away from where the dm-verity hash tree and the root hash expect them.
+# $1: image path
+# $2: DAX header image path
+# $3: parted file system type of the partitions
+copy_partitions_after_dax_header() {
+	local -r image="$1"
+	local -r header_image="$2"
+	local -r fs_type="$3"
+	local -r shift_sectors=$((dax_header_sz * 1024 * 1024 / 512))
+	local -a params=()
+	local number start end flags
+
+	# parted -m prints lines like "1:2048s:200703s:198656s:ext4::boot;".
+	while IFS=: read -r number start end _ _ _ flags; do
+		[[ "${number}" =~ ^[0-9]+$ ]] || continue
+		params+=(mkpart primary "${fs_type}"
+			"$((${start%s} + shift_sectors))s" "$((${end%s} + shift_sectors))s")
+		[[ "${flags}" == *boot* ]] && params+=(set "${number}" boot on)
+	done < <(parted -s -m "${image}" unit s print)
+
+	(( ${#params[@]} > 0 )) || die "No partitions in ${image}"
+
+	parted -s -a none "${header_image}" -- mklabel msdos "${params[@]}"
+}
+
 set_dax_header() {
 	local image="$1"
 	local img_size="$2"
 	local fs_type="$3"
 	local nsdax_bin="$4"
 
-	# rootfs start + DAX header size
-	local rootfs_offset=$((rootfs_start + dax_header_sz))
 	local header_image="${image}.header"
 	local dax_image="${image}.dax"
 	rm -f "${dax_image}" "${header_image}"
@@ -770,7 +810,9 @@ set_dax_header() {
 	if [[ "${fs_type}" == "erofs" ]]; then
 		parted_fs_type="ext4"
 	fi
-	create_disk "${header_image}" "${img_size}" "${parted_fs_type}" "${rootfs_offset}"
+	info "Creating raw disk with size ${img_size}M"
+	qemu-img create -q -f raw "${header_image}" "${img_size}M"
+	copy_partitions_after_dax_header "${image}" "${header_image}" "${parted_fs_type}"
 
 	dax_header_bytes=$((dax_header_sz * 1024 * 1024))
 	dax_alignment_bytes=$((dax_alignment * 1024 * 1024))

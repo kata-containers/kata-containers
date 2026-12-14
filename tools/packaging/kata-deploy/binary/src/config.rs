@@ -22,28 +22,42 @@ pub const K3S_RKE2_CONTAINERD_V2_TMPL: &str = "/etc/containerd/config.toml.tmpl"
 /// snapshotter field, and the base name for the data directory and socket path on the host.
 pub const NYDUS_FOR_KATA_TEE: &str = "nydus-for-kata-tee";
 
+/// The conf.d import as a host path: the imports in config.toml are host paths, not
+/// the /etc/containerd mount this pod sees. Only plain containerd gets here, where the
+/// k8sDistribution cross-check leaves /etc/containerd unless containerd.configDir is set.
+fn host_conf_d_import(containerd_config_dir: Option<&str>) -> String {
+    let dir = containerd_config_dir.unwrap_or("/etc/containerd");
+    format!("{}/conf.d/*.toml", dir.trim_end_matches('/'))
+}
+
+/// Only <dir>/conf.d/*.toml is known to load our drop-in; anything else gets an
+/// explicit import.
+fn imports_include_conf_d(imports: &[String], containerd_config_dir: Option<&str>) -> bool {
+    imports.contains(&host_conf_d_import(containerd_config_dir))
+}
+
 /// Check if containerd config has an imports directive that would auto-load conf.d files.
-/// Returns true if the config file has "imports = [...]" directive that includes /etc/containerd/conf.d.
-fn config_has_containerd_confd_import(config_file: &str) -> bool {
+/// Returns true if the config file has "imports = [...]" directive that includes <host config dir>/conf.d/*.toml.
+fn config_has_containerd_confd_import(
+    config_file: &str,
+    containerd_config_dir: Option<&str>,
+) -> bool {
     use crate::utils::toml as toml_utils;
 
+    let conf_d_import = host_conf_d_import(containerd_config_dir);
     let has_conf_d_import = toml_utils::get_toml_array(Path::new(config_file), ".imports")
-        .map(|imports| {
-            imports
-                .iter()
-                .any(|path| path.contains("/etc/containerd/conf.d"))
-        })
+        .map(|imports| imports_include_conf_d(&imports, containerd_config_dir))
         .unwrap_or(false);
 
     if has_conf_d_import {
         info!(
-            "Found imports directive with /etc/containerd/conf.d in {}, will use conf.d auto-loading",
-            config_file
+            "Found imports directive with {} in {}, will use conf.d auto-loading",
+            conf_d_import, config_file
         );
     } else {
         info!(
-            "No imports directive with /etc/containerd/conf.d in {}, will add it explicitly",
-            config_file
+            "No imports directive with {} in {}, will add it explicitly",
+            conf_d_import, config_file
         );
     }
 
@@ -991,14 +1005,16 @@ impl Config {
                 }
             }
             _ => {
-                // For containerd >= 2.2.0, use /etc/containerd/conf.d/ which is auto-imported
-                // by containerd, avoiding the need to modify the main config entirely.
-                // Check if the config actually has imports before skipping adding it explicitly.
+                // For containerd >= 2.2.0, use conf.d (mounted at /etc/containerd/conf.d/ here)
+                // when config.toml imports it, avoiding the need to modify the main config entirely.
                 let supports_conf_d = container_runtime_version
                     .as_deref()
                     .map(|v| {
                         manager::containerd_version_is_2_2_or_newer(v)
-                            && config_has_containerd_confd_import(&self.containerd_conf_file)
+                            && config_has_containerd_confd_import(
+                                &self.containerd_conf_file,
+                                self.containerd_config_dir.as_deref(),
+                            )
                     })
                     .unwrap_or(false);
 
@@ -1335,6 +1351,47 @@ mod tests {
     use crate::artifacts::install::tests::test_config;
     use rstest::rstest;
     use serial_test::serial;
+
+    /// The conf.d import is recognised under the host path of the configuration
+    /// directory: containerd.configDir when set, /etc/containerd otherwise.
+    #[rstest]
+    #[case::default_dir(&["/etc/containerd/conf.d/*.toml"], None, true)]
+    #[case::default_dir_not_imported(
+        &["/opt/kata/containerd/config.d/kata-deploy.toml"],
+        None,
+        false
+    )]
+    #[case::no_imports(&[], None, false)]
+    #[case::config_dir(
+        &["/cm/local/apps/containerd/var/etc/conf.d/*.toml"],
+        Some("/cm/local/apps/containerd/var/etc/"),
+        true
+    )]
+    #[case::config_dir_not_set(
+        &["/cm/local/apps/containerd/var/etc/conf.d/*.toml"],
+        None,
+        false
+    )]
+    #[case::default_conf_d_with_config_dir(
+        &["/etc/containerd/conf.d/*.toml"],
+        Some("/var/lib/myk8s/containerd"),
+        false
+    )]
+    #[case::sibling_prefix(&["/etc/containerd/conf.d.old/*.toml"], None, false)]
+    #[case::single_file(&["/etc/containerd/conf.d/base.toml"], None, false)]
+    #[case::other_glob(&["/etc/containerd/conf.d/*"], None, false)]
+    #[case::among_others(&["/opt/other.toml", "/etc/containerd/conf.d/*.toml"], None, true)]
+    fn test_imports_include_conf_d(
+        #[case] imports: &[&str],
+        #[case] containerd_config_dir: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let imports: Vec<String> = imports.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            imports_include_conf_d(&imports, containerd_config_dir),
+            expected
+        );
+    }
 
     /// k0s and K3s name the drop-in themselves, so the suffix has to reach
     /// those names too: uninstall removes the file, not the stanzas in it.

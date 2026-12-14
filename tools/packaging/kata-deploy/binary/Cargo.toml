@@ -17,8 +17,8 @@ env_logger = "0.10"
 flate2 = "1"
 humantime = "2.1.0"
 k8s-openapi = { default-features = false, features = [
-  "v1_33",
-], version = "0.26" }
+  "v1_35",
+], version = "0.28" }
 # kata-deploy doesn't use kube::runtime (controllers/watchers/reflectors) or
 # kube::derive (the CustomResource macro). Skipping those features keeps the
 # binary smaller and trims the static data segment that gets mapped into RSS.
@@ -32,7 +32,7 @@ kube = { default-features = false, features = [
   "jsonpatch",
   "ring",
   "rustls-tls",
-], version = "2.0" }
+], version = "4.2" }
 libc.workspace = true
 log.workspace = true
 regex.workspace = true

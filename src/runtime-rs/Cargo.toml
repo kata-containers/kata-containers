@@ -18,8 +18,12 @@ path = "crates/shim-ctl/src/main.rs"
 
 [features]
 cloud-hypervisor = ["runtimes/cloud-hypervisor"]
+default = ["cloud-hypervisor", "firecracker", "qemu", "remote"]
 dragonball = ["runtimes/dragonball"]
+firecracker = ["runtimes/firecracker"]
 openvmm = ["runtimes/openvmm"]
+qemu = ["runtimes/qemu"]
+remote = ["runtimes/remote"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -27,6 +31,6 @@ common = { workspace = true }
 containerd-shim-protos = { workspace = true }
 go-flag = { workspace = true }
 nix = { workspace = true }
-runtimes = { workspace = true }
-shim = { path = "crates/shim" }
+runtimes = { features = ["virt"], workspace = true }
+shim = { default-features = false, path = "crates/shim" }
 tokio = { features = ["rt", "rt-multi-thread"], workspace = true }

@@ -21,11 +21,29 @@ mod tests {
         KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_EXTRA_ARGS, KATA_ANNO_CFG_HYPERVISOR_VIRTIO_MEM,
         KATA_ANNO_CFG_KERNEL_MODULES, KATA_ANNO_CFG_RUNTIME_NAME,
     };
+    use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
     use kata_types::config::KataConfig;
-    use kata_types::config::{QemuConfig, TomlConfig};
+    use kata_types::config::{CloudHypervisorConfig, QemuConfig, TomlConfig};
     use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn test_factory_template_pool_config() {
+        QemuConfig::new().register();
+        let legacy = concat!(
+            include_str!("texture/configuration-anno-0.toml"),
+            "\n[hypervisor.qemu.factory]\ntemplate_path = '/run/vc/vm/template'\n"
+        );
+        let factory = TomlConfig::load(legacy).unwrap().get_factory();
+        assert_eq!(factory.template_path, "/run/vc/vm/template");
+        assert_eq!(factory.template_pool, None);
+
+        let pooled = format!("{legacy}template_pool = '/pool'\n");
+        let factory = TomlConfig::load(&pooled).unwrap().get_factory();
+        assert_eq!(factory.template_pool.as_deref(), Some("/pool"));
+    }
+
     #[test]
     fn test_change_config_annotation() {
         let content = include_str!("texture/configuration-anno-0.toml");
@@ -596,5 +614,22 @@ mod tests {
         assert!(anno.update_config_by_annotation(&mut config).is_ok());
         let hv = config.hypervisor.get("qemu").unwrap();
         assert_eq!(hv.cpu_info.cpu_model, "EPYC-Genoa");
+    }
+
+    #[test]
+    fn test_clh_enable_network_offloads() {
+        let ch = CloudHypervisorConfig::new();
+        ch.register();
+
+        let content = include_str!("texture/configuration-clh-network-offloads.toml");
+        let config = TomlConfig::load(content).unwrap();
+        let hv = config.hypervisor.get(HYPERVISOR_NAME_CH).unwrap();
+        assert!(hv.network_info.enable_network_offloads);
+
+        // Not set: the offloads stay off, as Cloud Hypervisor defaults them.
+        let content = content.replace("enable_network_offloads = true\n", "");
+        let config = TomlConfig::load(&content).unwrap();
+        let hv = config.hypervisor.get(HYPERVISOR_NAME_CH).unwrap();
+        assert!(!hv.network_info.enable_network_offloads);
     }
 }

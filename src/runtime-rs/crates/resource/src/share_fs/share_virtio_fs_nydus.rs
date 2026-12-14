@@ -18,9 +18,9 @@ use super::nydus::nydus_daemon::{Nydusd, NydusdConfig};
 use super::share_virtio_fs::{
     prepare_virtiofs, FS_TYPE_VIRTIO_FS, KATA_VIRTIO_FS_DEV_TYPE, MOUNT_GUEST_TAG,
 };
-use super::utils::get_host_rw_shared_path;
 use super::virtio_fs_share_mount::VirtiofsShareMount;
 use super::{kata_guest_nydus_root_dir, MountedInfo, NydusShareFs, ShareFs, ShareFsMount};
+use crate::share_fs::utils::get_host_ro_shared_path;
 
 const NYDUSD_API_SOCK: &str = "nydusd-api.sock";
 
@@ -57,20 +57,12 @@ impl ShareVirtioFsNydus {
     async fn setup_nydusd(&self, h: &dyn Hypervisor) -> Result<()> {
         let jailer_root = h.get_jailer_root().await?;
         let hypervisor_config = h.hypervisor_config().await;
-        let sock_path = Path::new(&jailer_root).join("virtiofsd.sock");
-        let api_sock_path = Path::new(&jailer_root).join(NYDUSD_API_SOCK);
 
         // new and validate nydusd config
-        let nydusd_config = NydusdConfig::new(
-            self.config.virtio_fs_daemon.clone(),
-            sock_path,
-            api_sock_path,
-            get_host_rw_shared_path(&self.config.id),
-            self.config.debug,
-            self.config.virtio_fs_extra_args.clone(),
-        )
-        .validate()
-        .context("validate nydusd config")?;
+        let nydusd_config = self
+            .build_nydusd_config(&jailer_root)
+            .validate()
+            .context("validate nydusd config")?;
 
         let mut nydusd_guard = self.nydusd.write().await;
         if nydusd_guard.is_some() {
@@ -85,6 +77,24 @@ impl ShareVirtioFsNydus {
         info!(sl!(), "nydusd started with pid {}", pid);
 
         Ok(())
+    }
+
+    /// Build the `NydusdConfig` for this sandbox's standalone nydusd.
+    ///
+    /// The passthrough source must be the read-only slave-confined share
+    /// view prepared by `prepare_virtiofs` (`<shared>/sandboxes/<id>/ro`).
+    fn build_nydusd_config(&self, jailer_root: &str) -> NydusdConfig {
+        let sock_path = Path::new(jailer_root).join("virtiofsd.sock");
+        let api_sock_path = Path::new(jailer_root).join(NYDUSD_API_SOCK);
+
+        NydusdConfig::new(
+            self.config.virtio_fs_daemon.clone(),
+            sock_path,
+            api_sock_path,
+            get_host_ro_shared_path(&self.config.id),
+            self.config.debug,
+            self.config.virtio_fs_extra_args.clone(),
+        )
     }
 }
 
@@ -199,6 +209,11 @@ mod tests {
     use std::time::Duration;
     use tokio::time::timeout;
 
+    use crate::share_fs::PASSTHROUGH_FS_DIR;
+
+    const TEST_SID: &str = "nydus-ro-share-test";
+    const TEST_JAILER_ROOT: &str = "/run/kata/nydus-ro-share-test/root";
+
     #[tokio::test]
     async fn stop_keeps_nydusd_after_cancellation() {
         let share = ShareVirtioFsNydus::new("test", &SharedFsInfo::default()).unwrap();
@@ -251,5 +266,135 @@ mod tests {
         drop(stop_lock);
         stopping.await.unwrap();
         assert!(share.nydusd.read().await.is_none());
+    }
+
+    #[test]
+    fn nydusd_passthrough_source_is_read_only_share() {
+        let share = ShareVirtioFsNydus::new(TEST_SID, &SharedFsInfo::default()).unwrap();
+        let cfg = share.build_nydusd_config(TEST_JAILER_ROOT);
+
+        // exactly the directory prepare_virtiofs shares as the read-only view
+        assert_eq!(cfg.source_path, get_host_ro_shared_path(TEST_SID));
+    }
+
+    #[test]
+    fn read_only_share_view_confines_guest_writes_but_propagates_host_mounts() {
+        test_utils::skip_if_not_root!();
+
+        const CHILD: &str = "KATA_NYDUS_RO_SHARE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("unshare")
+                .args(["--mount", "--propagation", "private", "--"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "share_fs::share_virtio_fs_nydus::tests::read_only_share_view_confines_guest_writes_but_propagates_host_mounts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("start private mount namespace (requires unshare)");
+            assert!(
+                output.status.success(),
+                "read-only share view isolation test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        use kata_sys_util::mount::bind_mount_unchecked;
+        use nix::mount::{mount as nix_mount, umount2, MntFlags, MsFlags};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Stand-in for the host's shared mount, marked shared so host mount
+        // events propagate to slave receivers, like / on a systemd host.
+        nix_mount(
+            Some("tmpfs"),
+            &base,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        nix_mount(
+            None::<&str>,
+            &base,
+            None::<&str>,
+            MsFlags::MS_SHARED,
+            None::<&str>,
+        )
+        .unwrap();
+
+        let rw = base.join("rw");
+        let ro = base.join("ro");
+        std::fs::create_dir_all(rw.join(PASSTHROUGH_FS_DIR)).unwrap();
+        std::fs::create_dir_all(&ro).unwrap();
+
+        // Mirror prepare_virtiofs: rw is bind-mounted read-only onto ro as a
+        // slave — this is what nydusd passthrough exports after the fix.
+        bind_mount_unchecked(&rw, &ro, true, MsFlags::MS_SLAVE).unwrap();
+
+        // Guest-origin writes through the exported view are refused (EROFS),
+        // including the parent tree of later containers' bind destinations.
+        let err = std::fs::create_dir(ro.join(PASSTHROUGH_FS_DIR).join("attacker")).unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EROFS),
+            "guest could modify the passthrough parent tree: {err}"
+        );
+
+        // Host-side share flow for a later container: bind its rootfs dir into
+        // the rw tree (as share_rootfs does).
+        let src = tmp.path().join("victim-rootfs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("sentinel"), b"victim-rootfs-data").unwrap();
+        let host_dst = rw
+            .join(PASSTHROUGH_FS_DIR)
+            .join("victim-cid")
+            .join("rootfs");
+        std::fs::create_dir_all(&host_dst).unwrap();
+        nix_mount(
+            Some(&src),
+            &host_dst,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .unwrap();
+
+        // The read-only view must still receive the propagated host mount...
+        let via_ro = ro
+            .join(PASSTHROUGH_FS_DIR)
+            .join("victim-cid")
+            .join("rootfs")
+            .join("sentinel");
+        assert_eq!(
+            std::fs::read(&via_ro).unwrap().as_slice(),
+            b"victim-rootfs-data",
+            "host bind mount did not propagate into the exported view"
+        );
+        // ...and the propagated submount stays writable, so the container's
+        // writable layer (overlay upperdir) works through the ro view.
+        let writable_probe = ro
+            .join(PASSTHROUGH_FS_DIR)
+            .join("victim-cid")
+            .join("rootfs")
+            .join("upperdir-probe");
+        std::fs::write(&writable_probe, b"guest-write").unwrap();
+
+        // Cleanup: detach the propagated clone first, then the ro and rw
+        // mounts, so the tmpfs can be released.
+        let propagated = ro
+            .join(PASSTHROUGH_FS_DIR)
+            .join("victim-cid")
+            .join("rootfs");
+        let _ = umount2(&propagated, MntFlags::MNT_DETACH);
+        let _ = umount2(&host_dst, MntFlags::MNT_DETACH);
+        let _ = umount2(&ro, MntFlags::MNT_DETACH);
+        let _ = umount2(&base, MntFlags::MNT_DETACH);
     }
 }

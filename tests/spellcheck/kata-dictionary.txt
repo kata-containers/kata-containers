@@ -10,10 +10,12 @@ katacontainers
 libcontainer
 osbuilder
 rootfs
+rootfses
 shimv2
 SPDK
 upcall
 virtcontainers
+runtimers
 
 # Open source projects
 bootc
@@ -140,6 +142,7 @@ memcg
 nydus
 patchset
 prestart
+sandboxer
 snapshotters
 StratoVirt
 TOCTOU
@@ -147,6 +150,7 @@ unbootable
 userspace
 eBPF
 dwarves
+openvmm
 passthroughfd
 passfd
 sendfd

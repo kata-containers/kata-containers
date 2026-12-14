@@ -23,6 +23,18 @@ CONFIG_IOMMU_SVA=y
 CONFIG_ARM_SMMU_V3=y
 CONFIG_ARM_SMMU_V3_SVA=y
 
+# PCI_PASID selects PCI_ATS. The guest SMMUv3 driver needs PCI_ATS to
+# enable ATS on a passthrough GPU. Some GPU firmware does its DMA through
+# ATS. The driver probe of such a GPU times out without ATS.
+CONFIG_PCI_PASID=y
+CONFIG_PCI_PRI=y
+
+# A passthrough GPU adds eight generic-initiator NUMA nodes. Eight GPUs
+# plus the CPU nodes need more than 64 nodes. The kernel creates only the
+# nodes listed in the SRAT. The higher limit only enlarges statically
+# sized node tables.
+CONFIG_NODES_SHIFT=7
+
 # CC related configs
 CONFIG_CRYPTO_ECC=y
 CONFIG_CRYPTO_ECDH=y

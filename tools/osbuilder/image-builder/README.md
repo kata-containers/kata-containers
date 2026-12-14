@@ -29,6 +29,17 @@ to `"erofs"`. For QEMU, also set `disable_image_nvdimm = true`. With
 
 The guest root filesystem format is independent of the container snapshotter.
 
+To check that a measured (`MEASURED_ROOTFS=yes`) EROFS image still verifies
+against its root hash file once the DAX header is added, run as root, with
+`erofs-utils`, `veritysetup`, `parted` and `qemu-img` installed:
+
+```
+$ sudo ./tests/measured_erofs.sh
+```
+
+Measured EROFS image builds with `USE_DOCKER` or `USE_PODMAN` run this check in
+the builder container before building the image.
+
 > **Note**: If you are building an image from an Alpine rootfs, see
 > the important note [here](/tools/osbuilder/rootfs-builder/README.md#rootfs-requirements).
 
