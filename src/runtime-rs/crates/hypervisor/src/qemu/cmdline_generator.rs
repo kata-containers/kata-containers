@@ -19,14 +19,17 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use kata_types::config::hypervisor::{VIRTIO_BLK_PCI, VIRTIO_SCSI};
 use kata_types::rootless::is_rootless;
+use nix::sys::socket::{
+    bind, listen, socket, AddressFamily, Backlog, SockFlag, SockType, UnixAddr,
+};
 use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
-use std::fs::{read_to_string, File, OpenOptions};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::fs::{read_to_string, remove_file, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::str;
 use tokio;
@@ -1994,18 +1997,46 @@ pub struct QmpSocket {
 }
 
 impl QmpSocket {
+    fn bind_listener(sock_path: &Path, prepare: impl FnOnce() -> Result<()>) -> Result<File> {
+        let fd = socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .context("create qmp socket failed")?;
+        let addr = UnixAddr::new(sock_path).context("qmp socket address")?;
+        bind(fd.as_raw_fd(), &addr).context("unix listener bind failed")?;
+
+        let setup = prepare()
+            .and_then(|()| listen(&fd, Backlog::MAXCONN).context("unix listener listen failed"))
+            .and_then(|()| {
+                clear_cloexec(fd.as_raw_fd()).context("clearing qmp socket CLOEXEC failed")
+            });
+        if let Err(err) = setup {
+            match remove_file(sock_path) {
+                Err(cleanup_err) if cleanup_err.kind() != ErrorKind::NotFound => warn!(
+                    sl!(),
+                    "remove qmp socket {}: {cleanup_err}",
+                    sock_path.display()
+                ),
+                _ => (),
+            }
+            return Err(err);
+        }
+        Ok(File::from(fd))
+    }
+
     fn new(sid: &str, proto: MonitorProtocol) -> Result<Self> {
         let qmp_socket = match proto {
             MonitorProtocol::Qmp | MonitorProtocol::QmpPretty => {
                 let sock_path = PathBuf::from(get_qmp_socket_path(sid));
-                let listener =
-                    UnixListener::bind(&sock_path).context("unix listener bind failed.")?;
-                if is_rootless() {
-                    chown_to_parent(sock_path.as_path()).context("chown qmp socket failed")?;
-                }
-                let raw_fd = listener.into_raw_fd();
-                clear_cloexec(raw_fd).context("clearing unix listenser O_CLOEXEC failed")?;
-                let sock_file = unsafe { File::from_raw_fd(raw_fd) };
+                let sock_file = Self::bind_listener(&sock_path, || {
+                    if is_rootless() {
+                        chown_to_parent(&sock_path).context("chown qmp socket failed")?;
+                    }
+                    Ok(())
+                })?;
                 // The default QMP socket or called base socket is qmp.sock.
                 QmpSocket {
                     protocol: MonitorProtocol::new("qmp"),
@@ -4132,6 +4163,19 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::kernel_param::tests::rootfs_image;
+
+    #[test]
+    fn test_qmp_listener_can_retry_after_setup_failure() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(QMP_SOCKET_FILE);
+        let err = QmpSocket::bind_listener(&path, || Err(anyhow!("relabel failed"))).unwrap_err();
+        assert_eq!(err.to_string(), "relabel failed");
+        assert!(!path.exists());
+
+        let _listener = QmpSocket::bind_listener(&path, || Ok(())).unwrap();
+        assert!(QmpSocket::bind_listener(&path, || Ok(())).is_err());
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+    }
 
     #[rstest]
     #[case(crate::VM_ROOTFS_DRIVER_BLK)]
