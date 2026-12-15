@@ -926,13 +926,17 @@ impl MemCgroups {
     }
 
     fn apply_config(&mut self, new_config: Config, need_reset: bool, mg_hash: &HostMemcgs) {
+        let config_changed = new_config != self.config;
         self.config = new_config;
 
         if need_reset {
-            // remove old config_map
             self.config_map.clear();
-
-            // add new config_map
+        } else if config_changed {
+            for secs_map in self.config_map.values_mut() {
+                secs_map.cgs.clear();
+            }
+        }
+        if need_reset || config_changed {
             self.update_and_add(mg_hash, false);
         }
     }
@@ -1393,6 +1397,70 @@ mod tests {
 
         assert!(need_reset);
         assert!(!updated.is_disabled());
+    }
+
+    fn test_mg_hash() -> HostMemcgs {
+        let mglru = MGenLRU {
+            min_seq: 0,
+            max_seq: 0,
+            last_birth: Utc::now(),
+            min_lru_index: 0,
+            lru: Vec::new(),
+        };
+        HashMap::from([("/workload".to_string(), (1, 1, HashMap::from([(0, mglru)])))])
+    }
+
+    #[test]
+    fn test_apply_config_updates_config_map_and_keeps_timers() {
+        let mg_hash = test_mg_hash();
+        let mut mgs = MemCgroups::new(Config::default(), false);
+        mgs.update_and_add(&mg_hash, false);
+        let period = mgs.config.default.period_secs;
+        mgs.config_map.get_mut(&period).unwrap().timeout.reset();
+
+        let option = OptionConfig {
+            default: SingleOptionConfig {
+                eviction_psi_percent_limit: Some(10),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (updated, need_reset) = mgs.config.updated(option).unwrap();
+        assert!(!need_reset);
+
+        mgs.apply_config(updated, need_reset, &mg_hash);
+
+        let secs_map = &mgs.config_map[&period];
+        assert!(!secs_map.timeout.is_timeout());
+        assert_eq!(secs_map.cgs.len(), 1);
+        assert!(secs_map
+            .cgs
+            .keys()
+            .all(|c| c.eviction_psi_percent_limit == 10));
+    }
+
+    #[test]
+    fn test_apply_config_resets_timers_when_period_changes() {
+        let mg_hash = test_mg_hash();
+        let mut mgs = MemCgroups::new(Config::default(), false);
+        mgs.update_and_add(&mg_hash, false);
+        let period = mgs.config.default.period_secs;
+        mgs.config_map.get_mut(&period).unwrap().timeout.reset();
+
+        let option = OptionConfig {
+            default: SingleOptionConfig {
+                period_secs: Some(period * 2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (updated, need_reset) = mgs.config.updated(option).unwrap();
+        assert!(need_reset);
+
+        mgs.apply_config(updated, need_reset, &mg_hash);
+
+        assert!(!mgs.config_map.contains_key(&period));
+        assert!(mgs.config_map[&(period * 2)].timeout.is_timeout());
     }
 
     #[test]
