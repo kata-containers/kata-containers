@@ -8,8 +8,8 @@ use crate::qemu::block_source::{block_fd_opaque, prepare_block_source};
 use crate::qemu::qmp::get_qmp_socket_path;
 use crate::selinux;
 use crate::utils::{
-    chown_to_parent, clear_cloexec, create_vhost_net_fds, open_named_tuntap, uses_native_ccw_bus,
-    SocketAddress,
+    chown_to_parent, clear_cloexec, create_vhost_net_fds, get_jailer_root, open_named_tuntap,
+    uses_native_ccw_bus, SocketAddress,
 };
 
 use crate::virtio_blk_modern::BlockSourceFormat;
@@ -2054,9 +2054,18 @@ impl QmpSocket {
             }
             MonitorProtocol::Hmp => {
                 // If extra monitor needed, HMP socket with qmp-extra.sock will be added.
+                // Rootful: inside the sandbox's MCS-labeled runtime directory.
+                // Rootless: relative to QEMU's working directory, as the
+                // absolute rootless path can exceed the unix socket path
+                // length limit.
+                let sock_path = if is_rootless() {
+                    PathBuf::from(DEBUG_MONITOR_SOCKET)
+                } else {
+                    Path::new(&get_jailer_root(sid)).join(DEBUG_MONITOR_SOCKET)
+                };
                 QmpSocket {
                     protocol: MonitorProtocol::new("hmp"),
-                    address: QmpSockType::Path(PathBuf::from(DEBUG_MONITOR_SOCKET)),
+                    address: QmpSockType::Path(sock_path),
                     server: true,
                     nowait: true,
                 }
@@ -4396,6 +4405,26 @@ mod tests {
         assert_eq!(block_indices.len(), 4);
         assert!(block_indices.iter().all(|index| root_port_index < *index));
         let _ = std::fs::remove_file(QMP_SOCKET_FILE);
+    }
+
+    #[actix_rt::test]
+    #[serial]
+    async fn test_debug_monitor_lives_in_sandbox_runtime_dir() {
+        let mut config = test_qemu_config(Some("none"), false);
+        config.debug_info.enable_debug = true;
+        config.debug_info.extra_monitor_socket = "hmp".to_string();
+        let params = build_test_cmdline("debug-monitor-path", &config).await;
+
+        let expected = format!(
+            "unix:path={}/{}",
+            get_jailer_root("debug-monitor-path"),
+            DEBUG_MONITOR_SOCKET
+        );
+        let monitor = params
+            .windows(2)
+            .find(|args| args[0] == "-monitor")
+            .expect("missing debug monitor");
+        assert!(contains_param(&monitor[1..2], &expected), "{:?}", monitor);
     }
 
     #[actix_rt::test]
