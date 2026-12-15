@@ -131,6 +131,7 @@ configuration-file option** in the Go runtime.
 | `num_queues` | Block device multi-queue count. |
 | `network_queues` | Number of `virtio-net` RX/TX queue pairs exposed to the guest. |
 | `ctlpath` / `valid_ctlpaths` | Path (and validation list) for the hypervisor control binary. |
+| `vfio_device_release_timeout_secs` | Maximum wait for cold-plugged VFIO devices using IOMMUFD to become available before QEMU starts. See [VFIO device release and sandbox startup](use-cases/NVIDIA-GPU-passthrough-and-Kata-QEMU.md#vfio-device-release-and-sandbox-startup). |
 | `prefetch_list_path` | Host path to a `prefetch_files.list` for image lazy-loading. |
 | `hugepage_type` | Huge page backend type (`hugetlbfs` or `thp`). |
 | `virtio_fs_is_dax` | Explicit toggle for the `virtio-fs` DAX window. The Go runtime infers DAX usage from `virtio_fs_cache_size`. |

@@ -8,11 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep_until, Instant};
 
-// A sandbox cannot be stopped while it starts, so a device that is never
-// released would block the shim forever without a limit.
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const RELEASE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 const SYS_CLASS_VFIO_DEV: &str = "/sys/class/vfio-dev";
@@ -35,8 +32,8 @@ fn in_use(cdev: &Path) -> bool {
 
 /// Kubernetes can hand a device to a new pod while the VM of a pod that was
 /// force-deleted still has it, and a VMM started then fails.
-pub async fn wait_until_released(cdevs: Vec<PathBuf>) -> Result<()> {
-    wait_while(cdevs, RELEASE_TIMEOUT, RELEASE_POLL_INTERVAL, in_use).await
+pub async fn wait_until_released(cdevs: Vec<PathBuf>, timeout: Duration) -> Result<()> {
+    wait_while(cdevs, timeout, RELEASE_POLL_INTERVAL, in_use).await
 }
 
 async fn wait_while(
@@ -67,7 +64,7 @@ async fn wait_while(
             warn!(sl!(), "waiting for {} to be released", held.join(", "));
             waited = true;
         }
-        sleep(interval).await;
+        sleep_until((Instant::now() + interval).min(deadline)).await;
     }
 }
 

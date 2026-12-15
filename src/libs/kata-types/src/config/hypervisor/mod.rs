@@ -31,6 +31,7 @@ use regex::RegexSet;
 use serde_enum_str::{Deserialize_enum_str, Serialize_enum_str};
 use std::collections::HashMap;
 use std::io::{self, Result};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -852,6 +853,11 @@ pub struct DeviceInfo {
     /// security, so devices are cold-plugged instead.
     #[serde(default)]
     pub cold_plug_vfio: String,
+
+    /// Maximum wait in seconds for cold-plugged VFIO devices to become
+    /// available before QEMU starts. Defaults to 120 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfio_device_release_timeout_secs: Option<NonZeroU16>,
 
     /// Number of PCIe root ports to create during VM creation.
     ///

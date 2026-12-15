@@ -45,6 +45,9 @@ There are several kinds of Kata configurations and they are listed below.
 
 ### Hypervisor Options
 
+Set `vfio_device_release_timeout_secs` in the QEMU runtime-rs host configuration
+under `[hypervisor.qemu]`. See [VFIO device release and sandbox startup](../use-cases/NVIDIA-GPU-passthrough-and-Kata-QEMU.md#vfio-device-release-and-sandbox-startup).
+
 Hypervisor annotations must be explicitly allowed in the Kata runtime
 configuration. Each `enable_annotations` entry is a regular expression matched
 against the part of the annotation key after

@@ -360,6 +360,12 @@ disable_image_nvdimm = true
 # are cold-plugged before VM boot.
 cold_plug_vfio = "root-port"
 
+# Maximum VFIO device release wait in seconds before starting QEMU.
+# Applies to cold-plugged PCI devices using IOMMUFD. QEMU starts as soon as
+# the devices are free. The kubelet RunPodSandbox deadline must cover this
+# wait and the rest of VM startup.
+vfio_device_release_timeout_secs = 120
+
 # Before hot plugging a PCIe device, you need to add a pcie_root_port device.
 # Use this parameter when using some large PCI bar devices, such as Nvidia GPU
 # The value means the number of pcie_root_port

@@ -58,6 +58,7 @@ use tokio::{
 
 const VSOCK_SCHEME: &str = "vsock";
 const MEMLOCK_HEADROOM_DIVISOR: u64 = 10;
+const DEFAULT_VFIO_DEVICE_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn open_qemu_pidfd(pid: u32) -> Result<Arc<OwnedFd>> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
@@ -300,7 +301,16 @@ impl QemuInner {
                 }
             }
         }
-        wait_until_released(passthrough)
+        // A sandbox cannot be stopped while it starts, so bound the wait even
+        // when the previous VM never releases a device.
+        let release_timeout = self
+            .config
+            .device_info
+            .vfio_device_release_timeout_secs
+            .map_or(DEFAULT_VFIO_DEVICE_RELEASE_TIMEOUT, |seconds| {
+                Duration::from_secs(u64::from(seconds.get()))
+            });
+        wait_until_released(passthrough, release_timeout)
             .await
             .context("wait for passthrough devices")
             .map_err(VmmNotSpawned)?;

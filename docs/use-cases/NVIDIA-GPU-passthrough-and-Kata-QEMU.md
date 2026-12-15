@@ -330,6 +330,53 @@ $ deploy_k8s
 > required when using multiple snapshotters side by side and is disabled by
 > default.
 
+#### VFIO device release and sandbox startup
+
+The QEMU runtime-rs profiles expose
+`vfio_device_release_timeout_secs` in the host configuration under
+`[hypervisor.qemu]`. It accepts 1 to 65535 seconds and defaults to 120 seconds.
+Kata checks cold-plugged PCI VFIO devices using IOMMUFD before launching
+QEMU. It starts QEMU as soon as the devices are available. If they are still
+held when the wait expires, the sandbox attempt fails before QEMU starts.
+
+With kata-deploy, save the following Helm values as `vfio-timeout.values.yaml`
+and pass `-f vfio-timeout.values.yaml` after the NVIDIA GPU profile values
+file when installing or upgrading Kata. This gives the SNP runtime-rs shim
+a ten-minute VFIO wait and preserves the override across reinstalls that
+use the same values.
+
+```yaml
+shims:
+  qemu-nvidia-gpu-snp-runtime-rs:
+    dropIn: |
+      [hypervisor.qemu]
+      vfio_device_release_timeout_secs = 600
+```
+
+Select `kata-qemu-nvidia-gpu-snp-runtime-rs` as the pod's `runtimeClassName`
+to use this override. For another NVIDIA GPU runtime-rs profile, use its
+corresponding shim and RuntimeClass names.
+
+- **Sandbox creation (`RunPodSandbox`).** The VFIO wait comes out of the same
+  deadline as network setup and guest boot. Kubernetes v1.36 uses twice
+  kubelet's `runtimeRequestTimeout` for this call. With the default `2m`
+  setting, the sandbox has four minutes total. A two-minute VFIO wait can
+  leave less than two minutes to boot the VM, and a ten-minute VFIO wait can
+  outlast the entire call.
+- **Container creation (`CreateContainer`).** After the sandbox starts, this
+  call has its own kubelet deadline of `runtimeRequestTimeout`. Guest-pull
+  downloads and unpacks the image during container creation, consuming this
+  budget and the Kata agent RPC budget set by `create_container_timeout`.
+  The pull itself is also subject to `agent.image_pull_timeout`. A pod can
+  therefore pass sandbox creation after a long VFIO wait and still fail
+  container creation on a large image.
+
+With the recommended `runtimeRequestTimeout: 20m`, Kubernetes v1.36 gives
+sandbox creation 40 minutes and each container creation 20 minutes. A
+ten-minute VFIO wait leaves about 30 minutes for the rest of sandbox creation.
+If guest-pull needs more time, size the container creation and image pull
+deadlines for the measured download, unpack, and remaining setup.
+
 #### GPU Operator
 
 Assuming you have the helm tools installed, deploy the latest version of the
@@ -496,10 +543,15 @@ Depending on your scenario and on the CC state, define the environment
 variable with your desired runtime class name:
 
 ```bash
-$ export GPU_RUNTIME_CLASS_NAME="kata-qemu-nvidia-gpu-snp"
+$ export GPU_RUNTIME_CLASS_NAME="kata-qemu-nvidia-gpu-snp-runtime-rs"
 ```
 
-Then, deploy the sample Kubernetes pod manifest and observe the pod logs:
+If the GPUs may still be held by a previous sandbox, increase the
+`kubectl wait --timeout` below to cover the configured VFIO release wait,
+sandbox startup, image pull, and sample execution. With the optional
+600-second VFIO override, allow more than ten minutes for the sample.
+
+Deploy the sample Kubernetes pod manifest and observe the pod logs:
 
 ```bash
 $ envsubst < ./cuda-vectoradd-kata.yaml.in | kubectl apply -f -
@@ -536,10 +588,12 @@ require a separate switch setting.
 #### Transition between CC and non-CC mode
 
 Use the previously described node labeling approach to transition between
-the CC and non-CC mode. In case of the non-CC mode, you can use the
-`kata-qemu-nvidia-gpu` value for the `GPU_RUNTIME_CLASS_NAME` runtime class
-variable in the above CUDA vectorAdd sample. The `kata-qemu-nvidia-gpu-snp`
-runtime class will **NOT** work in this mode - and vice versa.
+the CC and non-CC mode. For the CUDA vectorAdd sample in non-CC mode, set
+`GPU_RUNTIME_CLASS_NAME` to `kata-qemu-nvidia-gpu-runtime-rs`. This profile
+uses the EROFS snapshotter, which requires `mkfs.erofs` from `erofs-utils`
+1.8.2 or newer on the node. See
+[Installing node binaries with kata-deploy](../helm-configuration.md#nodebinaries).
+For SNP CC mode, use `kata-qemu-nvidia-gpu-snp-runtime-rs`.
 
 #### Deploy pods with Kata agent security policies
 
