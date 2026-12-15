@@ -117,47 +117,7 @@ impl ServiceManager {
         // is nothing to retry from, so the directory goes either way.
         let had_state = state_dir.join(persist::PERSIST_FILE).exists();
         let outcome = handler.cleanup().await;
-        if let Ok(CleanupOutcome::Skipped) = outcome {
-            // keep_abnormal left the sandbox's resources where they are, and
-            // the state is the only record of them: whoever inspects the
-            // sandbox, or cleans it up later, needs it.
-            info!(
-                sl!(),
-                "cleanup skipped, keeping {} as the record of what is left",
-                state_dir.display()
-            );
-            return Ok(());
-        }
-        if let Err(e) = outcome {
-            if had_state {
-                // The state is the only record of what is left on the host, so a
-                // later delete can still retry.
-                error!(
-                    sl!(),
-                    "failed to clean up runtime state, keeping {} for a retry: {:#}",
-                    state_dir.display(),
-                    e
-                );
-                if !state_dir.join(persist::PERSIST_FILE).exists() {
-                    error!(
-                        sl!(),
-                        "the sandbox state of {} is gone, a retry cannot recover what is left",
-                        state_dir.display()
-                    );
-                }
-                return Ok(());
-            }
-            warn!(sl!(), "failed to clean up runtime state, {}", e);
-        }
-
-        if fs::metadata(&state_dir).is_ok() {
-            // try to remove dir and skip the result
-            if let Err(e) = fs::remove_dir_all(&state_dir) {
-                warn!(sl!(), "failed to clean up sandbox tmp dir, {}", e);
-            }
-        }
-
-        Ok(())
+        finalize_cleanup_outcome(&state_dir, had_state, outcome)
     }
 
     fn registry_service(&mut self) -> Result<()> {
@@ -246,6 +206,55 @@ impl ServiceManager {
         }
         Ok(())
     }
+}
+
+fn finalize_cleanup_outcome(
+    state_dir: &std::path::Path,
+    had_state: bool,
+    outcome: Result<CleanupOutcome>,
+) -> Result<()> {
+    if let Ok(CleanupOutcome::Skipped) = outcome {
+        // keep_abnormal left the sandbox's resources where they are, and
+        // the state is the only record of them: whoever inspects the
+        // sandbox, or cleans it up later, needs it.
+        info!(
+            sl!(),
+            "cleanup skipped, keeping {} as the record of what is left",
+            state_dir.display()
+        );
+        return Ok(());
+    }
+    if let Err(e) = outcome {
+        if had_state {
+            // The state is the only record of what is left on the host, so a
+            // later delete can still retry. Return the error so shim delete
+            // does not report completion while resources remain.
+            error!(
+                sl!(),
+                "failed to clean up runtime state, keeping {} for a retry: {:#}",
+                state_dir.display(),
+                e
+            );
+            if !state_dir.join(persist::PERSIST_FILE).exists() {
+                error!(
+                    sl!(),
+                    "the sandbox state of {} is gone, a retry cannot recover what is left",
+                    state_dir.display()
+                );
+            }
+            return Err(e);
+        }
+        warn!(sl!(), "failed to clean up runtime state, {}", e);
+    }
+
+    if fs::metadata(state_dir).is_ok() {
+        // try to remove dir and skip the result
+        if let Err(e) = fs::remove_dir_all(state_dir) {
+            warn!(sl!(), "failed to clean up sandbox tmp dir, {}", e);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -376,5 +385,29 @@ mod tests {
         })
         .await
         .expect("event backpressure must not prevent shutdown requests from completing");
+    }
+
+    #[test]
+    fn test_finalize_cleanup_outcome_propagates_failure_and_keeps_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("sandbox-id");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state_file = state_dir.join(persist::PERSIST_FILE);
+        fs::write(&state_file, "{}").unwrap();
+
+        let err = finalize_cleanup_outcome(
+            &state_dir,
+            true,
+            Err(anyhow::anyhow!("destroy sandbox cgroup failed")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("destroy sandbox cgroup failed"));
+        assert!(state_file.exists());
+
+        finalize_cleanup_outcome(&state_dir, true, Ok(CleanupOutcome::Skipped)).unwrap();
+        assert!(state_file.exists());
+
+        finalize_cleanup_outcome(&state_dir, true, Ok(CleanupOutcome::Done)).unwrap();
+        assert!(!state_dir.exists());
     }
 }
