@@ -266,13 +266,6 @@ get_kernel_frag_path() {
 		fi
 	fi
 
-	# These are the strings that the kernel merge_config.sh script kicks out
-	# when it reports an error or warning condition. We search for them in the
-	# output to try and fail when we think something has been misconfigured.
-	local not_in_string="not in final"
-	local redefined_string="redefined"
-	local redundant_string="redundant"
-
 	# Later, if we need to add kernel version specific subdirs in order to
 	# handle specific cases, then add the path definition and search/list/cat
 	# here.
@@ -340,10 +333,10 @@ get_kernel_frag_path() {
 	cd "${kernel_path}"
 
 	local results
+	# In Linux 7.3, -r suppresses diagnostics about the final config.
 	# shellcheck disable=SC2086
-	results=$( ${cmdpath} -r -n ${all_configs} )
-	# Only consider results highlighting "not in final"
-	results=$(grep "${not_in_string}" <<< "${results}" || true)
+	results=$( "${cmdpath}" -n ${all_configs} ) || die "Failed to merge kernel config fragments"
+	results=$(grep -E ' not in final \.config|^WARNING: CONFIG_[[:alnum:]_]+ differs:' <<< "${results}" || true)
 	# Do not care about options that are in whitelist
 	results=$(grep -v -f "${default_config_whitelist}" <<< "${results}" || true)
 	local version_config_whitelist="${default_config_whitelist%.*}-${kernel_version}.conf"
@@ -353,32 +346,8 @@ get_kernel_frag_path() {
 
 	[[ "${skip_config_checks}" == "true" ]] && echo "${config_path}" && return
 
-	# Did we request any entries that did not make it?
-	local missing
-	if grep -v -q "${not_in_string}" <<< "${results}"; then missing=0; else missing=$?; fi
-	if [[ "${missing}" -ne 0 ]]; then
+	if [[ -n "${results}" ]]; then
 		info "Some CONFIG elements failed to make the final .config:"
-		info "${results}"
-		info "Generated config file can be found in ${config_path}"
-		die "Failed to construct requested .config file"
-	fi
-
-	# Did we define something as two different values?
-	local redefined
-	if grep -v -q "${redefined_string}" <<< "${results}"; then redefined=0; else redefined=$?; fi
-	if [[ "${redefined}" -ne 0 ]]; then
-		info "Some CONFIG elements are redefined in fragments:"
-		info "${results}"
-		info "Generated config file can be found in ${config_path}"
-		die "Failed to construct requested .config file"
-	fi
-
-	# Did we define something twice? Nominally this may not be an error, and it
-	# might be convenient to allow it, but for now, let's pick up on them.
-	local redundant
-	if grep -v -q "${redundant_string}" <<< "${results}"; then redundant=0; else redundant=$?; fi
-	if [[ "${redundant}" -ne 0 ]]; then
-		info "Some CONFIG elements are redundant in fragments:"
 		info "${results}"
 		info "Generated config file can be found in ${config_path}"
 		die "Failed to construct requested .config file"
@@ -712,12 +681,6 @@ main() {
 
 	if [[ ${build_type} == "experimental" ]] && [[ ${hypervisor_target} == "dragonball" ]]; then
 		build_type="dragonball-experimental"
-		if [[ -n "${kernel_version}" ]];  then
-			kernel_major_version=$(get_major_kernel_version "${kernel_version}")
-			if [[ ${kernel_major_version} != "6.18" ]]; then
-				info "dragonball-experimental kernel patches are only tested on 6.18.x kernel now, other kernel version may cause confliction"
-			fi
-		fi
 	fi
 
 	# If not kernel version take it from versions.yaml
