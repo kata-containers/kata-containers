@@ -167,7 +167,8 @@ type deviceDeleteState struct {
 	lock         chan struct{}
 	events       chan struct{}
 	response     chan qmpResult
-	pending      bool
+	verification chan qmpResult
+	accepted     bool
 	complete     bool
 	notification bool
 }
@@ -697,8 +698,10 @@ func (q *QMP) executeCommandWithResponse(ctx context.Context, name string, args 
 	oob []byte, filter *qmpEventFilter) (interface{}, error) {
 	var err error
 	var response interface{}
-	resCh := make(chan qmpResult)
+	resCh := make(chan qmpResult, 1)
 	select {
+	case <-ctx.Done():
+		err = ctx.Err()
 	case <-q.disconnectedCh:
 		err = errors.New("exiting QMP loop, command cancelled")
 	case q.cmdCh <- qmpCommand{
@@ -1184,9 +1187,23 @@ func (q *QMP) ExecuteNetCCWDeviceAdd(ctx context.Context, netdevID, devID, macAd
 // Typically it would match the devID parameter passed to an earlier call
 // to ExecuteDeviceAdd.  It must be a valid QMP identidier.
 //
-// This method requires a completion event and confirmation that the current
-// device is absent from QOM. A timed-out removal remains pending for retries.
+// This method blocks until a DEVICE_DELETED event is received for devID.
 func (q *QMP) ExecuteDeviceDel(ctx context.Context, devID string) error {
+	args := map[string]interface{}{
+		"id": devID,
+	}
+	filter := &qmpEventFilter{
+		eventName: "DEVICE_DELETED",
+		dataKey:   "device",
+		dataValue: devID,
+	}
+	return q.executeCommand(ctx, "device_del", args, filter)
+}
+
+// ExecuteDeviceDelWithQOMValidation adds QEMU-specific completion checks to
+// ExecuteDeviceDel. It requires both DEVICE_DELETED and confirmation that
+// /machine/peripheral/<devID> no longer exists. Pending state survives timeouts.
+func (q *QMP) ExecuteDeviceDelWithQOMValidation(ctx context.Context, devID string) error {
 	state := q.deviceDeleteState(devID)
 	select {
 	case state.lock <- struct{}{}:
@@ -1197,10 +1214,26 @@ func (q *QMP) ExecuteDeviceDel(ctx context.Context, devID string) error {
 	if state.complete {
 		return nil
 	}
-	if err := q.requestDeviceDel(ctx, devID, state); err != nil {
+	// Only a later caller with a resolved acceptance may reissue the request.
+	repeat := state.accepted && state.response == nil
+	if err := q.requestDeviceDel(ctx, devID, state, false); err != nil {
 		return err
 	}
 	for {
+		if !state.notification {
+			// Verify a recorded event before considering another unplug request.
+			select {
+			case <-state.events:
+				state.notification = true
+			default:
+			}
+		}
+		if !state.notification && repeat {
+			repeat = false
+			if err := q.requestDeviceDel(ctx, devID, state, true); err != nil {
+				return err
+			}
+		}
 		if !state.notification {
 			select {
 			case <-ctx.Done():
@@ -1211,27 +1244,9 @@ func (q *QMP) ExecuteDeviceDel(ctx context.Context, devID string) error {
 				state.notification = true
 			}
 		}
-		response, err := q.executeCommandWithResponse(ctx, "qom-list", map[string]interface{}{"path": "/machine/peripheral"}, nil, nil)
+		present, err := q.qomDevicePresent(ctx, devID, state)
 		if err != nil {
 			return err
-		}
-		devices, ok := response.([]interface{})
-		if !ok {
-			return fmt.Errorf("unexpected qom-list response for device %s: %v", devID, response)
-		}
-		present := false
-		for _, device := range devices {
-			entry, ok := device.(map[string]interface{})
-			if !ok {
-				return fmt.Errorf("unexpected qom-list entry: %v", device)
-			}
-			name, ok := entry["name"].(string)
-			if !ok {
-				return fmt.Errorf("qom-list entry has no name: %v", entry)
-			}
-			if name == devID {
-				present = true
-			}
 		}
 		if present {
 			state.notification = false
@@ -1247,10 +1262,56 @@ func (q *QMP) ExecuteDeviceDel(ctx context.Context, devID string) error {
 	}
 }
 
+func (q *QMP) qomDevicePresent(ctx context.Context, devID string, state *deviceDeleteState) (bool, error) {
+	if state.verification == nil {
+		response := make(chan qmpResult, 1)
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-q.disconnectedCh:
+			return false, errors.New("exiting QMP loop, command cancelled")
+		case q.cmdCh <- qmpCommand{
+			// Retain a late presence result so this event cannot be reinterpreted
+			// against a newer QOM snapshot after its caller times out.
+			ctx:  context.Background(),
+			res:  response,
+			name: "qom-list",
+			args: map[string]interface{}{"path": "/machine/peripheral/" + devID},
+		}:
+			state.verification = response
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-q.disconnectedCh:
+		return false, errors.New("exiting QMP loop, command cancelled")
+	case result := <-state.verification:
+		state.verification = nil
+		if IsDeviceNotFound(result.err) {
+			return false, nil
+		}
+		return result.err == nil, result.err
+	}
+}
+
+func (q *QMP) clearDeviceDeleteNotification(state *deviceDeleteState) {
+	q.deviceDeleteMu.Lock()
+	defer q.deviceDeleteMu.Unlock()
+	state.notification = false
+	select {
+	case <-state.events:
+	default:
+	}
+}
+
 // Keep the command response with the removal, even if its caller stops waiting.
 // A retry must distinguish a late rejection from an accepted unplug.
-func (q *QMP) requestDeviceDel(ctx context.Context, devID string, state *deviceDeleteState) error {
-	if !state.pending {
+func (q *QMP) requestDeviceDel(ctx context.Context, devID string, state *deviceDeleteState, repeat bool) error {
+	if state.response == nil && (!state.accepted || repeat) {
+		if !state.accepted {
+			q.clearDeviceDeleteNotification(state)
+		}
 		response := make(chan qmpResult, 1)
 		select {
 		case <-ctx.Done():
@@ -1265,7 +1326,6 @@ func (q *QMP) requestDeviceDel(ctx context.Context, devID string, state *deviceD
 			name: "device_del",
 			args: map[string]interface{}{"id": devID},
 		}:
-			state.pending = true
 			state.response = response
 		}
 	}
@@ -1278,9 +1338,16 @@ func (q *QMP) requestDeviceDel(ctx context.Context, devID string, state *deviceD
 		case result := <-state.response:
 			state.response = nil
 			if result.err != nil {
-				state.pending = false
+				// A rejected repeat does not cancel an earlier accepted removal.
+				if !state.accepted {
+					q.clearDeviceDeleteNotification(state)
+				} else if IsDeviceNotFound(result.err) {
+					// QOM removal can precede finalization. Keep awaiting its event.
+					return nil
+				}
 				return result.err
 			}
+			state.accepted = true
 		}
 	}
 	return nil

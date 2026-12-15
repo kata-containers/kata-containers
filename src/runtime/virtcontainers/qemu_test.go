@@ -988,7 +988,6 @@ func TestHotplugRemoveBlockDeviceBridgeSlot(t *testing.T) {
 	deviceNotFound := `{"error":{"class":"DeviceNotFound","desc":"Device '` + devID + `' not found"}}`
 	// QEMU accepts device_del, but the guest never completes the unplug.
 	unplugPending := `{"return":{}}`
-	deviceAbsent := `{"return":[]}`
 	blockdevDeleted := `{"return":{}}`
 
 	for _, tc := range []struct {
@@ -1002,7 +1001,7 @@ func TestHotplugRemoveBlockDeviceBridgeSlot(t *testing.T) {
 		{
 			name:             "unplug succeeds",
 			onBridge:         true,
-			responses:        []string{deviceDeleted, deviceAbsent, blockdevDeleted},
+			responses:        []string{deviceDeleted, deviceNotFound, blockdevDeleted},
 			expectOnBridge:   false,
 			expectedCommands: []string{"device_del", "qom-list", "blockdev-del"},
 		},
