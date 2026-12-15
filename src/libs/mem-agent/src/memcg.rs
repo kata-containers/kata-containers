@@ -914,15 +914,7 @@ impl MemCgroups {
         self.remove_changed(&mg_hash);
         self.update_and_add(&mg_hash, true);
 
-        self.config = new_config;
-
-        if need_reset {
-            // remove old config_map
-            self.config_map.clear();
-
-            // add new config_map
-            self.update_and_add(&mg_hash, false);
-        }
+        self.apply_config(new_config, need_reset, &mg_hash);
 
         info!("new memcg config: {:#?}", self.config);
         trace!("new memcg config_map: {:#?}", self.config_map);
@@ -931,6 +923,18 @@ impl MemCgroups {
         }
 
         Ok(need_reset)
+    }
+
+    fn apply_config(&mut self, new_config: Config, need_reset: bool, mg_hash: &HostMemcgs) {
+        self.config = new_config;
+
+        if need_reset {
+            // remove old config_map
+            self.config_map.clear();
+
+            // add new config_map
+            self.update_and_add(mg_hash, false);
+        }
     }
 }
 
