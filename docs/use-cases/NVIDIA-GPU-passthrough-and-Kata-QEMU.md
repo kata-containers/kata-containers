@@ -513,11 +513,16 @@ for HGX Bx00 and HGX Rx00 in both passthrough and confidential mode. The
 Fabric Manager Service VM owns `nvidia.com/nvswitch-fabric` and publishes
 its layout to the device plugin. A tenant requests one unit of the
 advertised resource to receive the whole partition. For the default
-eight-GPU layout, use the following limits.
+eight-GPU layout, request CPU and memory capacity alongside the partition:
 
 ```yaml
 resources:
+  requests:
+    cpu: "4"
+    memory: 4Gi
   limits:
+    cpu: "4"
+    memory: 4Gi
     nvidia.com/nvlink-8gpu: 1
 ```
 
@@ -536,6 +541,24 @@ uses `OnDelete`, so replace its pod after upgrading the layout. To switch
 existing nodes to GPU-only passthrough, follow the reprovisioning and
 saved-view cleanup steps in the
 [KRAB chart guide](https://github.com/kata-containers/krab/blob/main/charts/krab/README.md#nvlink-fabric-partitions).
+
+##### CPU and memory sizing
+
+For HGX Rubin with Kata `4.5.0` onwards, use the Fabric Manager Service VM
+and request an NVLink partition matching the workload.
+
+Start tenant pods with at least one CPU and 1 GiB of memory per two assigned
+GPUs:
+
+| GPUs per partition | Pod CPU request and limit | Pod memory request and limit |
+| --- | --- | --- |
+| 2 | 1 | 1 GiB |
+| 4 | 2 | 2 GiB |
+| 8 | 4 | 4 GiB |
+
+Set CPU and memory requests and limits together. Adjust these hints for the
+application. Kata adds guest overhead; the fabric Service VM is sized
+separately.
 
 #### Transition between CC and non-CC mode
 
