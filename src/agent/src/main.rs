@@ -60,6 +60,7 @@ mod storage;
 mod uevent;
 mod util;
 mod version;
+mod vsock;
 mod watcher;
 
 use config::GuestComponentsProcs;
