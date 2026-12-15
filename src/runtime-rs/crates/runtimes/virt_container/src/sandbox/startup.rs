@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use common::{
     error::is_normal_oom_shutdown_error,
     message::{Action, Message},
+    types::SandboxConfig,
     Sandbox,
 };
 use containerd_shim_protos::events::task::TaskOOM;
@@ -19,12 +20,14 @@ use resource::network::{dan_config_path, NetworkConfig, NetworkWithNetNsConfig};
 
 use crate::UNKNOWN_EXIT_STATUS;
 
-use super::{recordable_netns_path, SandboxState, VirtSandbox};
+use super::{recordable_netns_path, SandboxInner, SandboxState, VirtSandbox};
+
+struct StartedVm {
+    defer_network: bool,
+}
 
 impl VirtSandbox {
     pub(super) async fn start_sandbox(&self) -> Result<()> {
-        let id = &self.sid;
-
         if self.sandbox_config.is_none() {
             return Err(anyhow!("sandbox config is missing"));
         }
@@ -38,6 +41,33 @@ impl VirtSandbox {
             warn!(sl!(), "sandbox is started");
             return Ok(());
         }
+        let started = self
+            .prepare_and_start_vm(&mut inner, sandbox_config)
+            .await?;
+        self.run_hooks_and_finalize_network(sandbox_config, started)
+            .await?;
+        self.initialize_guest(sandbox_config).await?;
+        inner.state = SandboxState::Running;
+        inner.created_at = Some(std::time::SystemTime::now());
+
+        // get and store guest details
+        self.store_guest_details()
+            .await
+            .context("failed to store guest details")?;
+
+        self.start_oom_watcher();
+        self.start_health_monitor();
+        self.save().await.context("save state")?;
+
+        Ok(())
+    }
+
+    async fn prepare_and_start_vm(
+        &self,
+        inner: &mut SandboxInner,
+        sandbox_config: &SandboxConfig,
+    ) -> Result<StartedVm> {
+        let id = &self.sid;
         let selinux_label = load_oci_spec().ok().and_then(|spec| {
             spec.process()
                 .as_ref()
@@ -94,6 +124,15 @@ impl VirtSandbox {
         });
         inner.vmm_exit_watched = true;
 
+        Ok(StartedVm { defer_network })
+    }
+
+    async fn run_hooks_and_finalize_network(
+        &self,
+        sandbox_config: &SandboxConfig,
+        started: StartedVm,
+    ) -> Result<()> {
+        let StartedVm { defer_network } = started;
         // execute pre-start hook functions, including Prestart Hooks and CreateRuntime Hooks
         let (prestart_hooks, create_runtime_hooks) =
             if let Some(hooks) = sandbox_config.hooks.as_ref() {
@@ -164,6 +203,11 @@ impl VirtSandbox {
             self.save_after(set_up).await?;
         }
 
+        Ok(())
+    }
+
+    async fn initialize_guest(&self, sandbox_config: &SandboxConfig) -> Result<()> {
+        let id = &self.sid;
         // connect agent
         // set agent socket
         let address = self
@@ -212,14 +256,10 @@ impl VirtSandbox {
             .await
             .context("create sandbox")?;
 
-        inner.state = SandboxState::Running;
-        inner.created_at = Some(std::time::SystemTime::now());
+        Ok(())
+    }
 
-        // get and store guest details
-        self.store_guest_details()
-            .await
-            .context("failed to store guest details")?;
-
+    fn start_oom_watcher(&self) {
         let agent = self.agent.clone();
         let sender = self.msg_sender.clone();
         let cancel_token = self.cancel_token.clone();
@@ -269,10 +309,12 @@ impl VirtSandbox {
                 }
             }
         });
+    }
 
+    fn start_health_monitor(&self) {
         let sandbox = self.clone();
         self.monitor
-            .start(id, self.agent.clone(), move || async move {
+            .start(&self.sid, self.agent.clone(), move || async move {
                 // Report the failure now: the stop waits for the VMM to exit,
                 // which a VMM stuck in uninterruptible sleep can hold back.
                 sandbox
@@ -283,8 +325,5 @@ impl VirtSandbox {
                 }
                 sandbox.vmm_exit_confirmed.is_cancelled()
             });
-        self.save().await.context("save state")?;
-
-        Ok(())
     }
 }
