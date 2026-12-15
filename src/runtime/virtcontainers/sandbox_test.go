@@ -23,6 +23,7 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
+	resCtrl "github.com/kata-containers/kata-containers/src/runtime/pkg/resourcecontrol"
 	exp "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/experimental"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/fs"
 
@@ -2042,4 +2043,54 @@ func TestHotplugVfioNetworkDevicePortConfigured(t *testing.T) {
 	err := s.hotplugVfioNetworkDevice(context.Background(), ep)
 	assert.Error(err)
 	assert.Contains(err.Error(), "failed to resolve VFIO device path")
+}
+
+type fakeMoveController struct {
+	resCtrl.ResourceController
+	id       string
+	attempts []string
+	results  map[string]error
+}
+
+func (f *fakeMoveController) ID() string {
+	return f.id
+}
+
+func (f *fakeMoveController) MoveTo(target string) error {
+	f.attempts = append(f.attempts, target)
+	return f.results[target]
+}
+
+func TestEvacuateControllerToCandidates(t *testing.T) {
+	assert := assert.New(t)
+
+	// Falls back when parent/root return EBUSY and succeeds on the first writable leaf.
+	ctrl := &fakeMoveController{
+		id: "/pod/kata_sb",
+		results: map[string]error{
+			"/pod":  syscall.EBUSY,
+			"/":     syscall.EBUSY,
+			"/init": nil,
+		},
+	}
+	err := evacuateControllerToCandidates(ctrl, []string{"/pod", "/", "/init"})
+	assert.NoError(err)
+	assert.Equal([]string{"/pod", "/", "/init"}, ctrl.attempts)
+
+	// Returns an aggregated error when every candidate fails.
+	failCtrl := &fakeMoveController{
+		id: "/pod/kata_sb",
+		results: map[string]error{
+			"/pod": syscall.EBUSY,
+			"/":    syscall.EBUSY,
+		},
+	}
+	err = evacuateControllerToCandidates(failCtrl, []string{"/pod", "/"})
+	assert.Error(err)
+	assert.Contains(err.Error(), "/pod")
+	assert.Contains(err.Error(), "/")
+
+	// Returns an error when no candidates are available.
+	err = evacuateControllerToCandidates(failCtrl, nil)
+	assert.Error(err)
 }

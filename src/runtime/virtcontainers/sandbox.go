@@ -29,8 +29,8 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 
-	cri "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	crio "github.com/cri-o/cri-o/pkg/annotations"
+	cri "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
@@ -246,6 +246,7 @@ type Sandbox struct {
 
 	sandboxController  resCtrl.ResourceController
 	overheadController resCtrl.ResourceController
+	runtimeCgroupV2    string
 
 	containers map[string]*Container
 
@@ -2916,13 +2917,48 @@ func (s *Sandbox) resourceControllerUpdate(ctx context.Context) error {
 	return nil
 }
 
+func evacuateControllerToCandidates(ctrl resCtrl.ResourceController, candidates []string) error {
+	if len(candidates) == 0 {
+		return fmt.Errorf("no evacuation candidates for cgroup %s", ctrl.ID())
+	}
+
+	attemptErrors := make([]string, 0, len(candidates))
+	for _, target := range candidates {
+		err := ctrl.MoveTo(target)
+		if err == nil {
+			return nil
+		}
+		attemptErrors = append(attemptErrors, fmt.Sprintf("%s: %v", target, err))
+	}
+
+	return fmt.Errorf("failed to evacuate cgroup %s (tried [%s])", ctrl.ID(), strings.Join(attemptErrors, ", "))
+}
+
+func (s *Sandbox) evacuateResourceController(ctrl resCtrl.ResourceController, excluded []string) error {
+	isV1, err := resCtrl.IsCgroupV1()
+	if err != nil || isV1 {
+		return ctrl.MoveTo(ctrl.Parent())
+	}
+
+	candidates := resCtrl.EvacuationCandidatesV2(ctrl.ID(), s.runtimeCgroupV2, resCtrl.ProcCgroupV2Path(1), excluded)
+	return evacuateControllerToCandidates(ctrl, candidates)
+}
+
 // resourceControllerDelete will move the running processes in the sandbox resource
-// cvontroller to the parent and then delete the sandbox controller.
+// controller to an existing writable cgroup and then delete the sandbox controller.
 func (s *Sandbox) resourceControllerDelete() error {
 	s.Logger().Debugf("Deleting sandbox %s resource controler", s.sandboxController)
 	if s.state.SandboxCgroupPath == "" {
 		s.Logger().Warnf("sandbox %s resource controler path is empty", s.sandboxController)
 		return nil
+	}
+
+	excluded := make([]string, 0, 2)
+	if !resCtrl.IsSystemdCgroup(s.state.SandboxCgroupPath) || !s.config.SandboxCgroupOnly {
+		excluded = append(excluded, s.state.SandboxCgroupPath)
+	}
+	if s.state.OverheadCgroupPath != "" && (!resCtrl.IsSystemdCgroup(s.state.OverheadCgroupPath) || !s.config.SandboxCgroupOnly) {
+		excluded = append(excluded, s.state.OverheadCgroupPath)
 	}
 
 	sandboxController, err := resCtrl.LoadResourceController(s.state.SandboxCgroupPath, s.config.SandboxCgroupOnly)
@@ -2938,8 +2974,7 @@ func (s *Sandbox) resourceControllerDelete() error {
 	// non-sandbox_cgroup_only mode. In that mode, Kata may use an overhead
 	// cgroup in which case an explicit MoveTo is used to drain tasks.
 	if !resCtrl.IsSystemdCgroup(s.state.SandboxCgroupPath) || !s.config.SandboxCgroupOnly {
-		resCtrlParent := sandboxController.Parent()
-		if err := sandboxController.MoveTo(resCtrlParent); err != nil {
+		if err := s.evacuateResourceController(sandboxController, excluded); err != nil {
 			return err
 		}
 	}
@@ -2956,8 +2991,7 @@ func (s *Sandbox) resourceControllerDelete() error {
 
 		// See comment at above MoveTo: Avoid this action as systemd moves tasks on unit deletion.
 		if !resCtrl.IsSystemdCgroup(s.state.OverheadCgroupPath) || !s.config.SandboxCgroupOnly {
-			resCtrlParent := overheadController.Parent()
-			if err := s.overheadController.MoveTo(resCtrlParent); err != nil {
+			if err := s.evacuateResourceController(overheadController, excluded); err != nil {
 				return err
 			}
 		}
@@ -3000,6 +3034,9 @@ func (s *Sandbox) setupResourceController() error {
 	// will initially live in this controller. Depending on the sandbox_cgroup settings, we will
 	// then move the vCPU threads between resource controllers.
 	runtimePid := os.Getpid()
+	if isV1, err := resCtrl.IsCgroupV1(); err == nil && !isV1 {
+		s.runtimeCgroupV2 = resCtrl.ProcCgroupV2Path(runtimePid)
+	}
 	// Add the runtime to the VMM sandbox resource controller
 	if err := vmmController.AddProcess(runtimePid); err != nil {
 		return fmt.Errorf("Could not add runtime PID %d to the sandbox %s resource controller: %v", runtimePid, s.sandboxController, err)
