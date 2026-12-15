@@ -6,6 +6,7 @@
 use crate::device::topology::{TopologyPortDevice, DEFAULT_PCIE_ROOT_BUS};
 use crate::qemu::block_source::{block_fd_opaque, prepare_block_source};
 use crate::qemu::qmp::get_qmp_socket_path;
+use crate::selinux;
 use crate::utils::{
     chown_to_parent, clear_cloexec, create_vhost_net_fds, open_named_tuntap, uses_native_ccw_bus,
     SocketAddress,
@@ -2027,11 +2028,17 @@ impl QmpSocket {
         Ok(File::from(fd))
     }
 
-    fn new(sid: &str, proto: MonitorProtocol) -> Result<Self> {
+    fn new(sid: &str, proto: MonitorProtocol, config: &HypervisorConfig) -> Result<Self> {
         let qmp_socket = match proto {
             MonitorProtocol::Qmp | MonitorProtocol::QmpPretty => {
                 let sock_path = PathBuf::from(get_qmp_socket_path(sid));
+                // The QMP socket lives in the bundle directory, outside the
+                // sandbox's MCS-labeled runtime directory, so it is labeled
+                // itself. That happens before listen(): no peer may connect
+                // while it still lacks the sandbox's MCS level.
                 let sock_file = Self::bind_listener(&sock_path, || {
+                    selinux::apply_sandbox_mcs_level(config, &[&sock_path])
+                        .context("label qmp socket failed")?;
                     if is_rootless() {
                         chown_to_parent(&sock_path).context("chown qmp socket failed")?;
                     }
@@ -3098,7 +3105,7 @@ impl<'a> QemuCmdLine<'a> {
             smp: Smp::new(config),
             machine: Machine::new(config),
             cpu: Cpu::new(config),
-            qmp_socket: QmpSocket::new(id, MonitorProtocol::Qmp)?,
+            qmp_socket: QmpSocket::new(id, MonitorProtocol::Qmp, config)?,
             knobs: Knobs::new(config),
             bios: None,
             explicit_pcie_root_ports: Vec::new(),
@@ -3196,7 +3203,7 @@ impl<'a> QemuCmdLine<'a> {
     }
 
     fn add_monitor(&mut self, proto: &str) -> Result<()> {
-        let monitor = QmpSocket::new(self.id.as_str(), MonitorProtocol::new(proto))?;
+        let monitor = QmpSocket::new(self.id.as_str(), MonitorProtocol::new(proto), self.config)?;
         self.devices.push(Box::new(monitor));
 
         Ok(())
