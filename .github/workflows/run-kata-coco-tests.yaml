@@ -359,21 +359,17 @@ jobs:
       - name: Install kata-tools
         run: bash tests/integration/kubernetes/gha-run.sh install-kata-tools kata-tools-artifacts
 
-      # genpolicy rebuilds each layer's EROFS image, so it needs mkfs.erofs. Keep it off PATH:
-      # containerd must keep using the one kata-deploy installs on the node.
+      # genpolicy rebuilds each layer's EROFS image with the mkfs.erofs kata-deploy installs on the node.
       - name: Install genpolicy layer verification tools
         if: matrix.auto-generate-policy == 'yes'
         run: |
           sudo apt-get -y install --no-install-recommends cryptsetup-bin
           dir="${RUNNER_TEMP}/genpolicy-erofs-utils"
           mkdir -p "${dir}"
-          id=$(docker create quay.io/kata-containers/erofs-utils:1.9.3 sh)
-          docker cp "${id}:/usr/bin/mkfs.erofs" "${dir}/mkfs.erofs.real"
-          docker rm "${id}"
           # As root, like containerd: its output depends on the caller's uid/gid.
           cat > "${dir}/mkfs.erofs" <<'EOF'
           #!/bin/bash
-          exec sudo -n "$(dirname "$0")/mkfs.erofs.real" "$@"
+          exec sudo -n /usr/local/bin/mkfs.erofs "$@"
           EOF
           chmod +x "${dir}/mkfs.erofs"
           echo "GENPOLICY_EROFS_UTILS_DIR=${dir}" >> "${GITHUB_ENV}"
