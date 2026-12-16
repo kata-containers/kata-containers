@@ -131,6 +131,43 @@ setup() {
 		die "Direct-volume backing file was preallocated during attach"
 }
 
+# Long-but-valid volume paths: base64url(volume_path) exceeds NAME_MAX (255),
+# which used to make `kata-ctl direct-volume add` fail with ENAMETOOLONG
+# (#10284). The metadata directory must fall back to the sha256-encoded
+# name so registration and guest attachment still work.
+@test "Direct volume registration survives a long volume path" {
+	local fs_type
+	local long_pad
+	local mount_source
+
+	long_pad="$(printf 'a%.0s' $(seq 1 200))"
+	volume_path="/tmp/kata-direct-volume-long-${volume_id}/${long_pad}/volumes/${long_pad}0123456789"
+	disk_path="${volume_path}.img"
+	mount_info="{\"device\":\"${disk_path}\",\"volume-type\":\"directvol\",\"fstype\":\"ext4\",\"metadata\":{},\"options\":[]}"
+	yq -i ".spec.volumes[0].hostPath.path = \"${volume_path}\"" "${yaml_file}"
+
+	exec_host "${node}" "set -e; \
+		rm -rf '${volume_path}' '${disk_path}'; \
+		mkdir -p '${volume_path}'; \
+		truncate -s 64M '${disk_path}'; \
+		mkfs.ext4 -F -q '${disk_path}'; \
+		/opt/kata/bin/kata-ctl direct-volume add '${volume_path}' '${mount_info}'; \
+		sync; \
+		echo direct-volume-ready" | grep -qx direct-volume-ready
+
+	kubectl apply -f "${yaml_file}"
+	kubectl wait --for=condition=Ready --timeout="${timeout}" pod "${pod_name}"
+
+	read -r fs_type mount_source < <(pod_exec "${pod_name}" sh -c "${mount_probe}")
+	info "direct-volume guest mount: fs=${fs_type}, source=${mount_source}"
+	[[ "${fs_type}" == "ext4" ]]
+	[[ "${mount_source}" == /dev/* ]]
+
+	pod_exec "${pod_name}" sh -c \
+		"printf '%s\n' direct-volume-ready > '${mountpoint}/probe' && \
+		grep -qx direct-volume-ready '${mountpoint}/probe'"
+}
+
 teardown() {
 	if [[ -n "${node:-}" ]]; then
 		teardown_common "${node}" "${node_start_time:-}" || true
