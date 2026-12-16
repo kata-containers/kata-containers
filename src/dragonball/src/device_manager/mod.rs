@@ -650,6 +650,34 @@ impl DeviceOpContext {
 enum DeviceCreationMode {
     ColdBoot,
     SnapshotRestore,
+    TemplateSnapshotRestore,
+}
+
+impl DeviceCreationMode {
+    fn is_snapshot_restore(self) -> bool {
+        matches!(
+            self,
+            DeviceCreationMode::SnapshotRestore | DeviceCreationMode::TemplateSnapshotRestore
+        )
+    }
+
+    fn uses_template_device_order(self) -> bool {
+        self == DeviceCreationMode::TemplateSnapshotRestore
+    }
+}
+
+#[cfg(test)]
+mod device_creation_mode_tests {
+    use super::DeviceCreationMode;
+
+    #[test]
+    fn template_restore_preserves_template_device_order() {
+        assert!(!DeviceCreationMode::ColdBoot.is_snapshot_restore());
+        assert!(DeviceCreationMode::SnapshotRestore.is_snapshot_restore());
+        assert!(DeviceCreationMode::TemplateSnapshotRestore.is_snapshot_restore());
+        assert!(!DeviceCreationMode::SnapshotRestore.uses_template_device_order());
+        assert!(DeviceCreationMode::TemplateSnapshotRestore.uses_template_device_order());
+    }
 }
 
 /// Device manager for virtual machines, which manages all device for a virtual machine.
@@ -931,6 +959,7 @@ impl DeviceManager {
         dmesg_fifo: Option<Box<dyn io::Write + Send>>,
         address_space: Option<&AddressSpace>,
         vm_config: &VmConfigInfo,
+        template_device_order: bool,
     ) -> std::result::Result<(), StartMicroVmError> {
         self.create_devices_with_boot_args(
             vm_as,
@@ -939,7 +968,11 @@ impl DeviceManager {
             dmesg_fifo,
             address_space,
             vm_config,
-            DeviceCreationMode::SnapshotRestore,
+            if template_device_order {
+                DeviceCreationMode::TemplateSnapshotRestore
+            } else {
+                DeviceCreationMode::SnapshotRestore
+            },
         )
     }
 
@@ -970,7 +1003,7 @@ impl DeviceManager {
         self.init_legacy_devices(dmesg_fifo, com1_sock_path, &mut ctx)?;
 
         #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
-        if creation_mode == DeviceCreationMode::SnapshotRestore {
+        if creation_mode.is_snapshot_restore() {
             self.block_manager
                 .attach_boot_devices(&mut ctx)
                 .map_err(StartMicroVmError::BlockDeviceError)?;
@@ -988,6 +1021,15 @@ impl DeviceManager {
                 .map_err(StartMicroVmError::FsDeviceError)?;
         }
 
+        // A VM restored from a Kata template already had its boot block and
+        // vsock devices before workload networking was hotplugged. Recreate
+        // that order so the saved guest MMIO doorbells still address the
+        // same device after a workload restore.
+        #[cfg(feature = "virtio-vsock")]
+        if creation_mode.uses_template_device_order() {
+            self.vsock_manager.attach_devices(&mut ctx)?;
+        }
+
         #[cfg(any(
             feature = "virtio-net",
             feature = "vhost-net",
@@ -998,7 +1040,9 @@ impl DeviceManager {
             .map_err(StartMicroVmError::NetworkDeviceError)?;
 
         #[cfg(feature = "virtio-vsock")]
-        self.vsock_manager.attach_devices(&mut ctx)?;
+        if !creation_mode.uses_template_device_order() {
+            self.vsock_manager.attach_devices(&mut ctx)?;
+        }
 
         #[cfg(feature = "virtio-rng")]
         self.rng_manager
@@ -1009,7 +1053,7 @@ impl DeviceManager {
         // Recreate them after the boot-time devices so restored MMIO addresses
         // match the guest-visible layout captured in the snapshot.
         #[cfg(any(feature = "virtio-blk", feature = "vhost-user-blk"))]
-        if creation_mode == DeviceCreationMode::SnapshotRestore {
+        if creation_mode.is_snapshot_restore() {
             self.block_manager
                 .attach_restored_devices(&mut ctx)
                 .map_err(StartMicroVmError::BlockDeviceError)?;
@@ -1323,13 +1367,6 @@ impl DeviceManager {
             .free_device_resources(&resources)
             .map_err(DeviceMgrError::ResourceError)?;
 
-        let mmio_dev = device
-            .as_any()
-            .downcast_ref::<DbsMmioV2Device>()
-            .ok_or(DeviceMgrError::InvalidOperation)?;
-
-        mmio_dev.remove();
-
         Ok(())
     }
 
@@ -1630,9 +1667,19 @@ impl DeviceManager {
         device: Arc<dyn DeviceIo>,
         ctx: &mut DeviceOpContext,
     ) -> std::result::Result<(), DeviceMgrError> {
+        Self::prepare_destroy_virtio_device(device.clone(), ctx)?;
+        Self::finish_destroy_virtio_device(device)
+    }
+
+    #[cfg(feature = "dbs-virtio-devices")]
+    /// Detaches the transport and signals its backend workers to stop.
+    pub fn prepare_destroy_virtio_device(
+        device: Arc<dyn DeviceIo>,
+        ctx: &mut DeviceOpContext,
+    ) -> std::result::Result<(), DeviceMgrError> {
         if let Some(mmio_dev) = device.as_any().downcast_ref::<DbsMmioV2Device>() {
             Self::destroy_mmio_device(device.clone(), ctx)?;
-            mmio_dev.remove();
+            mmio_dev.prepare_remove();
         }
         #[cfg(feature = "host-device")]
         {
@@ -1647,6 +1694,17 @@ impl DeviceManager {
             }
         }
 
+        Ok(())
+    }
+
+    #[cfg(feature = "dbs-virtio-devices")]
+    /// Waits for backend workers after the transport has been detached.
+    pub fn finish_destroy_virtio_device(
+        device: Arc<dyn DeviceIo>,
+    ) -> std::result::Result<(), DeviceMgrError> {
+        if let Some(mmio_dev) = device.as_any().downcast_ref::<DbsMmioV2Device>() {
+            mmio_dev.finish_remove();
+        }
         Ok(())
     }
 }

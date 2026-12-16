@@ -27,6 +27,28 @@ pub const EMPTYDIR_MODE_BLOCK_ENCRYPTED: &str = "block-encrypted";
 /// EmptyDir mode: plug a block device to be mounted directly in the guest.
 pub const EMPTYDIR_MODE_BLOCK_PLAIN: &str = "block-plain";
 
+/// Destination for runtime shim logs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeLogDestination {
+    /// Send logs to the system journal (default).
+    #[default]
+    Journald,
+    /// Append logs to the shim bundle log file.
+    File,
+}
+
+/// Storage policy for immutable rootfs layers in full-VM checkpoints.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckpointImmutableRootfsMode {
+    /// Resolve the immutable layer from an external path during restore.
+    #[default]
+    Reference,
+    /// Bundle the complete immutable layer into the checkpoint.
+    Bundled,
+}
+
 /// Kata runtime configuration information.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Runtime {
@@ -56,6 +78,10 @@ pub struct Runtime {
     /// - critical
     #[serde(default = "default_runtime_log_level")]
     pub log_level: String,
+
+    /// Shim log destination. File writes to the sandbox bundle's log file.
+    #[serde(default)]
+    pub log_destination: RuntimeLogDestination,
 
     /// Enabled experimental feature list, format: ["a", "b"].
     ///
@@ -167,6 +193,17 @@ pub struct Runtime {
     /// - block-plain: plugs a block device to be mounted directly in the guest.
     #[serde(default)]
     pub emptydir_mode: String,
+
+    /// Host directory for private files created while restoring a VM.
+    /// An empty value uses /var/lib/kata-containers/restore, except rootless
+    /// VMs retain the checkpoint-adjacent restore directory.
+    /// A configured directory must already exist.
+    #[serde(default)]
+    pub restore_root: String,
+
+    /// Controls whether checkpoints reference or bundle immutable rootfs layers.
+    #[serde(default)]
+    pub checkpoint_immutable_rootfs: CheckpointImmutableRootfsMode,
 
     /// Determines how VFIO devices should be be presented to the container.
     ///
@@ -378,6 +415,43 @@ fn adopt_deprecated_key(
             sl!(),
             "`{}` is deprecated and ignored because `{}` is set", old_key, new_key
         );
+    }
+}
+
+#[cfg(test)]
+mod runtime_enum_tests {
+    use super::*;
+
+    #[test]
+    fn log_destination_defaults_and_validation() {
+        assert_eq!(
+            toml::from_str::<Runtime>("").unwrap().log_destination,
+            RuntimeLogDestination::Journald
+        );
+        assert_eq!(
+            toml::from_str::<Runtime>("log_destination = \"file\"")
+                .unwrap()
+                .log_destination,
+            RuntimeLogDestination::File
+        );
+        assert!(toml::from_str::<Runtime>("log_destination = \"invalid\"").is_err());
+    }
+
+    #[test]
+    fn checkpoint_immutable_rootfs_defaults_and_validation() {
+        assert_eq!(
+            toml::from_str::<Runtime>("")
+                .unwrap()
+                .checkpoint_immutable_rootfs,
+            CheckpointImmutableRootfsMode::Reference
+        );
+        assert_eq!(
+            toml::from_str::<Runtime>("checkpoint_immutable_rootfs = \"bundled\"")
+                .unwrap()
+                .checkpoint_immutable_rootfs,
+            CheckpointImmutableRootfsMode::Bundled
+        );
+        assert!(toml::from_str::<Runtime>("checkpoint_immutable_rootfs = \"invalid\"").is_err());
     }
 }
 
