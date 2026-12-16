@@ -679,6 +679,8 @@ compact_threshold = 1024
 compact_force_times = 9223372036854775807
 
 [runtime]
+# Shim logging: "journald" (default), or "file" for log.json in the sandbox bundle.
+log_destination = "journald"
 # If enabled, the runtime will log additional debug messages to the
 # system log
 # (default: disabled)
@@ -713,6 +715,12 @@ internetworking_model = "@DEFNETWORKMODEL_QEMU@"
 name = "@RUNTIMENAME@"
 hypervisor_name = "@HYPERVISOR_QEMU@"
 agent_name = "@PROJECT_TYPE@"
+
+# Host directory for private VM and rootfs files created during restore.
+# An explicit path must be absolute and exist before restore.
+# If unset, rootful VMs use /var/lib/kata-containers/restore; rootless VMs
+# retain the checkpoint-adjacent restore directory.
+# restore_root = "/var/lib/kata-containers/restore"
 
 # disable guest seccomp
 # Determines whether container seccomp profiles are passed to the virtual

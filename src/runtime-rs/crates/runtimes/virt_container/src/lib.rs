@@ -190,6 +190,7 @@ impl RuntimeHandler for VirtContainer {
             resource_manager.clone(),
             sandbox_config,
             factory,
+            None,
         )
         .await
         .context("new virt sandbox")?;
@@ -212,6 +213,7 @@ impl RuntimeHandler for VirtContainer {
         Ok(RuntimeInstance {
             sandbox: Arc::new(sandbox),
             container_manager: Arc::new(container_manager),
+            checkpoint_restore: None,
         })
     }
 
