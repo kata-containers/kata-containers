@@ -86,6 +86,16 @@ With kata-deploy, set `snapshotter.erofsMergeMode=unmerged`,
 Its default merged layout and disk-backed writable layer are not supported by
 this verification mode.
 
+The default `genpolicy-settings.json` describes guest-pulled images, so also
+apply the [`30-host-erofs-dm-verity-drop-in.json`](drop-in-examples/30-host-erofs-dm-verity-drop-in.json)
+drop-in (see [Settings directory and drop-ins](#settings-directory-and-drop-ins)).
+It selects this verification mode, disables guest pull and uses the passthrough
+rootfs path of host-pulled images.
+
+The policy binds the pause image's layers too, so also set
+`cluster_config.pause_container_image` to the sandbox image of the nodes'
+containerd, as shown by `containerd config dump | grep -E 'sandbox(_image)? ='`.
+
 Limitations:
 
 - Only gzip-compressed layers are supported. The policy must declare every layer
