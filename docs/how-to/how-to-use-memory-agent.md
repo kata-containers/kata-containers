@@ -4,10 +4,28 @@ mem-agent is a component designed for managing memory in Linux environments.<br>
 The mem-agent has been integrated into the kata-agent to reduce memory usage in Kata containers.
 
 ## Open mem-agent in configuration
+The mem-agent configurations are set in a [drop-in file](../runtime-configuration.md#drop-in-files) in the `config.d/` directory next to the runtime-rs configuration file.
+
 ```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/configuration.toml"
-$ sudo sed -i -e 's/^#mem_agent_enable.*$/mem_agent_enable = true/g' $config_file
+$ config_d="/opt/kata/share/defaults/kata-containers/runtime-rs/config.d"
 ```
+
+!!! note
+    When Kata Containers is installed with kata-deploy, each shim has its own `config.d/` directory, for example:
+
+    ```bash
+    $ config_d="/opt/kata/share/defaults/kata-containers/runtime-rs/runtimes/qemu-runtime-rs/config.d"
+    ```
+
+```bash
+$ sudo mkdir -p $config_d
+$ sudo tee $config_d/50-mem-agent.toml > /dev/null <<'EOF'
+[agent.kata.mem_agent]
+mem_agent_enable = true
+EOF
+```
+
+The configurations in the following sections are set in separate drop-in files in the same directory.
 
 ## Open reclaim_guest_freed_memory in configuration
 Enabling this will result in the VM balloon device having f_reporting=on set.<br>
@@ -17,9 +35,9 @@ When mem-agent reclaim the memory of the guest, this function will reclaim guest
 
 **To use mem-agent, must open reclaim_guest_freed_memory in configuration.**
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/configuration.toml"
-$ sudo sed -i -e 's/^#reclaim_guest_freed_memory.*$/reclaim_guest_freed_memory = true/g' $config_file
+```toml title="config.d/50-mem-agent-example-reclaim-guest-freed-memory.toml"
+[hypervisor.clh] # or [hypervisor.qemu], [hypervisor.dragonball], ...
+reclaim_guest_freed_memory = true
 ```
 
 ## Sub-feature psi
@@ -41,9 +59,9 @@ After the run period, the memcg will enter a sleep period. Once the sleep period
 ### memcg_disable
 Control the mem-agent memcg function disable or enable.<br>
 Default to false.
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_disable.*$/memcg_disable = true/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-disable.toml"
+[agent.kata.mem_agent]
+memcg_disable = true
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -57,9 +75,9 @@ $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata
 If this feature is disabled, the mem-agent will only track and reclaim file cache pages.  If this feature is enabled, the mem-agent will handle both file cache pages and anonymous pages.<br>
 Default to false.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_swap.*$/memcg_swap = true/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-swap.toml"
+[agent.kata.mem_agent]
+memcg_swap = true
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -75,27 +93,27 @@ The guest swap function will create a separate swap task that will create and in
 Just dragonball and cloud-hypervisor support guest swap.
 
 Use following configuration to enable guest swap.
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#enable_guest_swap.*$/enable_guest_swap = true/g' $config_file
+```toml title="config.d/50-mem-agent-example-enable-guest-swap.toml"
+[hypervisor.clh] # or [hypervisor.dragonball]
+enable_guest_swap = true
 ```
 
 By default, swap files are created in the /run/kata-containers/swap directory. You can use the following configuration to create swap files in a different directory.
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#guest_swap_path.*$/guest_swap_path = \"\/run\/kata-containers\/swap\"/g' $config_file
+```toml title="config.d/50-mem-agent-example-guest-swap-path.toml"
+[hypervisor.clh] # or [hypervisor.dragonball]
+guest_swap_path = "/run/kata-containers/swap"
 ```
 
 By default, the inserted swap file will match the current memory size, which is set to 100%. You can modify the percentage of the swap size relative to the current memory size using the configuration below.
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#guest_swap_size_percent.*$/guest_swap_size_percent = 100/g' $config_file
+```toml title="config.d/50-mem-agent-example-guest-swap-size-percent.toml"
+[hypervisor.clh] # or [hypervisor.dragonball]
+guest_swap_size_percent = 100
 ```
 
 The swap task will wait for 60 seconds before determining the memory size and creating swap files. This approach helps prevent interference with the startup performance of the kata container during its initial creation and avoids frequent insertion of swap files when the guest memory size is adjusted frequently. You can configure the waiting time using the option below.
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#guest_swap_create_threshold_secs.*$/guest_swap_create_threshold_secs = 60/g' $config_file
+```toml title="config.d/50-mem-agent-example-guest-swap-create-threshold-secs.toml"
+[hypervisor.clh] # or [hypervisor.dragonball]
+guest_swap_create_threshold_secs = 60
 ```
 
 ### memcg_swappiness_max
@@ -104,9 +122,9 @@ At the beginning of the eviction memory process for a cgroup in each run period,
 When the run_eviction function of MgLRU is actually called, if the comparison ratio between the current coldest anonymous pages and file cache pages exceeds this value, then this value will be used as the swappiness.<br>
 Default to 50.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_swappiness_max.*$/memcg_swappiness_max = 50/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-swappiness-max.toml"
+[agent.kata.mem_agent]
+memcg_swappiness_max = 50
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -120,9 +138,9 @@ $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata
 Control the mem-agent memcg function wait period seconds.<br>
 Default to 600.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_period_secs.*$/memcg_period_secs = 600/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-period-secs.toml"
+[agent.kata.mem_agent]
+memcg_period_secs = 600
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -137,9 +155,9 @@ Control the mem-agent memcg wait period PSI percent limit.<br>
 If the percentage of memory and IO PSI stall time within the memcg waiting period for a cgroup exceeds this value, then the memcg run period for this cgroup will not be executed after this waiting period.<br>
 Default to 1
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_period_psi_percent_limit.*$/memcg_period_psi_percent_limit = 1/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-period-psi-percent-limit.toml"
+[agent.kata.mem_agent]
+memcg_period_psi_percent_limit = 1
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -154,9 +172,9 @@ Control the mem-agent memcg eviction PSI percent limit.<br>
 If the percentage of memory and IO PSI stall time for a cgroup exceeds this value during an eviction cycle, the eviction for this cgroup will immediately stop and will not resume until the next memcg waiting period.<br>
 Default to 1.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_eviction_psi_percent_limit.*$/memcg_eviction_psi_percent_limit = 1/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-eviction-psi-percent-limit.toml"
+[agent.kata.mem_agent]
+memcg_eviction_psi_percent_limit = 1
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -171,9 +189,9 @@ Control the mem-agent memcg eviction run aging count min.<br>
 A cgroup will only perform eviction when the number of aging cycles in memcg is greater than or equal to memcg_eviction_run_aging_count_min.<br>
 Default to 3.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#memcg_eviction_run_aging_count_min.*$/memcg_eviction_run_aging_count_min = 3/g' $config_file
+```toml title="config.d/50-mem-agent-example-memcg-eviction-run-aging-count-min.toml"
+[agent.kata.mem_agent]
+memcg_eviction_run_aging_count_min = 3
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -213,9 +231,9 @@ After the run period, the compact will enter a sleep period. Once the sleep peri
 Control the mem-agent compact function disable or enable.<br>
 Default to false.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_disable.*$/compact_disable = true/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-disable.toml"
+[agent.kata.mem_agent]
+compact_disable = true
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -229,9 +247,9 @@ $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata
 Control the mem-agent compaction function wait period seconds.<br>
 Default to 600.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_period_secs.*$/compact_period_secs = 600/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-period-secs.toml"
+[agent.kata.mem_agent]
+compact_period_secs = 600
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -246,9 +264,9 @@ Control the mem-agent compaction function wait period PSI percent limit.<br>
 If the percentage of memory and IO PSI stall time within the compaction waiting period exceeds this value, then the compaction will not be executed after this waiting period.<br>
 Default to 1.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_period_psi_percent_limit.*$/compact_period_psi_percent_limit = 1/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-period-psi-percent-limit.toml"
+[agent.kata.mem_agent]
+compact_period_psi_percent_limit = 1
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -263,9 +281,9 @@ Control the mem-agent compaction function compact PSI percent limit.<br>
 During compaction, the percentage of memory and IO PSI stall time is checked every second. If this percentage exceeds compact_psi_percent_limit, the compaction process will stop.<br>
 Default to 5
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_psi_percent_limit.*$/compact_psi_percent_limit = 5/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-psi-percent-limit.toml"
+[agent.kata.mem_agent]
+compact_psi_percent_limit = 5
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -279,18 +297,18 @@ $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata
 Control the maximum number of seconds for each compaction of mem-agent compact function.<br>
 If compaction seconds is bigger than compact_sec_max during compact run period, stop compaction at once.
 
-Default to 180.
+Default to 300 (180 for Dragonball).
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_sec_max.*$/compact_sec_max = 180/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-sec-max.toml"
+[agent.kata.mem_agent]
+compact_sec_max = 300
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
 ```bash
 $ PODID="12345"
 $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata.hvsock" --hybrid-vsock \
---cmd 'MemAgentCompactSet json://{"compact_sec_max":180}'
+--cmd 'MemAgentCompactSet json://{"compact_sec_max":300}'
 ```
 
 ### compact_order
@@ -300,9 +318,9 @@ For example, if compact_order is set to 10 in a Kata container guest environment
 If the goal is to have more free pages of order 9 in the system to ensure a higher likelihood of obtaining transparent huge pages during memory allocation, then setting compact_order to 9 would be appropriate.
 Default to 9.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_order.*$/compact_order = 9/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-order.toml"
+[agent.kata.mem_agent]
+compact_order = 9
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -319,9 +337,9 @@ When examining the `/proc/pagetypeinfo`, if there's an increase in the number of
 This design aims to minimize the impact of unnecessary compaction calls on system performance.<br>
 Default to 1024.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_threshold.*$/compact_threshold = 1024/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-threshold.toml"
+[agent.kata.mem_agent]
+compact_threshold = 1024
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
@@ -335,12 +353,12 @@ $ kata-agent-ctl connect --server-address "unix:///var/run/kata/$PODID/root/kata
 Control the mem-agent compaction function force compact times.<br>
 After one compaction during a run period, if there are consecutive instances of compact_force_times run periods where no compaction occurs, a compaction will be forced regardless of the system's memory state.<br>
 If compact_force_times is set to 0, will do force compaction each period.<br>
-If compact_force_times is set to 18446744073709551615, will never do force compaction.<br>
-Default to 18446744073709551615.
+If compact_force_times is set to 9223372036854775807, will never do force compaction.<br>
+Default to 9223372036854775807.
 
-```bash
-$ config_file="/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml"
-$ sudo sed -i -e 's/^#compact_force_times.*$/compact_force_times = 18446744073709551615/g' $config_file
+```toml title="config.d/50-mem-agent-example-compact-force-times.toml"
+[agent.kata.mem_agent]
+compact_force_times = 9223372036854775807
 ```
 
 For a running Kata container, this configuration can be dynamically modified using the kata-agent-ctl command.
