@@ -476,13 +476,15 @@ mod tests {
     async fn test_create_container_image_layer_verification() {
         // The expected root hashes depend on the erofs-utils version; they match the
         // 1.8.10 CI installs.
-        if std::process::Command::new("mkfs.erofs")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("skipping: mkfs.erofs not found");
-            return;
+        for tool in ["mkfs.erofs", "veritysetup"] {
+            if std::process::Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                eprintln!("skipping: {tool} not found");
+                return;
+            }
         }
         runtests("createcontainer/image_layer_verification").await;
     }
