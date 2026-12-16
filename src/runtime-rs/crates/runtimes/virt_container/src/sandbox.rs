@@ -584,10 +584,9 @@ impl VirtSandbox {
         }
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn prepare_for_start_sandbox(
         &self,
-        id: &str,
         sandbox_config: &SandboxConfig,
     ) -> Result<Vec<ResourceConfig>> {
         let mut resource_configs = vec![];
@@ -1494,7 +1493,7 @@ fn oci_spec_vfio_device_paths() -> Vec<String> {
 
 #[async_trait]
 impl Sandbox for VirtSandbox {
-    #[instrument(name = "sb: start")]
+    #[instrument(name = "sb: start", skip_all)]
     async fn start(&self) -> Result<()> {
         let id = &self.sid;
 
@@ -1534,7 +1533,7 @@ impl Sandbox for VirtSandbox {
         // generate device and setup before start vm
         // should after hypervisor.prepare_vm
         self.setup_network_before_start_vm(sandbox_config).await?;
-        let resources = self.prepare_for_start_sandbox(id, sandbox_config).await?;
+        let resources = self.prepare_for_start_sandbox(sandbox_config).await?;
 
         let set_up = self
             .resource_manager
@@ -1797,7 +1796,7 @@ impl Sandbox for VirtSandbox {
         // should after hypervisor.prepare_vm
         self.setup_network_before_start_vm(sandbox_config).await?;
         let resources = self
-            .prepare_for_start_sandbox(id, sandbox_config)
+            .prepare_for_start_sandbox(sandbox_config)
             .await
             .context("prepare resources before start vm")?;
 

@@ -703,7 +703,11 @@ impl RuntimeHandlerManager {
         inner.try_init(sandbox_config, None, &None).await
     }
 
-    #[instrument(skip_all, parent = self.trace_parent().await.unwrap_or_else(Span::none))]
+    #[instrument(
+        skip_all,
+        fields(request = %req),
+        parent = self.trace_parent().await.unwrap_or_else(Span::none)
+    )]
     pub async fn handler_sandbox_message(&self, req: SandboxRequest) -> Result<SandboxResponse> {
         if let SandboxRequest::CreateSandbox(sandbox_config) = req {
             let config = sandbox_config.deref().clone();
@@ -720,7 +724,11 @@ impl RuntimeHandlerManager {
         }
     }
 
-    #[instrument(skip_all, parent = self.trace_parent().await.unwrap_or_else(Span::none))]
+    #[instrument(
+        skip_all,
+        fields(request = %req),
+        parent = self.trace_parent().await.unwrap_or_else(Span::none)
+    )]
     pub async fn handler_task_message(&self, req: TaskRequest) -> Result<TaskResponse> {
         if let TaskRequest::CreateContainer(container_config) = req {
             // get oci spec

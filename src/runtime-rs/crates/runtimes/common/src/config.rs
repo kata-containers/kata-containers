@@ -22,7 +22,7 @@ use tracing::instrument;
 /// 2. shimv2 create task option
 /// 3. If above two are not set, then get default path from DEFAULT_RUNTIME_CONFIGURATIONS
 /// in kata-containers/src/libs/kata-types/src/config/default.rs, in array order.
-#[instrument]
+#[instrument(skip_all)]
 pub fn load_config(an: &HashMap<String, String>, option: &Option<Vec<u8>>) -> Result<TomlConfig> {
     Ok(load_config_with_path(an, option)?.0)
 }
