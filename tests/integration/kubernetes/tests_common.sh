@@ -568,12 +568,13 @@ install_genpolicy_drop_ins() {
 
 	# 30-* host-pulled EROFS layers, each bound to its dm-verity root hash
 	if [[ "${SNAPSHOTTER:-}" == "erofs" && "${EROFS_DMVERITY:-}" == "dmverity" ]]; then
-		install_host_erofs_dm_verity_drop_in "${settings_d}"
+		install_host_erofs_dm_verity_drop_in "${settings_d}" "${examples_dir}"
 	fi
 }
 
 install_host_erofs_dm_verity_drop_in() {
 	local -r settings_d="$1"
+	local -r examples_dir="$2"
 	local pause_image
 
 	# The policy binds the pause image's layers too, so it must be containerd's sandbox image.
@@ -582,13 +583,10 @@ install_host_erofs_dm_verity_drop_in() {
 	[[ -n "${pause_image}" ]] || die "Cannot find containerd's sandbox image"
 
 	info "Binding image layers to their dm-verity root hashes (pause image ${pause_image})"
+	cp "${examples_dir}/30-host-erofs-dm-verity-drop-in.json" "${settings_d}/"
 	jq -n --arg pause_image "${pause_image}" '[
-		{"op": "replace", "path": "/common/image_layer_verification", "value": "host-erofs-dm-verity"},
-		{"op": "replace", "path": "/common/root_path",
-		 "value": "/run/kata-containers/shared/containers/passthrough/$(bundle-id)/rootfs"},
-		{"op": "replace", "path": "/cluster_config/guest_pull", "value": false},
 		{"op": "replace", "path": "/cluster_config/pause_container_image", "value": $pause_image}
-	]' > "${settings_d}/30-host-erofs-dm-verity-drop-in.json"
+	]' > "${settings_d}/30-host-erofs-dm-verity-pause-image-drop-in.json"
 }
 
 # If auto-generated policy testing is enabled, make a copy of the genpolicy settings
