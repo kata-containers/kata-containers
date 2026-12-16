@@ -52,8 +52,24 @@ const DEFAULT_SUBSYSTEM: &str = "root";
 // Creates a logger which prints human-readable text to stdout (not stderr),
 // so redirects like `kata-ctl check all >/dev/null` silence INFO lines.
 pub fn create_term_logger(level: slog::Level) -> (slog::Logger, slog_async::AsyncGuard) {
-    let decorator = slog_term::TermDecorator::new().stdout().build();
-    // Map BrokenPipe to Ok before Fuse: Fuse panics on EPIPE when stdout is a
+    create_term_logger_to(level, true)
+}
+
+// Same as create_term_logger, but to stderr — for commands that own stdout (e.g. kata-ctl env).
+pub fn create_term_logger_stderr(level: slog::Level) -> (slog::Logger, slog_async::AsyncGuard) {
+    create_term_logger_to(level, false)
+}
+
+fn create_term_logger_to(
+    level: slog::Level,
+    to_stdout: bool,
+) -> (slog::Logger, slog_async::AsyncGuard) {
+    let decorator = if to_stdout {
+        slog_term::TermDecorator::new().stdout().build()
+    } else {
+        slog_term::TermDecorator::new().stderr().build()
+    };
+    // Map BrokenPipe to Ok before Fuse: Fuse panics on EPIPE when the stream is a
     // closed pipe (`cmd | head`). Other IO errors still panic via Fuse.
     let term_drain = IgnoreBrokenPipe(slog_term::CompactFormat::new(decorator).build()).fuse();
 
