@@ -232,10 +232,11 @@
             "nvidia": {
                 "gpu_anno_value_regex": "^nvidia\\.com/gpu=[0-9]+$",
                 "gpu_gk_device_type": "vfio-pci-gk",
-                "pgpu_resource_keys": [
-                    "nvidia.com/gpu",
-                    "nvidia.com/pgpu"
-                ]
+                "pgpu_resource_keys": [],
+                "gpu_resource_counts": {
+                    "nvidia.com/gpu": 1,
+                    "nvidia.com/pgpu": 1
+                }
             }
         }
     },
