@@ -7,6 +7,7 @@ version = "0.1.0"
 
 [dev-dependencies]
 hypervisor = { features = ["qemu"], workspace = true }
+netns-rs = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 
