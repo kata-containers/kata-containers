@@ -62,3 +62,25 @@ sudo cat > /opt/kata/share/defaults/kata-containers/runtimes/qemu/config.d/50-me
 default_memory = 4096
 EOF
 ```
+
+#### Enabling Transparent Hugepages
+
+The guest kernel is built with Transparent Hugepage (THP) support, which is
+disabled by default. To enable it for memory regions marked with
+`madvise(MADV_HUGEPAGE)`:
+
+```bash
+sudo cat > /opt/kata/share/defaults/kata-containers/runtimes/qemu/config.d/50-thp.toml << 'EOF'
+[hypervisor.qemu]
+kernel_params = "transparent_hugepage=madvise"
+EOF
+```
+
+!!! note
+    THP in the guest only improves performance when the host also backs the
+    guest memory with huge pages.
+
+!!! warning
+    `kernel_params` in a drop-in file replaces the value set by earlier files,
+    including `30-kernel-params.toml`. Include those parameters in the new
+    value to keep them.
