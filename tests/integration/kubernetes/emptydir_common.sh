@@ -120,6 +120,7 @@ apply_emptydir_pod() {
 # The size limit, write size and eviction wait are identical for every backend,
 # so they stay internal here instead of being passed in by each test.
 run_emptydir_size_limit_eviction_test() {
+	local pre_write_check="${1:-}"
 	local accounting_wait_time="${wait_time}"
 	local eviction_wait_time=120
 	local events
@@ -134,6 +135,10 @@ run_emptydir_size_limit_eviction_test() {
 	set_emptydir_size_limit "${size_limit}"
 	apply_emptydir_pod
 	kubectl wait --for=condition=Ready --timeout="${timeout}" pod "${pod_name}"
+
+	if [[ -n "${pre_write_check}" ]]; then
+		"${pre_write_check}"
+	fi
 
 	pod_exec "${pod_name}" sh -c "${write_command}" || true
 
