@@ -68,7 +68,8 @@ fn real_main() -> Result<i32> {
         } else {
             logging::create_logger(crate_name!(), crate_name!(), log_level, io::stdout())
         }
-    } else if env_owns_stdout {
+    // exec also owns stdout (guest command output); keep human-readable logs on stderr.
+    } else if env_owns_stdout || matches!(&args.command, Some(Commands::Exec(_))) {
         logging::create_term_logger_stderr(log_level)
     } else {
         logging::create_term_logger(log_level)
