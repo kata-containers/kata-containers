@@ -75,8 +75,7 @@ impl Container {
             &ctrd_client,
             crate::registry::derive_verity_hashes(config),
         )
-        .await
-        .unwrap();
+        .await?;
 
         // Find the last layer with an /etc/* file, respecting whiteouts.
         info!("Parsing users and groups in image layers");
