@@ -21,3 +21,19 @@ containerd's sandbox controller does not use the CRI `runtime_path` override
 when starting the shim. This supports custom installation directories and
 handler names without adding shim aliases to the containerd service's PATH.
 Each handler retains its own `options.ConfigPath`.
+
+Before writing a handler that uses SandboxAPI, kata-deploy asks the running
+daemon, through containerd's introspection service, whether its `shim` sandbox
+controller is there and initialized; no `ctr` installation is required. The
+query is bounded. A missing, disabled or failed controller, or a daemon that
+cannot be reached, fails the installation with the reason.
+
+When SandboxAPI is requested, the install CRI stage mounts the socket's parent
+directory read-only and probes the distro-aware `containerd.runtimeSocket`.
+A missing socket does not prevent the install pod from starting, so that the
+failure is reported by kata-deploy itself. With `selinux.enabled` on an
+enforcing node, the confined CRI stage is not allowed to connect to that
+socket, so a `shim` request fails there too; this change does not broaden the
+SELinux policy.
+Explicitly empty custom-runtime settings select `podsandbox`; omission inherits
+the base setting.
