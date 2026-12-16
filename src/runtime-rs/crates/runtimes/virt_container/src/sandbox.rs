@@ -1545,7 +1545,15 @@ impl Sandbox for VirtSandbox {
 
         // start vm
         inner.vmm_start_attempted = true;
-        let started = self.hypervisor.start_vm(10_000).await.context("start vm");
+        let started = self
+            .hypervisor
+            .start_vm(hypervisor::VmStartOptions {
+                timeout: 10_000,
+                restore: None,
+            })
+            .await
+            .context("start vm");
+
         // Cleanup waits for a VMM's exit to be confirmed, and one that was
         // never spawned has none.
         if started.as_ref().is_err_and(|err| err.is::<VmmNotSpawned>()) {
@@ -1809,7 +1817,10 @@ impl Sandbox for VirtSandbox {
         inner.vmm_start_attempted = true;
         let started = self
             .hypervisor
-            .start_vm(10_000)
+            .start_vm(hypervisor::VmStartOptions {
+                timeout: 10_000,
+                restore: None,
+            })
             .await
             .context("start template vm");
         // Cleanup waits for a VMM's exit to be confirmed, and one that was
