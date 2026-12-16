@@ -57,6 +57,37 @@ part of every Kata Containers release. Two flavours are available:
 | `quay.io/kata-containers/kata-monitor:<release-version>` (also mirrored to `ghcr.io/kata-containers/kata-monitor`) | Released image, built and pushed by the Kata Containers release workflow. A `latest` tag tracks the most recent release. |
 | `quay.io/kata-containers/kata-monitor-ci:latest` (also mirrored to `ghcr.io/kata-containers/kata-monitor-ci`) | Testing image, rebuilt and pushed from every commit landing on `main`. Use this only for evaluation against unreleased changes. |
 
+!!! warning "Monitor access under enforcing SELinux"
+
+    For QEMU and Cloud Hypervisor, `runtime-rs` labels each sandbox's runtime
+    directory with that sandbox's MCS categories. A confined `kata-monitor`
+    container, such as one running as `container_t` with unrelated categories,
+    cannot reach the shim management sockets in those directories. Sandbox
+    metrics can therefore be missing even while the monitor's HTTP endpoint
+    responds. This affects the Helm chart, the standalone manifest, and monitor
+    deployments managed by operators.
+
+    No dedicated SELinux policy for the monitor is supplied. Administrators who
+    need the monitor on enforcing nodes must explicitly configure a suitable
+    domain. For example, where the host policy provides `spc_t`, the Helm values
+    below select it. For the standalone manifest, set the same `seLinuxOptions`
+    under the monitor container's `securityContext`.
+
+    ```yaml title="values.yaml"
+    monitor:
+      enabled: true
+      securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
+    ```
+
+    Use `spc_t` only for a trusted monitor: it removes normal container SELinux
+    confinement. The monitor already has direct access to the CRI socket, and a
+    read-only socket mount does not restrict which API operations it can request.
+    Selecting this domain does not provide read-only CRI access. Confined monitor
+    support requires a separate redesign of its access to runtime services.
+
 `kata-monitor` can be started on the cluster as follows:
 
 > **Note**: The manifest below runs kata-monitor over plain HTTP by default.

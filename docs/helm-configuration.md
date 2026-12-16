@@ -1240,6 +1240,14 @@ and the right blast radius.
     doing anything, and the runtime ignores the requested domains. So the value is
     safe to set once for a mixed cluster rather than per node pool.
 
+!!! warning "The monitor needs separate SELinux configuration"
+
+    `selinux.enabled` configures the installer domains only. It does not grant
+    `kata-monitor` access to sandbox runtime directories with different MCS
+    categories. On enforcing nodes, a confined monitor can therefore lose sandbox
+    metrics. See the [monitor SELinux limitation and explicit domain override](how-to/how-to-set-prometheus-in-k8s.md#configure-kata-monitor)
+    before enabling `monitor.enabled`.
+
 ### What it needs, and what it changes on the node
 
 Loading a policy module is itself privileged, so the chart adds one privileged
