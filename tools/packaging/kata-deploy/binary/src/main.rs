@@ -1373,6 +1373,7 @@ async fn install_stage_host_check(
     if runtime != "crio" {
         runtime::containerd::containerd_snapshotter_version_check(config).await?;
         runtime::containerd::snapshotter_handler_mapping_validation_check(config)?;
+        runtime::containerd::containerd_sandboxer_check(config).await?;
     }
 
     let use_drop_in =

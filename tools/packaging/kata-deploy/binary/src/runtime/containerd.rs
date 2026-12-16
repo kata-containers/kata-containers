@@ -26,9 +26,64 @@ struct ContainerdRuntimeParams {
     container_annotations: String,
     /// Optional snapshotter to configure
     snapshotter: Option<String>,
+    /// Effective SandboxAPI selection for this handler.
+    sandbox_api: SandboxApiConfig,
+}
+
+#[derive(Default)]
+struct SandboxApiConfig {
+    enabled: bool,
 }
 
 const DEFAULT_CONTAINER_ANNOTATIONS: &str = "[\"io.kubernetes.container.terminationMessage*\"]";
+
+/// Whether the handler uses the shim sandboxer. Asking for it where it cannot
+/// work is an error: a handler quietly left on podsandbox would run its pods
+/// through an API the agent policy was not generated for.
+async fn sandbox_api_requested(config: &Config, base: &str, custom: Option<&str>) -> Result<bool> {
+    if config.containerd_sandboxer_for(base, custom)? != "shim" {
+        return Ok(false);
+    }
+    if !utils::is_rust_shim(base) {
+        anyhow::bail!(
+            "The shim sandboxer was requested for {base}, but the Go runtime does not implement Sandbox API"
+        );
+    }
+    let version = config.resolve_container_runtime_version().await?;
+    if !super::manager::containerd_version_is_2_or_newer(&version) {
+        anyhow::bail!(
+            "The shim sandboxer was requested for {base}, but it needs containerd 2 or newer and this node runs {version}"
+        );
+    }
+    Ok(true)
+}
+
+pub async fn containerd_sandboxer_check(config: &Config) -> Result<()> {
+    for shim in &config.shims_for_arch {
+        sandbox_api_requested(config, shim, None).await?;
+    }
+    if config.custom_runtimes_enabled {
+        for runtime in &config.custom_runtimes {
+            sandbox_api_requested(
+                config,
+                &runtime.base_config,
+                runtime.containerd_sandboxer.as_deref(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn effective_sandbox_api(
+    config: &Config,
+    base: &str,
+    custom: Option<&str>,
+) -> Result<SandboxApiConfig> {
+    Ok(SandboxApiConfig {
+        enabled: sandbox_api_requested(config, base, custom).await?,
+    })
+}
 
 fn format_toml_string_array(values: &[String]) -> String {
     let quoted: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
@@ -357,7 +412,23 @@ fn write_containerd_runtime_config(
         params.runtime_name
     );
     let runtime_options_table = format!("{runtime_table}.options");
-    let runtime_type = format!("\"io.containerd.{}.v2\"", params.runtime_name);
+    log::info!(
+        "Configuring containerd handler {} with sandboxer={}",
+        params.runtime_name,
+        if params.sandbox_api.enabled {
+            "shim"
+        } else {
+            "podsandbox"
+        }
+    );
+    // SandboxAPI resolves the shim from Runtime.Name (runtime_type), not the
+    // CRI-only runtime_path override. Absolute runtime names are supported by
+    // containerd and avoid handler-specific shim aliases on containerd's PATH.
+    let runtime_type = if params.sandbox_api.enabled {
+        params.runtime_path.clone()
+    } else {
+        format!("\"io.containerd.{}.v2\"", params.runtime_name)
+    };
 
     toml_utils::set_toml_value(
         config_file,
@@ -368,6 +439,15 @@ fn write_containerd_runtime_config(
         config_file,
         &format!("{runtime_table}.runtime_path"),
         &params.runtime_path,
+    )?;
+    toml_utils::set_toml_value(
+        config_file,
+        &format!("{runtime_table}.sandboxer"),
+        if params.sandbox_api.enabled {
+            "\"shim\""
+        } else {
+            "\"podsandbox\""
+        },
     )?;
     toml_utils::set_toml_value(
         config_file,
@@ -431,6 +511,7 @@ pub async fn configure_containerd_runtime(
     let configuration = format!("configuration-{shim}");
 
     let paths = config.get_containerd_paths(runtime).await?;
+    let sandbox_api = effective_sandbox_api(config, shim, None).await?;
     let configuration_file = get_containerd_output_path(&paths);
     let pluginid = match paths.plugin_id.as_deref() {
         Some(plugin_id) => plugin_id,
@@ -490,6 +571,7 @@ pub async fn configure_containerd_runtime(
         pod_annotations,
         container_annotations,
         snapshotter,
+        sandbox_api,
     };
 
     write_containerd_runtime_config(&configuration_file, pluginid, &params)?;
@@ -515,7 +597,10 @@ pub async fn configure_custom_containerd_runtime(
         custom_runtime.handler
     );
 
+    let base = &custom_runtime.base_config;
     let paths = config.get_containerd_paths(runtime).await?;
+    let sandbox_api =
+        effective_sandbox_api(config, base, custom_runtime.containerd_sandboxer.as_deref()).await?;
     let configuration_file = get_containerd_output_path(&paths);
     let pluginid = match paths.plugin_id.as_deref() {
         Some(plugin_id) => plugin_id,
@@ -566,6 +651,7 @@ pub async fn configure_custom_containerd_runtime(
         pod_annotations,
         container_annotations,
         snapshotter,
+        sandbox_api,
     };
 
     write_containerd_runtime_config(&configuration_file, pluginid, &params)?;
@@ -1133,6 +1219,105 @@ pub fn snapshotter_handler_mapping_validation_check(config: &Config) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sandbox_api_request_is_honoured_or_refused() {
+        let base = "qemu-runtime-rs";
+        let mut config = test_config(base, "/opt/kata");
+        config.sandboxer_handler_mapping_for_arch = Some(format!("{base}:shim"));
+        config.container_runtime_version = Some("containerd://2.3.3".into());
+        assert!(sandbox_api_requested(&config, base, None).await.unwrap());
+        assert!(!sandbox_api_requested(&config, base, Some("podsandbox"))
+            .await
+            .unwrap());
+        containerd_sandboxer_check(&config).await.unwrap();
+
+        for version in ["unknown", "containerd://1.7.30"] {
+            config.container_runtime_version = Some(version.into());
+            let error = sandbox_api_requested(&config, base, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("containerd 2 or newer"));
+            assert!(containerd_sandboxer_check(&config).await.is_err());
+            // Nothing to refuse when the shim sandboxer was not asked for.
+            assert!(!sandbox_api_requested(&config, base, Some("podsandbox"))
+                .await
+                .unwrap());
+        }
+
+        config.container_runtime_version = Some("containerd://2.3.3".into());
+        let error = sandbox_api_requested(&config, "qemu", Some("shim"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Go runtime"));
+    }
+
+    #[tokio::test]
+    async fn sandboxer_check_covers_custom_runtimes() {
+        let mut config = test_config("qemu", "/opt/kata");
+        config.container_runtime_version = Some("containerd://2.3.3".into());
+        config.custom_runtimes_enabled = true;
+        config.custom_runtimes = vec![CustomRuntime {
+            handler: "kata-custom".to_string(),
+            base_config: "qemu".to_string(),
+            drop_in_file: None,
+            containerd_snapshotter: None,
+            containerd_sandboxer: Some("shim".to_string()),
+            crio_pull_type: None,
+            debug_variant: false,
+            devkit: false,
+        }];
+        assert!(containerd_sandboxer_check(&config).await.is_err());
+        config.custom_runtimes_enabled = false;
+        containerd_sandboxer_check(&config).await.unwrap();
+    }
+
+    #[test]
+    fn sandbox_api_handlers_use_absolute_shim_path_for_all_schemas_and_aliases() {
+        // Config schema 2 can be used by containerd 2; schema alone is not a
+        // SandboxAPI capability check. Custom/debug names inherit their base.
+        for plugin in [CONTAINERD_V2_CRI_PLUGIN_ID, CONTAINERD_V3_RUNTIME_PLUGIN_ID] {
+            for handler in [
+                "kata-qemu-nvidia-cpu-runtime-rs",
+                "kata-custom",
+                "kata-nvidia-debug-beta",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("containerd.toml");
+                fs::write(&file, "").unwrap();
+                let mut params = make_params(handler, None);
+                params.runtime_path =
+                    "\"/opt/kata-beta/runtime-rs/bin/containerd-shim-kata-v2\"".into();
+                params.config_path = format!("\"/opt/kata-beta/share/defaults/kata-containers/custom-runtimes/{handler}/configuration-qemu-nvidia-cpu-runtime-rs.toml\"");
+                params.sandbox_api.enabled = true;
+                write_containerd_runtime_config(&file, plugin, &params).unwrap();
+                let table = format!("{}.{}", containerd_runtimes_table(plugin), handler);
+                assert_eq!(
+                    toml_utils::get_toml_value(&file, &format!("{table}.sandboxer")).unwrap(),
+                    "shim"
+                );
+                assert_eq!(
+                    toml_utils::get_toml_value(&file, &format!("{table}.runtime_type")).unwrap(),
+                    "/opt/kata-beta/runtime-rs/bin/containerd-shim-kata-v2"
+                );
+                assert_eq!(
+                    toml_utils::get_toml_value(&file, &format!("{table}.options.ConfigPath"))
+                        .unwrap(),
+                    params.config_path.trim_matches('"')
+                );
+                params.sandbox_api.enabled = false;
+                write_containerd_runtime_config(&file, plugin, &params).unwrap();
+                assert_eq!(
+                    toml_utils::get_toml_value(&file, &format!("{table}.sandboxer")).unwrap(),
+                    "podsandbox"
+                );
+                assert_eq!(
+                    toml_utils::get_toml_value(&file, &format!("{table}.runtime_type")).unwrap(),
+                    format!("io.containerd.{handler}.v2")
+                );
+            }
+        }
+    }
     use crate::artifacts::install::tests::test_config;
     use crate::config::CustomRuntime;
     use crate::utils::toml as toml_utils;
@@ -1152,6 +1337,7 @@ mod tests {
             base_config: "qemu".to_string(),
             drop_in_file: None,
             containerd_snapshotter: None,
+            containerd_sandboxer: None,
             crio_pull_type: None,
             debug_variant: false,
             devkit: false,
@@ -1196,6 +1382,7 @@ mod tests {
             pod_annotations: "[\"io.katacontainers.config.agent.*\"]".to_string(),
             container_annotations: "[\"io.kubernetes.container.terminationMessage*\"]".to_string(),
             snapshotter: snapshotter.map(|s| s.to_string()),
+            sandbox_api: SandboxApiConfig::default(),
         }
     }
 
@@ -1319,6 +1506,7 @@ mod tests {
             pod_annotations: pod_annotations_for_kata_config(&config_file, &[]).unwrap(),
             container_annotations: DEFAULT_CONTAINER_ANNOTATIONS.to_string(),
             snapshotter: None,
+            sandbox_api: SandboxApiConfig::default(),
         };
 
         write_containerd_runtime_config(&containerd_file, pluginid, &params).unwrap();
