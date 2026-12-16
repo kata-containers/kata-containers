@@ -5,14 +5,17 @@
 //
 
 use super::{
-    ContainerConfig, ContainerID, ContainerProcess, ExecProcessRequest, KillRequest,
-    ResizePTYRequest, SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest,
+    CheckpointSandboxRequest, ContainerConfig, ContainerID, ContainerProcess,
+    CreateSandboxRequest as InternalCreateSandboxRequest, ExecProcessRequest, KillRequest,
+    PrepareRestoreOptions, ResizePTYRequest, RestoreSandboxRequest, SandboxCheckpointTask,
+    SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest, SandboxRestoreTask,
     SandboxStatusRequest, ShutdownRequest, StopSandboxRequest, TaskRequest, UpdateRequest,
     DEFAULT_SHM_SIZE,
 };
 
 use kata_types::{annotations::cri_containerd, mount::Mount};
 use std::{
+    collections::HashMap,
     convert::{From, TryFrom},
     path::PathBuf,
 };
@@ -115,37 +118,56 @@ fn get_cgroup_parent(config: &cri_api_v1::PodSandboxConfig) -> Option<String> {
         .filter(|parent| !parent.is_empty())
 }
 
-// There're a lot of information to create a sandbox from CreateSandboxRequest and the internal PodSandboxConfig.
-// At present, we only take out part of it to build SandboxConfig.
+// Build the sandbox from PodSandboxConfig when options are provided. Direct
+// Sandbox API callers may omit options and use the request fields instead.
 impl TryFrom<sandbox_api::CreateSandboxRequest> for SandboxRequest {
     type Error = anyhow::Error;
     fn try_from(from: sandbox_api::CreateSandboxRequest) -> Result<Self> {
-        let type_url = from.options.type_url.clone();
-        if type_url != SANDBOX_API_V1 {
-            return Err(anyhow!(format!("unsupported type url: {}", type_url)));
+        let (hostname, dns, annotations, cgroup_parent) = if from.has_options() {
+            let type_url = from.options.type_url.clone();
+            if type_url != SANDBOX_API_V1 {
+                return Err(anyhow!(format!("unsupported type url: {}", type_url)));
+            }
+
+            let mut config = cri_api_v1::PodSandboxConfig::parse_from_bytes(&from.options.value)?;
+            update_metadata_annotations(&mut config);
+            update_resource_annotation(&mut config);
+            let cgroup_parent = get_cgroup_parent(&config);
+            let dns = config
+                .dns_config
+                .into_option()
+                .map(dns_config_to_resolv_conf)
+                .unwrap_or_default();
+            (config.hostname, dns, config.annotations, cgroup_parent)
+        } else {
+            (
+                from.sandbox_id.clone(),
+                Vec::new(),
+                from.annotations.clone(),
+                None,
+            )
         };
 
-        let mut config = cri_api_v1::PodSandboxConfig::parse_from_bytes(&from.options.value)?;
-        update_metadata_annotations(&mut config);
-        update_resource_annotation(&mut config);
-        let cgroup_parent = get_cgroup_parent(&config);
+        let prepare_restore =
+            from.prepare_restore
+                .into_option()
+                .map(|prepare| PrepareRestoreOptions {
+                    checkpoint_path: prepare.checkpoint_path,
+                    options: prepare.options,
+                    operation_id: prepare.operation_id,
+                    container_names: prepare.containers.into_iter().map(|c| c.name).collect(),
+                });
 
-        let dns = config
-            .dns_config
-            .into_option()
-            .map(dns_config_to_resolv_conf)
-            .unwrap_or_default();
-
-        Ok(SandboxRequest::CreateSandbox(Box::new(SandboxConfig {
+        let sandbox_config = SandboxConfig {
             sandbox_id: from.sandbox_id.clone(),
-            hostname: config.hostname,
+            hostname,
             dns,
             network_env: SandboxNetworkEnv {
                 netns: Some(from.netns_path),
                 network_created: false,
             },
             cgroup_parent,
-            annotations: config.annotations.clone(),
+            annotations: annotations.clone(),
             hooks: None,
             state: runtime_spec::State {
                 version: Default::default(),
@@ -153,11 +175,18 @@ impl TryFrom<sandbox_api::CreateSandboxRequest> for SandboxRequest {
                 status: runtime_spec::ContainerState::Creating,
                 pid: 0,
                 bundle: from.bundle_path,
-                annotations: config.annotations,
+                annotations,
             },
             shm_size: DEFAULT_SHM_SIZE,
             config_path: None,
-        })))
+        };
+
+        Ok(SandboxRequest::CreateSandbox(Box::new(
+            InternalCreateSandboxRequest {
+                sandbox_config,
+                prepare_restore,
+            },
+        )))
     }
 }
 
@@ -223,6 +252,92 @@ impl TryFrom<sandbox_api::ShutdownSandboxRequest> for SandboxRequest {
         Ok(SandboxRequest::ShutdownSandbox(SandboxID {
             sandbox_id: from.sandbox_id,
         }))
+    }
+}
+
+impl TryFrom<sandbox_api::CheckpointSandboxRequest> for SandboxRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(from: sandbox_api::CheckpointSandboxRequest) -> Result<Self> {
+        let metadata = from
+            .extensions
+            .get("io.containerd.cri.pod-checkpoint")
+            .ok_or_else(|| anyhow!("missing Pod checkpoint extension"))?;
+        let checkpoint = sandbox_api::PodCheckpointMetadata::parse_from_bytes(&metadata.value)
+            .context("decode Pod checkpoint extension")?;
+        Ok(SandboxRequest::CheckpointSandbox(
+            CheckpointSandboxRequest {
+                sandbox_id: from.sandbox_id,
+                operation_id: checkpoint.operation_id,
+                output_path: from.path,
+                tasks: from
+                    .containers
+                    .into_iter()
+                    .map(|c| SandboxCheckpointTask {
+                        checkpoint_key: c.name,
+                        task_id: c.id,
+                        rootfs_device_ids: Vec::new(),
+                    })
+                    .collect(),
+                options: from.annotations,
+                operation_timeout: None,
+            },
+        ))
+    }
+}
+
+impl TryFrom<sandbox_api::RestoreSandboxRequest> for SandboxRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(from: sandbox_api::RestoreSandboxRequest) -> Result<Self> {
+        let metadata = from
+            .extensions
+            .get("io.containerd.cri.pod-restore")
+            .ok_or_else(|| anyhow!("missing Pod restore extension"))?;
+        let prepare = sandbox_api::SandboxPrepareRestoreOptions::parse_from_bytes(&metadata.value)
+            .context("decode Pod restore extension")?;
+        let sandbox_id = from.sandbox_id;
+        let sandbox_config = SandboxConfig {
+            sandbox_id: sandbox_id.clone(),
+            cgroup_parent: None,
+            hostname: sandbox_id.clone(),
+            dns: Vec::new(),
+            network_env: SandboxNetworkEnv {
+                netns: None,
+                network_created: false,
+            },
+            annotations: HashMap::new(),
+            hooks: None,
+            state: runtime_spec::State {
+                version: Default::default(),
+                id: sandbox_id.clone(),
+                status: runtime_spec::ContainerState::Creating,
+                pid: 0,
+                bundle: String::new(),
+                annotations: HashMap::new(),
+            },
+            shm_size: DEFAULT_SHM_SIZE,
+            config_path: None,
+        };
+        let tasks = from
+            .containers
+            .into_iter()
+            .map(|c| SandboxRestoreTask {
+                checkpoint_key: c.name,
+                task_id: c.id,
+            })
+            .collect();
+        Ok(SandboxRequest::RestoreSandbox(Box::new(
+            RestoreSandboxRequest {
+                sandbox_id,
+                operation_id: prepare.operation_id,
+                sandbox_config,
+                checkpoint_path: from.path,
+                options: from.annotations,
+                tasks,
+                operation_timeout: None,
+            },
+        )))
     }
 }
 
@@ -406,7 +521,7 @@ mod tests {
             panic!("expected create sandbox request");
         };
 
-        config.dns
+        config.sandbox_config.dns
     }
 
     #[test]
@@ -443,7 +558,7 @@ mod tests {
             ..Default::default()
         };
         match SandboxRequest::try_from(request).unwrap() {
-            SandboxRequest::CreateSandbox(config) => *config,
+            SandboxRequest::CreateSandbox(config) => config.sandbox_config,
             _ => panic!("expected create sandbox request"),
         }
     }
@@ -600,5 +715,153 @@ mod tests {
             assert_eq!(sandbox.annotations, annotations);
             assert_eq!(sandbox.state.annotations, annotations);
         }
+    }
+
+    #[test]
+    fn create_sandbox_without_options_uses_sandbox_id_as_hostname() {
+        let mut request = sandbox_api::CreateSandboxRequest::new();
+        request.sandbox_id = "sandbox-id".into();
+        request.bundle_path = "/run/kata/sandbox-id".into();
+        request.netns_path = "/run/netns/sandbox-id".into();
+        request.annotations.insert(
+            "io.katacontainers.config.hypervisor.default_vcpus".into(),
+            "2".into(),
+        );
+
+        let request = SandboxRequest::try_from(request).unwrap();
+        let SandboxRequest::CreateSandbox(config) = request else {
+            panic!("expected create sandbox request");
+        };
+
+        let config = config.sandbox_config;
+        assert_eq!(config.sandbox_id, "sandbox-id");
+        assert_eq!(config.hostname, "sandbox-id");
+        assert!(config.dns.is_empty());
+        assert_eq!(
+            config.network_env.netns.as_deref(),
+            Some("/run/netns/sandbox-id")
+        );
+        assert_eq!(config.state.bundle, "/run/kata/sandbox-id");
+        assert_eq!(
+            config
+                .annotations
+                .get("io.katacontainers.config.hypervisor.default_vcpus")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(config.annotations, config.state.annotations);
+    }
+
+    #[test]
+    fn create_sandbox_rejects_unknown_options_type() {
+        let mut options = protobuf::well_known_types::any::Any::new();
+        options.type_url = "example.test.UnknownSandboxConfig".into();
+
+        let mut request = sandbox_api::CreateSandboxRequest::new();
+        request.options = protobuf::MessageField::some(options);
+
+        let error = SandboxRequest::try_from(request).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported type url: example.test.UnknownSandboxConfig"));
+    }
+
+    #[test]
+    fn create_sandbox_with_cri_options_preserves_cri_config_precedence() {
+        let mut config = cri_api_v1::PodSandboxConfig::new();
+        config.hostname = "cri-hostname".into();
+        config
+            .annotations
+            .insert("annotation-source".into(), "cri".into());
+        config
+            .annotations
+            .insert("example.test.annotation".into(), "value".into());
+
+        let mut options = protobuf::well_known_types::any::Any::new();
+        options.type_url = SANDBOX_API_V1.into();
+        options.value = config.write_to_bytes().unwrap();
+
+        let mut request = sandbox_api::CreateSandboxRequest::new();
+        request.sandbox_id = "sandbox-id".into();
+        request
+            .annotations
+            .insert("annotation-source".into(), "request".into());
+        request.options = protobuf::MessageField::some(options);
+
+        let request = SandboxRequest::try_from(request).unwrap();
+        let SandboxRequest::CreateSandbox(config) = request else {
+            panic!("expected create sandbox request");
+        };
+
+        assert_eq!(config.sandbox_config.hostname, "cri-hostname");
+        assert_eq!(
+            config
+                .sandbox_config
+                .annotations
+                .get("example.test.annotation")
+                .map(String::as_str),
+            Some("value")
+        );
+        assert_eq!(
+            config
+                .sandbox_config
+                .annotations
+                .get("annotation-source")
+                .map(String::as_str),
+            Some("cri")
+        );
+    }
+
+    #[test]
+    fn create_sandbox_preserves_typed_prepare_restore() {
+        let mut request = sandbox_api::CreateSandboxRequest::new();
+        request.prepare_restore =
+            protobuf::MessageField::some(sandbox_api::SandboxPrepareRestoreOptions {
+                checkpoint_path: "/checkpoints/pod-a".into(),
+                operation_id: "restore-a".into(),
+                options: vec![("runtime-asset-identity".into(), "asset-a".into())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
+
+        let request = SandboxRequest::try_from(request).unwrap();
+        let SandboxRequest::CreateSandbox(request) = request else {
+            panic!("expected create sandbox request");
+        };
+        let prepare = request.prepare_restore.expect("prepare restore");
+        assert_eq!(prepare.checkpoint_path, "/checkpoints/pod-a");
+        assert_eq!(prepare.operation_id, "restore-a");
+        assert_eq!(
+            prepare.options.get("runtime-asset-identity"),
+            Some(&"asset-a".to_string())
+        );
+    }
+
+    #[test]
+    fn restore_sandbox_uses_typed_extension() {
+        let mut request = sandbox_api::RestoreSandboxRequest::new();
+        request.sandbox_id = "sandbox-id".into();
+        request.path = "/checkpoints/pod-a".into();
+        let metadata = sandbox_api::SandboxPrepareRestoreOptions {
+            operation_id: "restore-a".into(),
+            ..Default::default()
+        };
+        request.extensions.insert(
+            "io.containerd.cri.pod-restore".into(),
+            protobuf::well_known_types::any::Any {
+                value: metadata.write_to_bytes().unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let request = SandboxRequest::try_from(request).unwrap();
+        let SandboxRequest::RestoreSandbox(request) = request else {
+            panic!("expected restore sandbox request");
+        };
+
+        assert_eq!(request.sandbox_config.sandbox_id, "sandbox-id");
+        assert_eq!(request.operation_id, "restore-a");
+        assert_eq!(request.checkpoint_path, "/checkpoints/pod-a");
     }
 }
