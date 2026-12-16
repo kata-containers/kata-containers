@@ -1635,6 +1635,16 @@ mod tests {
             (vec![("nvidia.com/gpu", "invalid")], None),
             (vec![("nvidia.com/gpu", "-1")], None),
             (vec![("nvidia.com/gpu", "0")], Some(0)),
+            (vec![("nvidia.com/nvlink-2gpu", "1")], Some(2)),
+            (vec![("nvidia.com/nvlink-4gpu", "1")], Some(4)),
+            (vec![("nvidia.com/nvlink-8gpu", "1")], Some(8)),
+            (vec![("nvidia.com/nvlink-4gpu", "2")], Some(8)),
+            (
+                vec![("nvidia.com/gpu", "1"), ("nvidia.com/nvlink-2gpu", "2")],
+                Some(5),
+            ),
+            (vec![("nvidia.com/nvlink-16gpu", "1")], None),
+            (vec![("other.com/nvlink-8gpu", "1")], None),
         ] {
             let container = Container {
                 resources: Some(ResourceRequirements {

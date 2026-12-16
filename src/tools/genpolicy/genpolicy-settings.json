@@ -235,7 +235,10 @@
                 "pgpu_resource_keys": [],
                 "gpu_resource_counts": {
                     "nvidia.com/gpu": 1,
-                    "nvidia.com/pgpu": 1
+                    "nvidia.com/pgpu": 1,
+                    "nvidia.com/nvlink-2gpu": 2,
+                    "nvidia.com/nvlink-4gpu": 4,
+                    "nvidia.com/nvlink-8gpu": 8
                 }
             }
         }

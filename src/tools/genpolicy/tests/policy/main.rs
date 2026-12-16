@@ -629,6 +629,50 @@ mod tests {
     #[tokio::test]
     async fn test_create_container_gpu_vfio_cdi() {
         runtests("createcontainer/gpu_vfio_cdi").await;
+
+        // Run these variants sequentially because prepare_workdir reuses the
+        // same directory for invocations with the same fixture and case file.
+        // One two-GPU partition must satisfy the same positive and negative
+        // device/CDI checks as two individually requested GPUs.
+        runtests_variant(
+            "createcontainer/gpu_vfio_cdi",
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/spec/containers/0/resources/limits",
+                    "value": {"nvidia.com/nvlink-2gpu": "1"}
+                }])),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        for size in [4, 8] {
+            let mut request_patch = vec![serde_json::json!({
+                "op": "replace", "path": "/devices", "value": []
+            })];
+            for index in 2..size {
+                request_patch.push(serde_json::json!({
+                    "op": "add",
+                    "path": format!("/OCI/Annotations/cdi.k8s.io~1vfio{}", index + 1),
+                    "value": format!("nvidia.com/gpu={index}")
+                }));
+            }
+            runtests_variant(
+                "createcontainer/gpu_vfio_cdi",
+                &Variant {
+                    pod_patch: json_patch(serde_json::json!([{
+                        "op": "replace",
+                        "path": "/spec/containers/0/resources/limits",
+                        "value": {format!("nvidia.com/nvlink-{size}gpu"): "1"}
+                    }])),
+                    request_patch: json_patch(serde_json::Value::Array(request_patch)),
+                    cases: "nvlink-testcases.json",
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

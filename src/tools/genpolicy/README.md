@@ -67,8 +67,11 @@ CDI annotations, and resource names absent from the mapping are not treated
 as GPU requests.
 
 The default settings count `nvidia.com/gpu` and `nvidia.com/pgpu` as one GPU
-each. Override the mapping for a device plugin using different resource
-names, or advertising resources that stand for several GPUs.
+each, and the NVLink partition resources `nvidia.com/nvlink-2gpu`,
+`nvidia.com/nvlink-4gpu`, and `nvidia.com/nvlink-8gpu` as two, four, and
+eight GPUs. For example, `nvidia.com/nvlink-8gpu: 1` generates policy entries
+for eight GPUs. Override the mapping for a device plugin using different
+resource names or partition sizes.
 
 The older `devices.vfio.nvidia.pgpu_resource_keys` list is deprecated but
 still accepted, and it is empty in the default settings. When the settings
@@ -101,6 +104,10 @@ default settings, where that list is empty, this drop-in is enough:
   { "op": "remove", "path": "/devices/vfio/nvidia/gpu_resource_counts/nvidia.com~1pgpu" }
 ]
 ```
+
+Use settings matching the device plugin's advertised partition layout; the
+policy checks the number of passed-through GPUs and their CDI annotations,
+while provisioning and allocation determine the NVLink topology.
 
 # Integration tests
 
