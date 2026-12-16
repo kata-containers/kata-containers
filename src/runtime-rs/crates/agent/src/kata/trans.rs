@@ -23,10 +23,10 @@ use crate::{
         OnlineCPUMemRequest, PidsStats, ReadStreamRequest, ReadStreamResponse,
         RemoveContainerRequest, ReseedRandomDevRequest, ResizeVolumeRequest, Route, Routes,
         SetGuestDateTimeRequest, SetIPTablesRequest, SetIPTablesResponse, SharedMount,
-        SignalProcessRequest, StatsContainerResponse, Storage, StringUser, ThrottlingData,
-        TtyWinResizeRequest, UpdateContainerRequest, UpdateInterfaceRequest, UpdateRoutesRequest,
-        VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse, WaitProcessRequest,
-        WriteStreamRequest,
+        SignalProcessRequest, StatsContainerResponse, Storage, StringUser,
+        SyncContainerFilesystemsRequest, ThrottlingData, TtyWinResizeRequest,
+        UpdateContainerRequest, UpdateInterfaceRequest, UpdateRoutesRequest, VersionCheckResponse,
+        VolumeStatsRequest, VolumeStatsResponse, WaitProcessRequest, WriteStreamRequest,
     },
     GetDiagnosticDataRequest, GetDiagnosticDataResponse, GetGuestDetailsRequest, OomEventResponse,
     SetPolicyRequest, WaitProcessResponse, WriteStreamResponse,
@@ -334,6 +334,35 @@ impl From<ContainerID> for agent::ResumeContainerRequest {
     }
 }
 
+impl From<SyncContainerFilesystemsRequest> for agent::SyncContainerFilesystemsRequest {
+    fn from(from: SyncContainerFilesystemsRequest) -> Self {
+        Self {
+            container_ids: from.container_ids,
+            ..Default::default()
+        }
+    }
+}
+
+impl From<crate::RebindSandboxRequest> for agent::RebindSandboxRequest {
+    fn from(from: crate::RebindSandboxRequest) -> Self {
+        Self {
+            sandbox_id: from.sandbox_id,
+            hostname: from.hostname,
+            dns: from.dns,
+            containers: from
+                .containers
+                .into_iter()
+                .map(|mapping| agent::ContainerIDMapping {
+                    old_id: mapping.old_id,
+                    new_id: mapping.new_id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
 impl From<SignalProcessRequest> for agent::SignalProcessRequest {
     fn from(from: SignalProcessRequest) -> Self {
         Self {
@@ -575,6 +604,8 @@ impl From<ReadStreamRequest> for agent::ReadStreamRequest {
             container_id: from.process_id.container_id(),
             exec_id: from.process_id.exec_id(),
             len: from.len,
+            read_session_id: from.read_session_id,
+            read_request_id: from.read_request_id,
             ..Default::default()
         }
     }

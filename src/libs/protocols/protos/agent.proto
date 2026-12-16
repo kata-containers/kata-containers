@@ -37,6 +37,7 @@ service AgentService {
 	rpc StatsContainer(StatsContainerRequest) returns (StatsContainerResponse);
 	rpc PauseContainer(PauseContainerRequest) returns (google.protobuf.Empty);
 	rpc ResumeContainer(ResumeContainerRequest) returns (google.protobuf.Empty);
+	rpc SyncContainerFilesystems(SyncContainerFilesystemsRequest) returns (google.protobuf.Empty);
 	rpc RemoveStaleVirtiofsShareMounts(RemoveStaleVirtiofsShareMountsRequest) returns (google.protobuf.Empty);
 	rpc GetDiagnosticData(GetDiagnosticDataRequest) returns (GetDiagnosticDataResponse);
 
@@ -65,6 +66,7 @@ service AgentService {
 
 	// misc (TODO: some rpcs can be replaced by hyperstart-exec)
 	rpc CreateSandbox(CreateSandboxRequest) returns (google.protobuf.Empty);
+	rpc RebindSandbox(RebindSandboxRequest) returns (google.protobuf.Empty);
 	rpc DestroySandbox(DestroySandboxRequest) returns (google.protobuf.Empty);
 	rpc OnlineCPUMem(OnlineCPUMemRequest) returns (google.protobuf.Empty);
 	rpc ReseedRandomDev(ReseedRandomDevRequest) returns (google.protobuf.Empty);
@@ -78,6 +80,19 @@ service AgentService {
 	rpc GetVolumeStats(VolumeStatsRequest) returns (VolumeStatsResponse);
 	rpc ResizeVolume(ResizeVolumeRequest) returns (google.protobuf.Empty);
 	rpc SetPolicy(SetPolicyRequest) returns (google.protobuf.Empty);
+}
+
+message ContainerIDMapping {
+	string old_id = 1;
+	string new_id = 2;
+	reserved 3 to 7;
+}
+
+message RebindSandboxRequest {
+	string sandbox_id = 1;
+	repeated ContainerIDMapping containers = 2;
+	string hostname = 3;
+	repeated string dns = 4;
 }
 
 message CreateContainerRequest {
@@ -169,6 +184,10 @@ message PauseContainerRequest {
 
 message ResumeContainerRequest {
     string container_id = 1;
+}
+
+message SyncContainerFilesystemsRequest {
+	repeated string container_ids = 1;
 }
 
 message CpuUsage {
@@ -275,6 +294,8 @@ message ReadStreamRequest {
 	string container_id = 1;
 	string exec_id = 2;
 	uint32 len = 3;
+	string read_session_id = 4;
+	uint64 read_request_id = 5;
 }
 
 message ReadStreamResponse {
