@@ -53,7 +53,9 @@ const DEFAULT_SUBSYSTEM: &str = "root";
 // so redirects like `kata-ctl check all >/dev/null` silence INFO lines.
 pub fn create_term_logger(level: slog::Level) -> (slog::Logger, slog_async::AsyncGuard) {
     let decorator = slog_term::TermDecorator::new().stdout().build();
-    let term_drain = slog_term::CompactFormat::new(decorator).build().fuse();
+    // Map BrokenPipe to Ok before Fuse: Fuse panics on EPIPE when stdout is a
+    // closed pipe (`cmd | head`). Other IO errors still panic via Fuse.
+    let term_drain = IgnoreBrokenPipe(slog_term::CompactFormat::new(decorator).build()).fuse();
 
     // Ensure only a unique set of key/value fields is logged
     let unique_drain = UniqueDrain::new(term_drain).fuse();
@@ -277,6 +279,25 @@ impl slog::Serializer for HashSerializer {
     fn emit_arguments(&mut self, key: Key, value: &std::fmt::Arguments) -> slog::Result {
         self.add_field(format!("{key}"), format!("{value}"));
         Ok(())
+    }
+}
+
+// Treats EPIPE as success so a closed stdout pipe does not panic via Fuse.
+struct IgnoreBrokenPipe<D>(D);
+
+impl<D> Drain for IgnoreBrokenPipe<D>
+where
+    D: Drain<Err = io::Error>,
+{
+    type Ok = ();
+    type Err = io::Error;
+
+    fn log(&self, record: &Record, values: &OwnedKVList) -> Result<Self::Ok, Self::Err> {
+        match self.0.log(record, values) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
