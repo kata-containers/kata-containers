@@ -48,10 +48,10 @@ const KATA_MKFS_OPTS: &[&str] = &["-T0", "--mkfs-time", "--sort=none"];
 /// Derive the filesystem UUID containerd assigns to a layer's EROFS image.
 ///
 /// containerd computes `uuid.NewSHA1(uuid.NameSpaceURL, []byte("erofs:blobs/"+desc.Digest))`,
-/// a version 5 UUID over the layer's *compressed manifest digest*. Note this is
-/// the manifest digest, not the diff_id: two images sharing an uncompressed
-/// layer but compressed differently get different UUIDs and therefore different
-/// root hashes.
+/// a version 5 UUID over the layer's digest as listed in the image manifest, i.e.
+/// the digest of the layer blob, compressed or not. This is not the diff_id: two
+/// images sharing a layer's uncompressed content but compressing it differently
+/// get different UUIDs and therefore different root hashes.
 pub fn layer_uuid(layer_digest: &str) -> String {
     let mut hasher = sha1::Sha1::new();
     hasher.update(UUID_NAMESPACE_URL);
@@ -235,7 +235,7 @@ mod tests {
     /// End-to-end verification against a real containerd artifact.
     ///
     /// Set `KATA_TEST_EROFS_TAR` to a decompressed layer tar, `KATA_TEST_EROFS_DIGEST`
-    /// to that layer's manifest digest and `KATA_TEST_EROFS_ROOTHASH` to the
+    /// to that layer's digest from the image manifest and `KATA_TEST_EROFS_ROOTHASH` to the
     /// `roothash` containerd wrote into the `.dmverity` sidecar for the same layer.
     /// The test then proves that genpolicy, on its own, arrives at the hash the
     /// host will present at runtime. Skipped when the variables are unset because
