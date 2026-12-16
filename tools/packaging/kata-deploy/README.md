@@ -22,6 +22,12 @@ when starting the shim. This supports custom installation directories and
 handler names without adding shim aliases to the containerd service's PATH.
 Each handler retains its own `options.ConfigPath`.
 
+With containerd 2.4 or newer, handlers using SandboxAPI also set
+`disable_pause_image_pull = true`, avoiding the unused pause image download.
+The setting is omitted for older versions and removed when a handler is
+switched back to `podsandbox`, which still needs that image. Custom, debug and
+devkit handlers follow the same selection.
+
 Before writing a handler that uses SandboxAPI, kata-deploy asks the running
 daemon, through containerd's introspection service, whether its `shim` sandbox
 controller is there and initialized; no `ctr` installation is required. The
