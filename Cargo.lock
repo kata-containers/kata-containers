@@ -2913,6 +2913,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes 1.11.1",
+ "cfg-if 1.0.4",
  "cfg_aliases",
  "ch-config",
  "crossbeam-channel",

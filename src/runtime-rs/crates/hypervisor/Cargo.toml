@@ -12,6 +12,7 @@ actix-rt = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+cfg-if = { workspace = true }
 futures = "0.3.25"
 http-body-util = { workspace = true }
 hyper = { workspace = true }

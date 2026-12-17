@@ -98,7 +98,36 @@ else
         Specify "USE_OPENVMM=true" to force enable.)
 endif
 
-HYPERVISOR ?= $(HYPERVISOR_QEMU)
+##VAR RUNTIME_RS_BACKENDS=<comma-separated Cargo backend features> Build and install only these backends; empty preserves the default build
+RUNTIME_RS_BACKENDS ?=
+comma := ,
+empty :=
+space := $(empty) $(empty)
+SELECTED_BACKENDS := $(subst $(comma),$(space),$(strip $(RUNTIME_RS_BACKENDS)))
+BACKENDS := cloud-hypervisor dragonball firecracker openvmm qemu remote
+
+ifneq ($(strip $(RUNTIME_RS_BACKENDS)),)
+ifeq ($(strip $(SELECTED_BACKENDS)),)
+    $(error RUNTIME_RS_BACKENDS must name at least one backend)
+endif
+ifneq ($(filter-out $(BACKENDS),$(SELECTED_BACKENDS)),)
+    $(error Unknown RUNTIME_RS_BACKENDS: $(filter-out $(BACKENDS),$(SELECTED_BACKENDS)))
+endif
+ifeq ($(filter $(ARCH),$(ARCH_SUPPORT_DB)),)
+ifneq ($(filter-out qemu remote,$(SELECTED_BACKENDS)),)
+    $(error Only qemu and remote backend builds are supported on $(ARCH))
+endif
+endif
+    SELECTED_HYPERVISORS := $(patsubst cloud-hypervisor,$(HYPERVISOR_CLH),$(patsubst openvmm,$(HYPERVISOR_OPENVMM),$(SELECTED_BACKENDS)))
+    HYPERVISOR ?= $(firstword $(SELECTED_HYPERVISORS))
+ifeq ($(filter $(HYPERVISOR),$(SELECTED_HYPERVISORS)),)
+    $(error HYPERVISOR=$(HYPERVISOR) is not in RUNTIME_RS_BACKENDS=$(RUNTIME_RS_BACKENDS))
+endif
+    CLHCMD ?= cloud-hypervisor
+    REMOTE ?= remote
+else
+    HYPERVISOR ?= $(HYPERVISOR_QEMU)
+endif
 
 ##VAR HYPERVISOR=<hypervisor_name> List of hypervisors this build system can generate configuration for.
 HYPERVISORS := $(HYPERVISOR_DB) $(HYPERVISOR_FC) $(HYPERVISOR_QEMU) $(HYPERVISOR_CLH) $(HYPERVISOR_REMOTE) $(HYPERVISOR_OPENVMM)
@@ -280,8 +309,9 @@ MONITOR_DIR = $(CLI_DIR)/kata-monitor
 SOURCES := $(shell find . 2>&1 | grep -E '.*\.(c|h|go)$$')
 VERSION := ${shell cat ./VERSION}
 
-# List of configuration files to build and install
+# Configuration generation rules and the subset to install.
 CONFIGS =
+INSTALL_CONFIGS = $(CONFIGS)
 CONFIG_PATHS =
 SYSCONFIG_PATHS =
 # List of hypervisors known for the current architecture
@@ -654,7 +684,7 @@ ifneq (,$(REMOTE))
     DEFSANDBOXCGROUPONLY_REMOTE := true
 endif
 
-ifeq ($(USE_OPENVMM),true)
+ifneq ($(filter true,$(USE_OPENVMM))$(filter openvmm,$(SELECTED_BACKENDS)),)
     KNOWN_HYPERVISORS += $(HYPERVISOR_OPENVMM)
     CONFIG_FILE_OPENVMM = configuration-openvmm-azure-runtime-rs.toml
     CONFIG_OPENVMM = config/$(CONFIG_FILE_OPENVMM)
@@ -693,8 +723,30 @@ endif
 ifeq ($(HYPERVISOR),$(HYPERVISOR_FC))
     DEFAULT_HYPERVISOR_CONFIG = $(CONFIG_FILE_FC)
 endif
-ifeq ($(DEFAULT_HYPERVISOR),$(HYPERVISOR_REMOTE))
+ifeq ($(HYPERVISOR),$(HYPERVISOR_REMOTE))
     DEFAULT_HYPERVISOR_CONFIG = $(CONFIG_FILE_REMOTE)
+endif
+ifeq ($(HYPERVISOR),$(HYPERVISOR_CLH))
+    DEFAULT_HYPERVISOR_CONFIG = $(CONFIG_FILE_CLH)
+endif
+ifeq ($(HYPERVISOR),$(HYPERVISOR_OPENVMM))
+    DEFAULT_HYPERVISOR_CONFIG = $(CONFIG_FILE_OPENVMM)
+endif
+
+ifneq ($(strip $(RUNTIME_RS_BACKENDS)),)
+    BACKEND_CONFIGS_cloud-hypervisor := $(CONFIG_CLH) $(CONFIG_CLH_AZURE)
+    BACKEND_CONFIGS_dragonball := $(CONFIG_DB)
+    BACKEND_CONFIGS_firecracker := $(CONFIG_FC)
+    BACKEND_CONFIGS_openvmm := $(CONFIG_OPENVMM)
+    BACKEND_CONFIGS_qemu := $(filter config/configuration-qemu%,$(CONFIGS))
+    BACKEND_CONFIGS_remote := $(CONFIG_REMOTE)
+    INSTALL_CONFIGS := $(sort $(foreach backend,$(SELECTED_BACKENDS),$(BACKEND_CONFIGS_$(backend))))
+    KNOWN_HYPERVISORS := $(filter $(SELECTED_HYPERVISORS),$(KNOWN_HYPERVISORS))
+ifneq ($(filter-out $(KNOWN_HYPERVISORS),$(SELECTED_HYPERVISORS)),)
+    $(error No configuration available for $(filter-out $(KNOWN_HYPERVISORS),$(SELECTED_HYPERVISORS)) on $(ARCH))
+endif
+    CONFIG_PATHS := $(addprefix $(CONFDIR)/,$(notdir $(INSTALL_CONFIGS)))
+    SYSCONFIG_PATHS := $(addprefix $(SYSCONFDIR)/,$(notdir $(INSTALL_CONFIGS)))
 endif
 # list of variables the user may wish to override
 USER_VARS += ARCH
@@ -714,6 +766,7 @@ USER_VARS += DESTDIR
 USER_VARS += HYPERVISOR
 USER_VARS += USE_BUILTIN_DB
 USER_VARS += USE_OPENVMM
+USER_VARS += RUNTIME_RS_BACKENDS
 USER_VARS += DBCMD
 USER_VARS += DBCTLCMD
 USER_VARS += FCCTLCMD
@@ -982,14 +1035,14 @@ endif
 # cargo's --features expects a single comma-separated argument, so join the
 # accumulated features with commas.
 ifneq ($(EXTRA_RUSTFEATURES),)
-    comma := ,
-    empty :=
-    space := $(empty) $(empty)
     override EXTRA_RUSTFEATURES := --features $(subst $(space),$(comma),$(strip $(EXTRA_RUSTFEATURES)))
 endif
 
+ifneq ($(strip $(RUNTIME_RS_BACKENDS)),)
+    override EXTRA_RUSTFEATURES := --no-default-features --features $(subst $(space),$(comma),$(strip $(SELECTED_BACKENDS)))
+endif
 
-TARGET_PATH = ../../target/$(TRIPLE)/$(BUILD_TYPE)/$(TARGET)
+TARGET_PATH = $(or $(CARGO_TARGET_DIR),../../target)/$(TRIPLE)/$(BUILD_TYPE)/$(TARGET)
 
 ##VAR DESTDIR=<path> is a directory prepended to each installed target file
 DESTDIR ?= /
@@ -1074,7 +1127,11 @@ static-checks-build: $(GENERATED_FILES)
 
 $(TARGET): $(GENERATED_FILES) $(TARGET_PATH)
 
-$(TARGET_PATH): $(SOURCES) | show-summary
+# Cargo tracks feature selections; Make's timestamp check does not.
+.PHONY: force-runtime-build
+force-runtime-build:
+
+$(TARGET_PATH): $(SOURCES) force-runtime-build | show-summary
 	@$(RELEASE_CARGO_PROFILE_ENV) RUSTFLAGS="$(EXTRA_RUSTFLAGS) --deny warnings" cargo build -p runtime-rs --target $(TRIPLE) $(if $(findstring release,$(BUILD_TYPE)),--release) $(EXTRA_RUSTFEATURES)
 
 $(GENERATED_FILES): %: %.in
@@ -1111,7 +1168,7 @@ endif
 
 ##TARGET run: build and run agent
 run:
-	@cargo run -p runtime-rs --target $(TRIPLE)
+	@cargo run -p runtime-rs --target $(TRIPLE) $(EXTRA_RUSTFEATURES)
 
 show-header:
 	@printf "%s - version %s (commit %s)\n\n" "$(TARGET)" "$(VERSION)" "$(COMMIT_MSG)"
@@ -1144,9 +1201,9 @@ show-summary: show-header
 	@printf "\tbinaries to install :\n"
 	@printf \
           "$(foreach b,$(sort $(SHIMV2)),$(shell printf "\\t - $(shell readlink -m $(DESTDIR)/$(BINDIR)/$(b))\\\n"))"
-	@printf "\tconfigs to install (CONFIGS) :\n"
+	@printf "\tconfigs to install (INSTALL_CONFIGS) :\n"
 	@printf \
-	  "$(foreach c,$(sort $(CONFIGS)),$(shell printf "\\t - $(c)\\\n"))"
+	  "$(foreach c,$(sort $(INSTALL_CONFIGS)),$(shell printf "\\t - $(c)\\\n"))"
 	@printf "\tinstall paths (CONFIG_PATHS) :\n"
 	@printf \
 	  "$(foreach c,$(sort $(CONFIG_PATHS)),$(shell printf "\\t - $(c)\\\n"))"
@@ -1203,12 +1260,14 @@ codecov-html: check_tarpaulin
 install-runtime: runtime
 	install -D $(TARGET_PATH) $(DESTDIR)$(BINDIR)/$(notdir $(TARGET_PATH))
 
-install-configs: $(CONFIGS)
-	$(foreach f,$(CONFIGS),$(call INSTALL_FILE,$f,$(dir $(CONFIG_PATH)))) \
+install-configs: $(INSTALL_CONFIGS)
+	$(foreach f,$(INSTALL_CONFIGS),$(call INSTALL_FILE,$f,$(dir $(CONFIG_PATH)))) \
 	ln -sf $(DEFAULT_HYPERVISOR_CONFIG) $(DESTDIR)/$(CONFIG_PATH)
 ifeq ($(ARCH),powerpc64le)
+ifneq ($(filter $(CONFIG_QEMU),$(INSTALL_CONFIGS)),)
 	sed -i 's|^image = .*|initrd = "$(PREFIX)/share/kata-containers/kata-containers-initrd.img"|' \
 		$(DESTDIR)$(CONFIG_PATH_QEMU)
+endif
 endif
 
 .PHONY: \
