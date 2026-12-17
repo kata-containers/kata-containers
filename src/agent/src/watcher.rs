@@ -1027,7 +1027,7 @@ mod tests {
             MAX_ENTRIES_PER_STORAGE - 1
         );
 
-        // 16 files wll be too many:
+        // 16 files will be too many:
         fs::write(source_dir.path().join("16.txt"), "updated").unwrap();
         thread::sleep(Duration::from_secs(1));
 

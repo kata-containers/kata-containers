@@ -719,7 +719,7 @@ where
 // Map logrus (https://godoc.org/github.com/sirupsen/logrus)
 // log level to the equivalent slog log levels.
 //
-// Note: Logrus names are used for compatability with the previous
+// Note: Logrus names are used for compatibility with the previous
 // golang-based agent.
 #[instrument]
 fn logrus_to_slog_level(logrus_level: &str) -> Result<slog::Level> {

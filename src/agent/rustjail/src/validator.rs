@@ -222,7 +222,7 @@ fn sysctl(oci: &Spec) -> Result<()> {
             }
 
             if key == "kernel.hostname" {
-                return Err(anyhow!("Kernel hostname specfied in Spec"));
+                return Err(anyhow!("Kernel hostname specified in Spec"));
             }
         }
 
