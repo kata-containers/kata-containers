@@ -2057,3 +2057,251 @@ func TestExecuteDumpGuestMemory(t *testing.T) {
 	q.Shutdown()
 	<-disconnectedCh
 }
+
+// An early notification must be verified and cannot complete removal if present.
+func TestQMPDeviceDelRejectsStaleEvent(t *testing.T) {
+	f := newQMPDeleteTest(t)
+	result := f.start(f.ctx)
+	f.command("device_del")
+	f.event()
+	f.respond("return", nil)
+	f.reply("qom-list", "return", []interface{}{})
+	f.waiting(result)
+	f.event()
+	f.reply("qom-list", "error", map[string]string{"class": "DeviceNotFound"})
+	if err := f.result(result); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A retry's DeviceNotFound response still needs completion notification.
+func TestQMPDeviceDelRetryWaitsForFinalization(t *testing.T) {
+	f := newQMPDeleteTest(t)
+	ctx, cancel := context.WithCancel(f.ctx)
+	result := f.start(ctx)
+	f.reply("device_del", "return", nil)
+	f.event()
+	f.reply("qom-list", "return", []interface{}{})
+	f.waiting(result)
+	cancel()
+	if err := f.result(result); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	result = f.start(f.ctx)
+	f.reply("device_del", "error", map[string]string{"class": "DeviceNotFound"})
+	f.waiting(result)
+	f.event()
+	f.reply("qom-list", "error", map[string]string{"class": "DeviceNotFound"})
+	if err := f.result(result); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A canceled verification must consume its late PRESENT reply before requerying.
+func TestQMPDeviceDelRetryRetainsVerificationResponse(t *testing.T) {
+	f := newQMPDeleteTest(t)
+	ctx, cancel := context.WithCancel(f.ctx)
+	result := f.start(ctx)
+	f.reply("device_del", "return", nil)
+	f.event()
+	f.command("qom-list")
+	cancel()
+	if err := f.result(result); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	f.respond("return", []interface{}{})
+	result = f.start(f.ctx)
+	f.reply("device_del", "return", nil)
+	f.waiting(result)
+	f.event()
+	f.reply("qom-list", "error", map[string]string{"class": "DeviceNotFound"})
+	if err := f.result(result); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Report a late rejection, then discard its event before a fresh attempt.
+func TestQMPDeviceDelLateRejection(t *testing.T) {
+	f := newQMPDeleteTest(t)
+	ctx, cancel := context.WithCancel(f.ctx)
+	result := f.start(ctx)
+	f.command("device_del")
+	f.event()
+	cancel()
+	if err := f.result(result); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	f.respond("error", map[string]string{"class": "GenericError"})
+	if err := f.q.ExecuteDeviceDelWithQOMValidation(f.ctx, "device"); err == nil {
+		t.Fatal("expected the saved rejection")
+	}
+	result = f.start(f.ctx)
+	f.reply("device_del", "return", nil)
+	f.waiting(result)
+	f.event()
+	f.reply("qom-list", "error", map[string]string{"class": "DeviceNotFound"})
+	if err := f.result(result); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A handed-off command can receive one orphaned reply after its caller leaves.
+func TestQMPCommandReplyAfterCancellation(t *testing.T) {
+	q := &QMP{cmdCh: make(chan qmpCommand), disconnectedCh: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := q.executeCommandWithResponse(ctx, "qom-list", nil, nil, nil); result <- err }()
+	var command qmpCommand
+	select {
+	case command = <-q.cmdCh:
+	case <-time.After(time.Second):
+		t.Fatal("command was not submitted")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("command ignored cancellation")
+	}
+	select {
+	case command.res <- qmpResult{}:
+	default:
+		t.Fatal("reply blocks after caller cancellation")
+	}
+}
+
+// Observe each actual command and choose when its wire response is supplied.
+type controlledQMPResponse struct {
+	*qmpTestCommandBuffer
+	commands chan []byte
+	stop     chan struct{}
+}
+
+func (b *controlledQMPResponse) Write(p []byte) (int, error) {
+	select {
+	case b.commands <- append([]byte(nil), p...):
+	case <-b.stop:
+	}
+	return len(p), nil
+}
+
+type qmpDeleteTest struct {
+	t      *testing.T
+	q      *QMP
+	conn   *controlledQMPResponse
+	events chan QMPEvent
+	ctx    context.Context
+	calls  sync.WaitGroup
+}
+
+func newQMPDeleteTest(t *testing.T) *qmpDeleteTest {
+	t.Helper()
+	connected, disconnected := make(chan *QMPVersion), make(chan struct{})
+	conn := &controlledQMPResponse{newQMPTestCommandBuffer(t), make(chan []byte), make(chan struct{})}
+	events := make(chan QMPEvent, 8)
+	q := startQMPLoop(conn, QMPConfig{Logger: qmpTestLogger{}, EventCh: events}, connected, disconnected)
+	checkVersion(t, connected)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	f := &qmpDeleteTest{t: t, q: q, conn: conn, events: events, ctx: ctx}
+	t.Cleanup(func() {
+		cancel()
+		close(conn.stop)
+		joined := make(chan struct{})
+		go func() { f.calls.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Error("deletion caller did not stop")
+			return // Do not close cmdCh while a caller could still send to it.
+		}
+		q.Shutdown()
+		select {
+		case <-disconnected:
+		case <-time.After(time.Second):
+			t.Error("QMP loop did not stop")
+		}
+	})
+	return f
+}
+
+func (f *qmpDeleteTest) start(ctx context.Context) <-chan error {
+	result := make(chan error, 1)
+	f.calls.Add(1)
+	go func() {
+		defer f.calls.Done()
+		result <- f.q.ExecuteDeviceDelWithQOMValidation(ctx, "device")
+	}()
+	return result
+}
+
+func (f *qmpDeleteTest) command(name string) {
+	f.t.Helper()
+	select {
+	case command := <-f.conn.commands:
+		var value map[string]interface{}
+		if err := json.Unmarshal(command, &value); err != nil || value["execute"] != name {
+			f.t.Fatalf("expected %s, got %s: %v", name, command, err)
+		}
+	case <-f.ctx.Done():
+		f.t.Fatal(f.ctx.Err())
+	}
+}
+
+func (f *qmpDeleteTest) send(value interface{}) {
+	f.t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	select {
+	case f.conn.newDataCh <- append(data, '\n'):
+	case <-f.ctx.Done():
+		f.t.Fatal(f.ctx.Err())
+	}
+}
+
+func (f *qmpDeleteTest) respond(result string, data interface{}) {
+	f.send(map[string]interface{}{result: data})
+}
+
+func (f *qmpDeleteTest) reply(name, result string, data interface{}) {
+	f.command(name)
+	f.respond(result, data)
+}
+
+func (f *qmpDeleteTest) event() {
+	f.send(map[string]interface{}{"event": "DEVICE_DELETED", "data": map[string]string{"device": "device"}})
+	// Forwarding occurs after the monitor records the notification.
+	select {
+	case <-f.events:
+	case <-f.ctx.Done():
+		f.t.Fatal(f.ctx.Err())
+	}
+}
+
+func (f *qmpDeleteTest) result(result <-chan error) error {
+	f.t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-f.ctx.Done():
+		f.t.Fatal(f.ctx.Err())
+		return f.ctx.Err()
+	}
+}
+
+func (f *qmpDeleteTest) waiting(result <-chan error) {
+	f.t.Helper()
+	select {
+	case command := <-f.conn.commands:
+		f.t.Fatalf("command issued without a fresh event: %s", command)
+	case err := <-result:
+		f.t.Fatalf("removal returned without a fresh event: %v", err)
+	case <-time.After(50 * time.Millisecond):
+		// Bound a negative assertion; event delivery itself is explicitly gated.
+	}
+}

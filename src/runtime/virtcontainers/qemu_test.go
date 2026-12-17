@@ -1001,9 +1001,9 @@ func TestHotplugRemoveBlockDeviceBridgeSlot(t *testing.T) {
 		{
 			name:             "unplug succeeds",
 			onBridge:         true,
-			responses:        []string{deviceDeleted, blockdevDeleted},
+			responses:        []string{deviceDeleted, deviceNotFound, blockdevDeleted},
 			expectOnBridge:   false,
-			expectedCommands: []string{"device_del", "blockdev-del"},
+			expectedCommands: []string{"device_del", "qom-list", "blockdev-del"},
 		},
 		{
 			name:             "unplug times out",
