@@ -92,7 +92,10 @@ Shims can also have configuration options specific to them:
 
 The optional `shims.<shim>.dropIn` field lets you add a custom Kata drop-in for a
 default (non-custom) runtime. kata-deploy writes it as
-`config.d/50-user-overrides.toml` for that shim.
+`config.d/50-user-overrides.toml` for that shim. The shim's `kata-<shim>-debug`
+and `kata-<shim>-devkit` runtimes get the same drop-in, so that they run the same
+configuration as the shim. The devkit runtime still appends its debug extension to
+any `guest_extension_images` the drop-in sets.
 
 !!! warning "`enabled: true` alone cannot bring back a shim that is not in `values.yaml`"
 
