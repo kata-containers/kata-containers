@@ -41,8 +41,13 @@ type monitor struct {
 	pauseCount      int
 	pauseGeneration uint64
 
+	// resumeCheckInFlight keeps at most one extra check started by resume()
+	// running at a time, so repeated pause/resume cycles cannot accumulate
+	// goroutines parked in a slow Check.
+	resumeCheckInFlight bool
+
 	// ctx is the context the periodic loop was started with; checks issued
-	// outside that loop use it too.
+	// outside that loop use it too. Guarded by the monitor lock.
 	ctx context.Context
 }
 
@@ -76,18 +81,31 @@ func (m *monitor) pause() {
 // That check runs in its own goroutine and is deliberately not part of the
 // WaitGroup stop() waits for: stop() is called while the sandbox is being torn
 // down and must not block on an agent that cannot answer. notify() checks
-// m.running under the lock, so a late verdict from it is dropped.
+// m.running under the lock before reporting or marking the agent dead, so a
+// late verdict from it is dropped.
 func (m *monitor) resume() {
 	m.Lock()
 	if m.pauseCount > 0 {
 		m.pauseCount--
 	}
 	closed := m.pauseCount == 0
-	running := m.running
+	start := closed && m.running && !m.resumeCheckInFlight
+	var ctx context.Context
+	if start {
+		m.resumeCheckInFlight = true
+		ctx = m.ctx
+	}
 	m.Unlock()
 
-	if closed && running {
-		go m.watchSandbox()
+	if start {
+		go func() {
+			defer func() {
+				m.Lock()
+				m.resumeCheckInFlight = false
+				m.Unlock()
+			}()
+			m.watchSandbox(ctx)
+		}()
 	}
 }
 
@@ -113,9 +131,9 @@ func (m *monitor) agentFailureOverlappedPause(generation uint64, pausedAtIssue b
 
 // watchSandbox checks the hypervisor and the agent once, outside the periodic
 // loop, so that it is not held up by a Check that loop is parked in.
-func (m *monitor) watchSandbox() {
-	m.watchHypervisor(m.ctx)
-	m.watchAgent(m.ctx)
+func (m *monitor) watchSandbox(ctx context.Context) {
+	m.watchHypervisor(ctx)
+	m.watchAgent(ctx)
 }
 
 func (m *monitor) newWatcher(ctx context.Context) (chan error, error) {
@@ -151,15 +169,15 @@ func (m *monitor) newWatcher(ctx context.Context) (chan error, error) {
 }
 
 func (m *monitor) notify(ctx context.Context, err error) {
-	monitorLog.WithError(err).Warn("notify on errors")
-	m.sandbox.agent.markDead(ctx)
-
 	m.Lock()
 	defer m.Unlock()
 
 	if !m.running {
 		return
 	}
+
+	monitorLog.WithError(err).Warn("notify on errors")
+	m.sandbox.agent.markDead(ctx)
 
 	// a watcher is not supposed to close the channel
 	// but just in case...
@@ -198,6 +216,8 @@ func (m *monitor) stop() {
 	defer func() {
 		m.watchers = nil
 		m.running = false
+		m.pauseCount = 0
+		m.pauseGeneration = 0
 	}()
 
 	// a watcher is not supposed to close the channel

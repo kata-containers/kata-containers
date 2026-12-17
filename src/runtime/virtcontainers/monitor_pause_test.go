@@ -363,6 +363,13 @@ func TestMonitorCheckInFlightWhenPausedTimesOutAfterResume(t *testing.T) {
 // reported, and the agent timeouts going on at the same time must not get in
 // the way. (notify() marks the agent dead on any verdict, as it always did;
 // the point here is that the verdict happens.)
+//
+// This uses a Check stub that returns the pause timeout immediately, so the
+// periodic loop is not parked in a Check and the next hypervisor look happens
+// on the next tick. It verifies that a pause-window agent timeout does not
+// swallow the hypervisor verdict; it does not claim that a Check which really
+// blocks for its full timeout leaves the hypervisor look un-delayed - the
+// periodic loop checks sequentially, as it did before this change.
 func TestMonitorPauseWindowHypervisorDeathIsStillReported(t *testing.T) {
 	assert := assert.New(t)
 	a := &checkpointScriptAgent{}
@@ -379,13 +386,11 @@ func TestMonitorPauseWindowHypervisorDeathIsStillReported(t *testing.T) {
 	// The hypervisor process dies.
 	h.die.Store(true)
 
-	// It is found by the next tick, 5ms at most: long before the 30s a Check
-	// takes to time out. A monitor that judged the agent first, and waited for
-	// the agent's verdict before it looked at the hypervisor, would miss this
-	// deadline.
+	// It is found by the next tick, 5ms at most, because the stub Check does not
+	// park the loop.
 	started := time.Now()
 	expectHypervisorDeathReport(t, ch, "hypervisor died inside an open pause window")
-	assert.Less(time.Since(started), time.Second, "the hypervisor's death must not wait for an agent Check to time out")
+	assert.Less(time.Since(started), time.Second, "the hypervisor's death must not be delayed by the non-blocking stub Check")
 }
 
 // The pause window only excuses the agent. This case states the baseline
@@ -529,5 +534,98 @@ func TestMonitorPauseResumeArePaired(t *testing.T) {
 		assert.NotNil(t, err, "after every pause was resumed, an agent that is gone must be reported")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the monitor stayed suppressed after every pause was resumed")
+	}
+}
+
+// waitForResumeCheckIdle waits until the extra check started by resume() has
+// finished handling its verdict.
+func waitForResumeCheckIdle(m *monitor, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		m.Lock()
+		idle := !m.resumeCheckInFlight
+		m.Unlock()
+		if idle {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// A resume() check that is still in flight when the monitor stops must not
+// turn its late failure into a death verdict: stop() means the sandbox is
+// being torn down, and notify() drops verdicts once the monitor is not
+// running.
+func TestMonitorLateResumeCheckAfterStopDoesNotMarkAgentDead(t *testing.T) {
+	assert := assert.New(t)
+	a := newBlockingPauseAgent()
+	s, _ := newPauseAwareMonitorSandbox(t, a, time.Hour, nil)
+
+	a.holdNext.Store(true)
+	assert.NoError(s.PauseVM(context.Background()))
+	assert.NoError(s.ResumeVM(context.Background()))
+	if !waitForChecks(&a.started, 1, 2*time.Second) {
+		t.Fatal("resume did not start its check")
+	}
+	t.Cleanup(func() { a.releaseOnce.Do(func() { close(a.release) }) })
+
+	// Stop while the resume check is still parked, then let it fail.
+	s.monitor.stop()
+	a.releaseOnce.Do(func() { close(a.release) })
+	assert.True(waitForChecks(&a.finished, 1, 2*time.Second), "the held Check never returned")
+	assert.True(waitForResumeCheckIdle(s.monitor, 2*time.Second), "the late resume check did not finish")
+
+	assert.False(a.deadCalls.Load(), "a verdict arriving after stop must not mark the agent dead")
+}
+
+// Repeated pause/resume cycles must not pile up resume() checks while one is
+// still in flight.
+func TestMonitorResumeChecksDoNotAccumulate(t *testing.T) {
+	assert := assert.New(t)
+	a := newBlockingPauseAgent()
+	s, _ := newPauseAwareMonitorSandbox(t, a, time.Hour, nil)
+
+	a.holdNext.Store(true)
+	assert.NoError(s.PauseVM(context.Background()))
+	assert.NoError(s.ResumeVM(context.Background()))
+	if !waitForChecks(&a.started, 1, 2*time.Second) {
+		t.Fatal("resume did not start its check")
+	}
+	t.Cleanup(func() { a.releaseOnce.Do(func() { close(a.release) }) })
+
+	for i := 0; i < 20; i++ {
+		assert.NoError(s.PauseVM(context.Background()))
+		assert.NoError(s.ResumeVM(context.Background()))
+	}
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(int64(1), a.started.Load(), "an in-flight resume check must suppress further resume checks")
+
+	a.releaseOnce.Do(func() { close(a.release) })
+	assert.True(waitForChecks(&a.finished, 1, 2*time.Second), "the held Check never returned")
+	assert.True(waitForResumeCheckIdle(s.monitor, 2*time.Second), "the resume check did not finish")
+}
+
+// Stopping the monitor while a pause window is open must not leave the pause
+// state behind: if the monitor is started again, the agent must be judged
+// again instead of staying suppressed forever.
+func TestMonitorStopResetsPauseWindow(t *testing.T) {
+	assert := assert.New(t)
+	a := &checkpointScriptAgent{}
+	s, _ := newPauseAwareMonitorSandbox(t, a, 5*time.Millisecond, nil)
+
+	assert.NoError(s.PauseVM(context.Background()))
+	s.monitor.stop()
+
+	a.dead.Store(true)
+	ch, err := s.monitor.newWatcher(context.Background())
+	assert.NoError(err)
+	select {
+	case err := <-ch:
+		assert.NotNil(err, "the agent must be judged again after the monitor restarted")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pause state outlived stop() and silenced the restarted monitor")
 	}
 }
