@@ -827,7 +827,7 @@ fn mount_from(
         if !src.is_dir() {
             let _ = OpenOptions::new()
                 .create(true)
-                .truncate(true)
+                .truncate(false)
                 .write(true)
                 .open(&dest)
                 .map_err(|e| {
@@ -1751,6 +1751,39 @@ mod tests {
                 assert!(error_msg.contains(d.error_contains), "{}", msg);
             }
         }
+    }
+
+    #[test]
+    fn test_mount_from_keeps_existing_destination_file() {
+        // Regression test for the bug where the destination of a file bind mount
+        // was truncated: it may live in a directory shared with the host
+        // (virtiofs), so creating the mountpoint must keep its content.
+        let rootfs = tempdir().unwrap();
+        let source = rootfs.path().join("source");
+        let destination = rootfs.path().join("destination");
+        std::fs::write(&source, "placeholder").unwrap();
+        std::fs::write(&destination, "original").unwrap();
+
+        let (_rfd, wfd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let mut mount = oci::Mount::default();
+        mount.set_destination("/destination".into());
+        mount.set_typ(Some("bind".into()));
+        mount.set_source(Some(source));
+        mount.set_options(Some(vec![]));
+
+        let result = mount_from(
+            wfd.as_raw_fd(),
+            &mount,
+            rootfs.path().to_str().unwrap(),
+            MsFlags::MS_BIND,
+            "",
+            "",
+        );
+        assert!(result.is_ok(), "mount_from failed: {:?}", result);
+
+        // mount() is mocked in tests, nothing is mounted over the destination:
+        // this reads the file itself.
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "original");
     }
 
     #[test]
