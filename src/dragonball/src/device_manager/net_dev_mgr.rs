@@ -33,6 +33,9 @@ use crate::get_bucket_update;
 
 use super::{persist, DbsMmioV2Device};
 
+#[cfg(feature = "virtio-net")]
+mod preplug;
+
 /// Default number of virtio queues, one rx/tx pair.
 pub const DEFAULT_NUM_QUEUES: usize = 2;
 /// Default size of virtio queues.
@@ -59,6 +62,10 @@ pub enum NetworkDeviceError {
     /// No iface ID was supplied for the device.
     #[error("no iface id supplied for the network device")]
     MissingIfaceId,
+
+    /// Network configuration incompatible with the snapshot.
+    #[error("network configuration differs from snapshot: {0}")]
+    SnapshotMismatch(String),
 
     /// Opening a TAP failed.
     #[error("cannot open TAP {0:?}: {1}")]
@@ -128,6 +135,9 @@ pub struct VirtioConfig {
     pub iface_id: String,
     /// Host level path for the guest network interface.
     pub host_dev_name: String,
+    /// Bind a template NIC to the sandbox's TAP and MAC on this restore only.
+    #[serde(skip)]
+    pub preplugged: bool,
     /// Rate Limiter for received packages.
     pub rx_rate_limiter: Option<RateLimiterConfigInfo>,
     /// Rate Limiter for transmitted packages.
@@ -617,11 +627,8 @@ impl NetworkDeviceMgr {
         #[cfg(target_arch = "x86_64")]
         let f_access_platform = ctx.get_confidential_vm_type() == Some(ConfidentialVmType::TDX);
 
-        let name = &config.host_dev_name;
-        let tap = dbs_utils::net::Tap::open_single_queue(name)
-            .map_err(|err| NetworkDeviceError::OpenTap(name.clone(), err))?;
         let net_device = virtio::net::Net::new_with_tap(
-            tap,
+            config.open_tap(ctx.is_hotplug)?,
             cfg.guest_mac(),
             Arc::new(cfg.queue_sizes()),
             epoll_mgr,
@@ -777,14 +784,14 @@ impl<'a> dbs_snapshot::Persist<'a> for NetworkDeviceMgr {
 
     /// Restore the runtime state of all virtio-net devices.
     ///
-    /// The devices must have been re-created from the same configuration
-    /// (matched by interface id) and must not have been activated yet.
+    /// Match inactive devices by interface ID. A sandbox may provide its own TAP and MAC.
     /// Must be called before the guest vCPUs resume.
     fn restore_state(
         &mut self,
         state: &Self::State,
         _args: (),
     ) -> std::result::Result<(), Self::Error> {
+        self.check_interface_count(state)?;
         for dev_state in &state.devices {
             #[allow(unreachable_patterns)]
             match &dev_state.config.backend {
@@ -811,7 +818,7 @@ impl<'a> dbs_snapshot::Persist<'a> for NetworkDeviceMgr {
                 device,
                 &dev_state.device_info,
                 &dev_state.transport,
-                (),
+                info.config.restore_mac(&dev_state.config)?,
             )
             .map_err(NetworkDeviceError::Virtio)?;
         }
@@ -856,9 +863,7 @@ mod tests {
         VirtioConfig {
             iface_id: String::from(iface_id),
             host_dev_name: String::from(host_dev_name),
-            rx_rate_limiter: None,
-            tx_rate_limiter: None,
-            allow_duplicate_mac: false,
+            ..Default::default()
         }
     }
 

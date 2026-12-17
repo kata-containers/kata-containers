@@ -704,7 +704,7 @@ impl<AS: GuestAddressSpace> Net<AS> {
 impl<'a, AS: GuestAddressSpace> crate::persist::VirtioDevicePersist<'a> for Net<AS> {
     type State = crate::persist::VirtioDeviceInfoState;
     type SaveArgs = ();
-    type RestoreArgs = ();
+    type RestoreArgs = Option<&'a MacAddr>;
     type Error = crate::Error;
 
     /// Capture the guest-negotiated state of this device.
@@ -714,10 +714,16 @@ impl<'a, AS: GuestAddressSpace> crate::persist::VirtioDevicePersist<'a> for Net<
 
     /// Restore the guest-negotiated state of this device.
     ///
-    /// The device must have been re-created with the same configuration and
-    /// must not have been activated yet.
-    fn restore_state(&mut self, state: &Self::State, _args: ()) -> crate::Result<()> {
-        self.device_info.restore_state(state)
+    /// The device must be inactive and have the same negotiated features.
+    /// A sandbox restoring a template may supply a replacement MAC.
+    fn restore_state(&mut self, state: &Self::State, mac: Self::RestoreArgs) -> crate::Result<()> {
+        self.device_info.restore_state(state)?;
+        if let Some(mac) = mac {
+            self.device_info
+                .write_config(crate::CONFIG_SPACE_MAC as u64, mac.get_bytes())
+                .map_err(|_| Error::InvalidInput)?;
+        }
+        Ok(())
     }
 }
 
@@ -922,6 +928,41 @@ mod tests {
             receiver: None,
             metrics: Arc::new(NetDeviceMetrics::default()),
         }
+    }
+
+    #[test]
+    fn restore_net_with_sandbox_mac() {
+        use caps::{CapSet, Capability};
+
+        use crate::persist::VirtioDevicePersist;
+
+        skip_if_kvm_unaccessable!();
+        if !caps::has_cap(None, CapSet::Effective, Capability::CAP_NET_ADMIN).unwrap() {
+            println!("Skipping MAC restore test because creating a TAP requires CAP_NET_ADMIN");
+            return;
+        }
+
+        let template_mac = MacAddr::from_bytes(&[2, 0, 0, 0, 0, 1]).unwrap();
+        let sandbox_mac = MacAddr::from_bytes(&[2, 0, 0, 0, 0, 2]).unwrap();
+        let mut dev = Net::<Arc<GuestMemoryMmap>>::new(
+            String::new(),
+            Some(&template_mac),
+            Arc::new(vec![256, 256]),
+            EpollManager::default(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let snapshot = dev.save_state(()).unwrap();
+        dev.restore_state(&snapshot, Some(&sandbox_mac)).unwrap();
+        let mut expected = snapshot.clone();
+        let mac = sandbox_mac.get_bytes();
+        expected.config_space[..mac.len()].copy_from_slice(mac);
+        assert_eq!(dev.save_state(()).unwrap(), expected);
+
+        dev.restore_state(&snapshot, None).unwrap();
+        assert_eq!(dev.save_state(()).unwrap(), snapshot);
     }
 
     #[test]

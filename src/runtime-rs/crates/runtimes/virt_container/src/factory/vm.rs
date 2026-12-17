@@ -10,7 +10,10 @@ use anyhow::{anyhow, Context, Result};
 use common::{message::Message, types::SandboxConfig, Sandbox, SandboxNetworkEnv};
 use hypervisor::Hypervisor;
 #[cfg(all(feature = "dragonball", target_arch = "x86_64"))]
-use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
+use hypervisor::{
+    device::DeviceType, dragonball::Dragonball, Address, NetworkConfig, NetworkDevice,
+    HYPERVISOR_DRAGONBALL,
+};
 #[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use kata_types::config::{Agent as AgentConfig, Hypervisor as HypervisorConfig, TomlConfig};
@@ -134,6 +137,17 @@ impl TemplateVm {
                 let h = Dragonball::new();
                 h.set_hypervisor_config(config.hypervisor_config.clone())
                     .await;
+                if config.hypervisor_config.network_info.preplug_network {
+                    // An unnamed TAP lasts only as long as the template VM.
+                    let nic = NetworkConfig {
+                        virt_iface_name: "eth0".into(),
+                        guest_mac: Some(Address([2, 0, 0, 0, 0, 1])),
+                        ..Default::default()
+                    };
+                    h.add_device(DeviceType::Network(NetworkDevice::new("eth0".into(), &nic)))
+                        .await
+                        .context("add template network interface")?;
+                }
                 if _toml_config.runtime.use_passfd_io {
                     h.set_passfd_listener_port(_toml_config.runtime.passfd_listener_port)
                         .await;

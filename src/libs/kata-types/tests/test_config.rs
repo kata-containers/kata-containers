@@ -23,10 +23,41 @@ mod tests {
     };
     use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
     use kata_types::config::KataConfig;
-    use kata_types::config::{CloudHypervisorConfig, QemuConfig, TomlConfig};
+    use kata_types::config::{CloudHypervisorConfig, DragonballConfig, QemuConfig, TomlConfig};
     use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn test_preplug_network_config() {
+        DragonballConfig::new().register();
+        QemuConfig::new().register();
+
+        let load = |hypervisor: &str, options: &str| {
+            TomlConfig::load(&format!(
+                "[hypervisor.{hypervisor}]\n\
+                 default_maxvcpus = 2\n\
+                 kernel = '/bin/true'\n\
+                 image = '/bin/true'\n\
+                 {options}"
+            ))
+            .unwrap()
+        };
+
+        let config = load("dragonball", "");
+        let net = &config.hypervisor["dragonball"].network_info;
+        assert!(!net.preplug_network);
+
+        let preplug = "preplug_network = true\ndisable_vhost_net = true";
+        load("dragonball", preplug).validate().unwrap();
+        for invalid in [
+            load("dragonball", "preplug_network = true"),
+            load("qemu", &format!("path = '/bin/true'\n{preplug}")),
+        ] {
+            let err = invalid.validate().unwrap_err();
+            assert!(err.to_string().contains("preplug_network"), "{}", err);
+        }
+    }
 
     #[test]
     fn test_factory_template_pool_config() {

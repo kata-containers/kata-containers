@@ -907,7 +907,7 @@ impl VirtSandbox {
     /// attach, which acts on the host and primes the cold-plugged devices.
     async fn setup_network_before_start_vm(&self, sandbox_config: &SandboxConfig) -> Result<()> {
         let network_env = sandbox_config.network_env.clone();
-        if network_env.network_created || self.should_defer_network().await? {
+        if network_env.created_netns().is_some() || self.should_defer_network().await? {
             return Ok(());
         }
         let Some(ResourceConfig::Network(network_resource)) =
@@ -1364,6 +1364,11 @@ impl VirtSandbox {
         if !self.is_factory_enabled() {
             return Ok(false);
         }
+        // A snapshotted NIC needs its TAP before device activation is replayed.
+        let hv = self.hypervisor.hypervisor_config().await;
+        if hv.restores_preplugged_network() {
+            return Ok(false);
+        }
 
         Ok(self
             .hypervisor
@@ -1592,8 +1597,10 @@ impl Sandbox for VirtSandbox {
         // factory VMs using them defer network setup until after VM startup.
         // Backends without this capability retain pre-start setup.
         let config = self.resource_manager.config().await;
+        let hypervisor_config = self.hypervisor.hypervisor_config().await;
         if self.has_prestart_hooks(&prestart_hooks, &create_runtime_hooks)
             && !defer_network
+            && !hypervisor_config.restores_preplugged_network()
             && !config.runtime.disable_new_netns
             && !dan_config_path(&config, &self.sid).exists()
         {
@@ -1601,12 +1608,7 @@ impl Sandbox for VirtSandbox {
                 let network_resource = NetworkConfig::NetNs(NetworkWithNetNsConfig {
                     network_model: config.runtime.internetworking_model.clone(),
                     netns_path: recordable_netns_path(&self.sid, netns_path)?,
-                    queues: self
-                        .hypervisor
-                        .hypervisor_config()
-                        .await
-                        .network_info
-                        .network_queues as usize,
+                    queues: hypervisor_config.network_info.network_queues as usize,
                     network_created: sandbox_config.network_env.network_created,
                 });
                 // Creating the network already makes host artifacts (the
@@ -1648,7 +1650,6 @@ impl Sandbox for VirtSandbox {
             .start(&address)
             .await
             .context(format!("connect to address {:?}", address))?;
-        let hypervisor_config = self.hypervisor.hypervisor_config().await;
         Self::reseed_rng(self.agent.as_ref(), &hypervisor_config).await?;
         Self::sync_time(self.agent.as_ref(), &hypervisor_config).await?;
         self.set_agent_policy().await.context("set agent policy")?;
