@@ -35,8 +35,8 @@ use kata_types::device::{DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_
 #[cfg(feature = "devicemapper")]
 use kata_types::dmverity::{cleanup_dmverity_devices, create_dmverity_device, DmVerityInfo};
 use kata_types::mount::StorageDevice;
+use kata_types::path::scoped_join;
 use protocols::agent::Storage;
-use safe_path::scoped_join;
 use slog::Logger;
 use tokio::sync::Mutex;
 
@@ -748,7 +748,7 @@ fn parse_mkdir_directive(spec: &str) -> Result<MkdirDirective> {
 /// Resolve a mkdir path template and ensure it is safely scoped under the given root.
 ///
 /// Templates may contain `{{ mount 0 }}` (upper layer) and `{{ mount 1 }}` (first lower layer)
-/// placeholders. After substitution, the resolved path is validated using `safe_path::scoped_join`
+/// placeholders. After substitution, the resolved path is validated using `kata_types::path::scoped_join`
 /// to prevent path traversal attacks.
 fn resolve_mkdir_path(
     raw_path: &str,
@@ -1115,6 +1115,17 @@ mod tests {
         assert!(resolved.ends_with("subdir"));
 
         let _ = std::fs::remove_dir_all(&upper);
+    }
+
+    #[test]
+    fn test_resolve_mkdir_path_cancels_non_directory_components() {
+        let upper = tempfile::tempdir().unwrap();
+        std::fs::write(upper.path().join("file"), b"").unwrap();
+        assert_eq!(
+            resolve_mkdir_path("{{ mount 0 }}/file/child/../../dir", upper.path(), None).unwrap(),
+            upper.path().join("dir")
+        );
+        assert!(resolve_mkdir_path("{{ mount 0 }}/file/child", upper.path(), None).is_err());
     }
 
     #[test]

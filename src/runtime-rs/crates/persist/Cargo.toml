@@ -15,7 +15,6 @@ tempfile = { workspace = true }
 # Local dependencies
 kata-sys-util = { workspace = true }
 kata-types = { workspace = true }
-safe-path = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }

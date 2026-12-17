@@ -16,6 +16,7 @@ use kata_sys_util::mount::{
     create_mount_destination, parse_mount_flags, parse_mount_options, Error as MountError,
 };
 use kata_types::mount::{StorageDevice, StorageHandlerManager, KATA_SHAREDFS_GUEST_PREMOUNT_TAG};
+use kata_types::path::scoped_join;
 use nix::mount::MsFlags;
 use nix::unistd::{Gid, Uid};
 use protocols::agent::Storage;
@@ -526,8 +527,7 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
 async fn lock_storage_target(path: &str) -> Result<OwnedMutexGuard<()>> {
     let absolute_path = std::path::absolute(path).context("Could not resolve mountpoint")?;
     // Resolve aliases even when the destination has not been created yet.
-    let canonical_path =
-        safe_path::scoped_join("/", absolute_path).context("Could not resolve mountpoint")?;
+    let canonical_path = scoped_join("/", absolute_path).context("Could not resolve mountpoint")?;
     let lock = {
         let mut locks = STORAGE_MOUNT_LOCKS
             .lock()
