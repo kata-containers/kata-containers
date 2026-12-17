@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::share_fs::{kata_guest_share_dir, PASSTHROUGH_FS_DIR};
+use crate::rootfs::guest_local_rootfs_path;
 
 use super::Volume;
 use anyhow::{anyhow, Context, Result};
@@ -55,10 +55,7 @@ impl LocalStorage {
         // We rely on the fact that the first container in the VM has the same ID as the sandbox ID.
         // In Kubernetes, this is usually the pause container and we depend on it existing for
         // local directories to work.
-        let source = Path::new(&kata_guest_share_dir())
-            .join(PASSTHROUGH_FS_DIR)
-            .join(sid)
-            .join("rootfs")
+        let source = guest_local_rootfs_path(sid)
             .join(KATA_K8S_LOCAL_STORAGE_TYPE)
             .join(file_name)
             .into_os_string()
@@ -119,5 +116,53 @@ impl Volume for LocalStorage {
 
     fn get_device_id(&self) -> Result<Option<String>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOTLESS_LOCAL_STORAGE_TEST_ENV: &str = "KATA_TEST_ROOTLESS_LOCAL_STORAGE";
+
+    #[test]
+    fn test_rootless_local_storage_uses_guest_rootfs_path() {
+        if std::env::var_os(ROOTLESS_LOCAL_STORAGE_TEST_ENV).is_some() {
+            kata_types::rootless::set_rootless(true);
+
+            let volume_dir = tempfile::tempdir().unwrap();
+            let source = volume_dir.path().join("scratch");
+            std::fs::create_dir(&source).unwrap();
+            let mut mount = oci::Mount::default();
+            mount.set_source(Some(source));
+
+            let volume = LocalStorage::new(&mount, "test-sandbox", "test-container").unwrap();
+            let expected =
+                "/run/kata-containers/shared/containers/passthrough/test-sandbox/rootfs/local/scratch";
+
+            let mounts = volume.get_volume_mount().unwrap();
+            assert_eq!(mounts[0].source().as_deref(), Some(Path::new(expected)));
+
+            let storages = volume.get_storage().unwrap();
+            assert_eq!(storages[0].mount_point, expected);
+            return;
+        }
+
+        // Rootless state is process-global, so isolate it from parallel tests.
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("test_rootless_local_storage_uses_guest_rootfs_path")
+            .arg("--test-threads=1")
+            .env(ROOTLESS_LOCAL_STORAGE_TEST_ENV, "1")
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "isolated local storage test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
