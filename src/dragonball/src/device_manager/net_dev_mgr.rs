@@ -60,6 +60,10 @@ pub enum NetworkDeviceError {
     #[error("no iface id supplied for the network device")]
     MissingIfaceId,
 
+    /// Opening a TAP failed.
+    #[error("cannot open TAP {0:?}: {1}")]
+    OpenTap(String, #[source] dbs_utils::net::TapError),
+
     /// Invalid queue number configuration for the device.
     #[error("invalid queue number {0} for network device")]
     InvalidQueueNum(usize),
@@ -613,8 +617,11 @@ impl NetworkDeviceMgr {
         #[cfg(target_arch = "x86_64")]
         let f_access_platform = ctx.get_confidential_vm_type() == Some(ConfidentialVmType::TDX);
 
-        let net_device = virtio::net::Net::new(
-            config.host_dev_name.clone(),
+        let name = &config.host_dev_name;
+        let tap = dbs_utils::net::Tap::open_single_queue(name)
+            .map_err(|err| NetworkDeviceError::OpenTap(name.clone(), err))?;
+        let net_device = virtio::net::Net::new_with_tap(
+            tap,
             cfg.guest_mac(),
             Arc::new(cfg.queue_sizes()),
             epoll_mgr,
