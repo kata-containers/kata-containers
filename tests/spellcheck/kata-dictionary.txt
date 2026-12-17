@@ -80,6 +80,9 @@ pgpu
 PPCIE
 Quadro
 RCAR
+NVLSM
+fabricmanager
+fmclient
 
 # Storage & Filesystems
 AUFS
