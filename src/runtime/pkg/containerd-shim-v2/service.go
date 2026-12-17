@@ -39,6 +39,7 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils/katatrace"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/oci"
+	"github.com/kata-containers/kata-containers/src/runtime/pkg/sparsediff"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/utils"
 	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/compatoci"
@@ -1669,23 +1670,30 @@ func copyCheckpointFile(sourcePath, destinationPath string) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("create checkpoint destination %s: %w", destinationPath, err)
 	}
+	destinationName := destination.Name()
+	if err := destination.Close(); err != nil {
+		_ = os.Remove(destinationName)
+		return fmt.Errorf("close checkpoint destination %s: %w", destinationPath, err)
+	}
 	defer func() {
-		if err := os.Remove(destination.Name()); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(destinationName); err != nil && !os.IsNotExist(err) {
 			retErr = fmt.Errorf("checkpoint temporary cleanup failed: %w (copy result: %v)", err, retErr)
 		}
 	}()
-	n, copyErr := io.Copy(destination, source)
-	closeErr := destination.Close()
-	if copyErr != nil {
+	// Checkpoint payloads include 10 GiB-logical sparse rootfs diffs. A plain
+	// io.Copy materializes every hole and writes the full logical size; use the
+	// clone/sparse-aware copy so this scales with allocated data extents.
+	if _, _, copyErr := sparsediff.StageOrCopy(sourcePath, destinationName); copyErr != nil {
 		return fmt.Errorf("copy checkpoint source %s to %s: %w", sourcePath, destinationPath, copyErr)
 	}
-	if closeErr != nil {
-		return fmt.Errorf("close checkpoint destination %s: %w", destinationPath, closeErr)
+	destinationInfo, err := os.Lstat(destinationName)
+	if err != nil {
+		return fmt.Errorf("stat checkpoint destination %s: %w", destinationPath, err)
 	}
-	if n != sourceInfo.Size() {
+	if !destinationInfo.Mode().IsRegular() || destinationInfo.Size() != sourceInfo.Size() {
 		return fmt.Errorf("checkpoint source %s changed size during copy", sourcePath)
 	}
-	if err := os.Rename(destination.Name(), destinationPath); err != nil {
+	if err := os.Rename(destinationName, destinationPath); err != nil {
 		return fmt.Errorf("publish checkpoint destination %s: %w", destinationPath, err)
 	}
 	return nil

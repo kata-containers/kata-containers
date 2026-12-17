@@ -50,7 +50,9 @@ func seekUnsupported(err error) bool {
 }
 
 // copyRange copies the [start, holeStart) range from source to destination,
-// clamped to the file size, in bounded buffers. It returns the bytes written.
+// clamped to the file size. It prefers copy_file_range (kernel-side copy) and
+// falls back to bounded ReadAt/WriteAt buffers when the filesystem pair does
+// not support it. It returns the bytes written.
 func copyRange(source, destination *os.File, start, holeStart, size int64) int64 {
 	length := holeStart - start
 	if start+length > size {
@@ -59,26 +61,44 @@ func copyRange(source, destination *os.File, start, holeStart, size int64) int64
 	if length <= 0 {
 		return 0
 	}
-	buf := make([]byte, 1<<20)
 	var written int64
 	for written < length {
-		chunk := int64(len(buf))
-		if remaining := length - written; remaining < chunk {
-			chunk = remaining
+		chunk := length - written
+		if chunk > 1<<30 {
+			chunk = 1 << 30
 		}
-		n, readErr := source.ReadAt(buf[:chunk], start+written)
-		if n > 0 {
-			if _, writeErr := destination.WriteAt(buf[:n], start+written); writeErr != nil {
-				return written
-			}
+		inOff := start + written
+		outOff := start + written
+		n, err := unix.CopyFileRange(int(source.Fd()), &inOff, int(destination.Fd()), &outOff, int(chunk), 0)
+		if err == nil && n > 0 {
 			written += int64(n)
+			continue
 		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
+		if err != nil && !errors.Is(err, unix.EXDEV) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EOPNOTSUPP) {
 			return written
 		}
+		// Fallback for the remainder of the range.
+		buf := make([]byte, 1<<20)
+		for written < length {
+			step := int64(len(buf))
+			if remaining := length - written; remaining < step {
+				step = remaining
+			}
+			m, readErr := source.ReadAt(buf[:step], start+written)
+			if m > 0 {
+				if _, writeErr := destination.WriteAt(buf[:m], start+written); writeErr != nil {
+					return written
+				}
+				written += int64(m)
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				return written
+			}
+		}
+		break
 	}
 	return written
 }
