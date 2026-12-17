@@ -12,11 +12,6 @@ typeset -r script_name=${0##*/}
 # shellcheck disable=SC2034,SC2155
 typeset -r cidir=$(dirname "$0")
 
-# Provides arch_to_golang() and die()
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=tools/packaging/scripts/lib.sh
-source "${script_dir}/../tools/packaging/scripts/lib.sh"
-
 function usage() {
 	cat <<EOF
 Description: Display host architecture name in various formats.
@@ -32,6 +27,23 @@ Options:
  -k, --kernel          : Show architecture name compatible with Linux* build system.
 
 EOF
+}
+
+function die() {
+	echo >&2 "ERROR: ${script_name}: $*"
+	exit 1
+}
+
+# Convert architecture to the name used by golang
+function arch_to_golang() {
+	local -r arch="$1"
+
+	case "${arch}" in
+		aarch64|arm64) echo "arm64";;
+		x86_64) echo "amd64";;
+		ppc64le|riscv64|s390x) echo "${arch}";;
+		*) die "unsupported architecture: ${arch}";;
+	esac
 }
 
 # Convert architecture to the name used by rust

@@ -1214,7 +1214,7 @@ function install_cni_plugins() {
 	version="${1}"
 
 	project="containernetworking/plugins"
-	tarball_name="cni-plugins-linux-$("${repo_root_dir}"/tests/kata-arch.sh -g)-${version}.tgz"
+	tarball_name="cni-plugins-linux-$("${repo_root_dir}"/ci/kata-arch.sh -g)-${version}.tgz"
 
 	download_github_project_tarball "${project}" "${version}" "${tarball_name}"
 	sudo mkdir -p /opt/cni/bin
@@ -1271,7 +1271,7 @@ function install_runc() {
 		return
 	fi
 
-	binary_name="runc.$("${repo_root_dir}"/tests/kata-arch.sh -g)"
+	binary_name="runc.$("${repo_root_dir}"/ci/kata-arch.sh -g)"
 	download_github_project_tarball "${project}" "${version}" "${binary_name}"
 
 	sudo mkdir -p /usr/local/sbin
@@ -1286,7 +1286,7 @@ function install_cri_containerd() {
 	project="containerd/containerd"
 	version=$(get_latest_patch_release_from_a_github_project "${project}" "${base_version}" "true")
 
-	tarball_name="containerd-${version//v}-linux-$("${repo_root_dir}"/tests/kata-arch.sh -g).tar.gz"
+	tarball_name="containerd-${version//v}-linux-$("${repo_root_dir}"/ci/kata-arch.sh -g).tar.gz"
 
 	download_github_project_tarball "${project}" "${version}" "${tarball_name}"
 	#add the "--keep-directory-symlink" option to make sure the untar wouldn't override the
@@ -1377,7 +1377,7 @@ function install_cri_tools() {
 			| jq -r .tag_name)
 	fi
 
-	tarball_name="crictl-${version}-linux-$("${repo_root_dir}"/tests/kata-arch.sh -g).tar.gz"
+	tarball_name="crictl-${version}-linux-$("${repo_root_dir}"/ci/kata-arch.sh -g).tar.gz"
 
 	download_github_project_tarball "${project}" "${version}" "${tarball_name}"
 	sudo tar -xvf "${tarball_name}" -C /usr/local/bin
@@ -1388,7 +1388,7 @@ function install_nydus() {
 	version="${1}"
 
 	project="dragonflyoss/image-service"
-	tarball_name="nydus-static-${version}-linux-$("${repo_root_dir}"/tests/kata-arch.sh -g).tgz"
+	tarball_name="nydus-static-${version}-linux-$("${repo_root_dir}"/ci/kata-arch.sh -g).tgz"
 
 	download_github_project_tarball "${project}" "${version}" "${tarball_name}"
 	sudo tar xfz "${tarball_name}" -C /usr/local/bin --strip-components=1
@@ -1399,7 +1399,7 @@ function install_nydus_snapshotter() {
 	version="${1}"
 
 	project="containerd/nydus-snapshotter"
-	tarball_name="nydus-snapshotter-${version}-$(uname -s| tr '[:upper:]' '[:lower:]')-$("${repo_root_dir}"/tests/kata-arch.sh -g).tar.gz"
+	tarball_name="nydus-snapshotter-${version}-$(uname -s| tr '[:upper:]' '[:lower:]')-$("${repo_root_dir}"/ci/kata-arch.sh -g).tar.gz"
 
 	download_github_project_tarball "${project}" "${version}" "${tarball_name}"
 	sudo tar xfz "${tarball_name}" -C /usr/local/bin --strip-components=1
@@ -1477,7 +1477,7 @@ function install_docker() {
 
 # Convert the host architecture to the name used by golang
 function arch_to_golang() {
-	"${repo_root_dir}/tests/kata-arch.sh" -g
+	"${repo_root_dir}/ci/kata-arch.sh" -g
 }
 
 # Convert architecture to the name used by rust
