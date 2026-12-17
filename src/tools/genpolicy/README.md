@@ -100,7 +100,9 @@ Limitations:
 
 - Only gzip-compressed layers are supported. The policy must declare every layer
   the host presents, so `genpolicy` fails on images with other layer types
-  (uncompressed or zstd) instead of skipping them.
+  (uncompressed or zstd) instead of skipping them. This is a `genpolicy`
+  limitation, not one of the design: containerd's differ converts those layers
+  too, and `genpolicy` could support them by decompressing them the same way.
 - The policy declares the dm-verity salt, hash offset and superblock layout of
   containerd's default dm-verity format (`DefaultDmverityOptions`). If containerd
   changes it, pods are denied until `genpolicy` is updated.
