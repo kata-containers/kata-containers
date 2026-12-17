@@ -167,13 +167,15 @@ impl ConfigPlugin for DragonballConfig {
                     "dragonball hypervisor does not support PCI hotplug options",
                 ));
             }
-            // Cold-plugged VFIO devices attach directly to the flat PCI root
-            // bus, so only "no-port" is supported (no PCIe port topology).
+            // Dragonball uses a flat PCI root bus by default and cold-plugs
+            // VFIO devices without requiring cold_plug_vfio to be set. Keep
+            // "no-port" accepted for compatibility, but reject values that
+            // assume PCIe port topology.
             if !db.device_info.cold_plug_vfio.is_empty()
                 && db.device_info.cold_plug_vfio != "no-port"
             {
                 return Err(std::io::Error::other(format!(
-                    "dragonball hypervisor only supports cold_plug_vfio \"no-port\", got \"{}\"",
+                    "dragonball hypervisor does not support cold_plug_vfio \"{}\"; leave it unset or use \"no-port\"",
                     db.device_info.cold_plug_vfio,
                 )));
             }

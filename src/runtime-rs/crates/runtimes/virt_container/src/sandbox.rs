@@ -719,13 +719,18 @@ impl VirtSandbox {
     }
 
     /// Resolve the PCIe port to cold-plug VFIO devices onto, or `None` when
-    /// cold-plug is disabled by configuration.
+    /// cold-plug is disabled.
     ///
-    /// `cold_plug_vfio = "root-port"` always enables cold-plug onto a root
-    /// port. `"no-port"` disables cold-plug for hypervisors that require a
-    /// root/switch port (QEMU/CH), but enables it for hypervisors exposing a
-    /// flat PCI root bus (Dragonball), attaching devices directly to the bus.
+    /// Hypervisors with a flat PCI root bus (Dragonball) always attach
+    /// cold-plugged VFIO devices directly to the root bus, so they do not need
+    /// `cold_plug_vfio` to be configured. Other hypervisors rely on root/switch
+    /// port topology: `cold_plug_vfio = "root-port"` enables cold-plug, while
+    /// `"no-port"` or an empty value leaves it disabled.
     async fn cold_plug_vfio_port(&self) -> Result<Option<PCIePort>> {
+        if self.hypervisor.supports_flat_pci_root() {
+            return Ok(Some(PCIePort::NoPort));
+        }
+
         let hypervisor_config = self.hypervisor.hypervisor_config().await;
         let cold_plug_vfio = &hypervisor_config.device_info.cold_plug_vfio;
         if cold_plug_vfio.is_empty() {
@@ -733,13 +738,7 @@ impl VirtSandbox {
         }
         match cold_plug_vfio.as_str() {
             "root-port" => Ok(Some(PCIePort::RootPort)),
-            "no-port" => {
-                if self.hypervisor.supports_flat_pci_root() {
-                    Ok(Some(PCIePort::NoPort))
-                } else {
-                    Ok(None)
-                }
-            }
+            "no-port" => Ok(None),
             other => Err(anyhow!(
                 "unsupported cold_plug_vfio value {:?}; only \"root-port\" and \"no-port\" are supported",
                 other
@@ -829,8 +828,8 @@ impl VirtSandbox {
     // Fallback cold-plug path for standalone containers (e.g. `ctr --device /dev/vfio/0`).
     // Reads the OCI spec from the bundle and cold-plugs any VFIO char devices found in
     // linux.devices before VM boot, mirroring Go's coldOrHotPlugVFIO().
-    // Returns empty when the pod resources API path already handles devices (K8s) or
-    // when cold_plug_vfio is not configured.
+    // Returns empty when cold-plug is disabled for this hypervisor or when no raw
+    // VFIO devices are requested.
     async fn prepare_coldplug_raw_vfio_devices(
         &self,
         sandbox_config: &SandboxConfig,

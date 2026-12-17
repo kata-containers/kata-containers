@@ -107,11 +107,8 @@ default_maxvcpus = @DEFMAXVCPUS_DB@
 # As Dragonball VMM does not support PCI hotplug options, it should be set 0.
 default_bridges = @DEF_DGB_BRIDGES@
 
-# Enable cold-plugging of VFIO devices (e.g. GPUs) before VM boot.
-# Accepted values: "no-port" (default, disabled), "root-port".
-# Dragonball attaches cold-plugged VFIO devices directly to the flat PCI root
-# bus, so devices are visible in the guest without hot-plug support.
-cold_plug_vfio = @DEFCOLPLUGVFIO_DB@
+# Dragonball exposes a flat PCI root bus and cold-plugs VFIO devices (e.g.
+# GPUs) directly on it by default, so cold_plug_vfio does not need to be set.
 
 # Reclaim guest freed memory.
 # Enabling this will result in the VM balloon device having f_reporting=on set.
@@ -629,8 +626,8 @@ sandbox_bind_mounts = @DEFBINDMOUNTS@
 dan_conf = "@DEFDANCONF@"
 
 # pod_resource_api_sock specifies the unix socket for the Kubelet's PodResource API endpoint.
-# When set (together with a non-"no-port" cold_plug_vfio), the runtime can cold-plug
-# devices discovered via the Pod Resources API. Path is typically under kubelet root-dir.
+# When set, the runtime can cold-plug devices discovered via the Pod Resources API.
+# Path is typically under kubelet root-dir.
 pod_resource_api_sock = ""
 
 # If enabled, the runtime will attempt to use fd passthrough feature for process io.
