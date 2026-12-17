@@ -280,6 +280,7 @@ pub(crate) fn build_dragonball_network_config(
     let virtio_config = DragonballVirtioConfig {
         iface_id: nconfig.virt_iface_name.clone(),
         host_dev_name: nconfig.host_dev_name.clone(),
+        preplugged: hconfig.restores_preplugged_network(),
         // TODO(justxuewei): rx_rate_limiter is not supported, see:
         // https://github.com/kata-containers/kata-containers/issues/8327.
         rx_rate_limiter: None,

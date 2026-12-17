@@ -126,6 +126,20 @@ pub trait Network: Send + Sync {
     }
 }
 
+/// Register the template NIC with a temporary unnamed TAP and a placeholder MAC.
+pub async fn attach_template_network(dev_mgr: &Arc<RwLock<DeviceManager>>) -> Result<()> {
+    let nic = hypervisor::NetworkConfig {
+        virt_iface_name: "eth0".into(),
+        guest_mac: Some(hypervisor::Address([2, 0, 0, 0, 0, 1])),
+        ..Default::default()
+    };
+
+    endpoint::attach_network_device(dev_mgr, nic)
+        .await
+        .context("attach template network interface")?;
+    Ok(())
+}
+
 pub async fn new(
     config: &NetworkConfig,
     d: Arc<RwLock<DeviceManager>>,

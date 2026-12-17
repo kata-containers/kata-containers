@@ -126,6 +126,11 @@ impl VirtSandbox {
             && !defer_network
             && !config.runtime.disable_new_netns
             && !dan_config_path(&config, &self.sid).exists()
+            && !self
+                .hypervisor
+                .hypervisor_config()
+                .await
+                .restores_preplugged_network()
         {
             if let Some(netns_path) = &sandbox_config.network_env.netns {
                 let network_resource = NetworkConfig::NetNs(NetworkWithNetNsConfig {
