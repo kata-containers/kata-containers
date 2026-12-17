@@ -553,6 +553,11 @@ pub enum NamePart<'a> {
 
 /// The digits a controller puts in a name: a completion index, or the
 /// scheduled time of a CronJob in minutes.
+///
+/// Both fit in ten digits: a completion index is below the int32 completion
+/// count of its Job, and the minutes since the epoch stay below ten digits
+/// for thousands of years. The bound must not be too low, as a longer number
+/// would push what follows it past the cut while the regex still requires it.
 pub const NAME_NUMBER: NamePart = NamePart::Variable {
     class: "[0-9]",
     max_len: 10,
@@ -572,9 +577,15 @@ fn untruncated_regex(parts: &[NamePart]) -> String {
 /// `keep_min` and `keep_max` characters.
 fn kept_prefix_regex(parts: &[NamePart], keep_min: usize, keep_max: usize) -> String {
     // Where the next character can be, given the variable parts before it.
+    // Neither that position nor the cut is a single point: the variable parts
+    // stretch the former, and the caller may only know the latter as a range.
+    // So a character is always kept when it is before the earliest cut
+    // wherever it lands (`certain`), dropped when it is past the latest cut
+    // wherever it lands, and otherwise may or may not be there (`uncertain`).
     let (mut earliest, mut latest) = (0, 0);
     let mut certain = String::new();
-    // Any leading part of these may be what is left.
+    // The cut is somewhere in these, so any leading part of them may be what
+    // is left.
     let mut uncertain = Vec::new();
 
     for part in parts {
@@ -621,6 +632,8 @@ pub fn generated_name_regex(prefix: &[NamePart]) -> String {
     )
 }
 
+/// The parts of a name that starts with the name of its owner, `name`, and
+/// goes on with `tail`.
 fn owner_name_parts<'a>(name: &'a str, tail: &[NamePart<'a>]) -> Vec<NamePart<'a>> {
     let mut parts = vec![NamePart::Literal(name)];
     parts.extend(tail);
