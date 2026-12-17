@@ -17,7 +17,7 @@ pub mod virtual_volume;
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
 use virtual_volume::{is_kata_virtual_volume, VirtualVolume};
 
-use std::{collections::HashMap, sync::Arc, vec::Vec};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, vec::Vec};
 use tokio::sync::RwLock;
 
 use self::{
@@ -25,12 +25,20 @@ use self::{
     nydus_rootfs::NYDUS_ROOTFS_TYPE,
 };
 use crate::rootfs::erofs_rootfs::is_erofs_multi_layer;
-use crate::share_fs::{NydusShareFs, ShareFs};
+use crate::share_fs::{NydusShareFs, ShareFs, DEFAULT_KATA_GUEST_SHARE_DIR, PASSTHROUGH_FS_DIR};
 use oci_spec::runtime as oci;
 
 const ROOTFS: &str = "rootfs";
 pub const HYBRID_ROOTFS_LOWER_DIR: &str = "rootfs_lower";
 const TYPE_OVERLAY_FS: &str = "overlay";
+
+/// Guest-local rootfs path used by block-backed EROFS and local volumes.
+pub(crate) fn guest_local_rootfs_path(id: &str) -> PathBuf {
+    PathBuf::from(DEFAULT_KATA_GUEST_SHARE_DIR)
+        .join(PASSTHROUGH_FS_DIR)
+        .join(id)
+        .join(ROOTFS)
+}
 
 #[async_trait]
 pub trait Rootfs: Send + Sync {
