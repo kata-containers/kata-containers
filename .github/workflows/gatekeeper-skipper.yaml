@@ -52,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Must match gatekeeper.yaml: both have to evaluate skips.py and
+          # required-tests.yaml at the same (PR head) SHA, not the merge ref.
           ref: ${{ inputs.commit-hash }}
           allow-unsafe-pr-checkout: true
           fetch-depth: 0
