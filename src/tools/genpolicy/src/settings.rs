@@ -146,8 +146,13 @@ impl Settings {
             }
         }
 
-        let settings: Self = serde_json::from_value(base)
+        let mut settings: Self = serde_json::from_value(base)
             .unwrap_or_else(|e| panic!("Merged settings are invalid: {}", e));
+        settings
+            .devices
+            .vfio
+            .nvidia
+            .fold_legacy_pgpu_resource_keys();
         debug!("settings = {:?}", settings);
         Self::validate_settings(&settings);
         settings
@@ -217,6 +222,48 @@ mod tests {
             {"op": "replace", "path": "/cluster_config/runtime_api", "value": "sandbox"},
             {"op": "remove", "path": "/sandbox_api_mount_sources/~1etc~1resolv.conf"}
         ]));
+    }
+
+    #[test]
+    fn legacy_pgpu_resource_keys_count_as_one_gpu() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "add", "path": "/devices/vfio/nvidia/gpu_resource_counts/vendor.com~1gpu-pair", "value": 2},
+            {"op": "add", "path": "/devices/vfio/nvidia/pgpu_resource_keys/-", "value": "vendor.com/gpu"},
+            {"op": "add", "path": "/devices/vfio/nvidia/pgpu_resource_keys/-", "value": "vendor.com/gpu"},
+            {"op": "add", "path": "/devices/vfio/nvidia/pgpu_resource_keys/-", "value": "vendor.com/gpu-pair"}
+        ]));
+        let nvidia = &settings.devices.vfio.nvidia;
+        assert!(nvidia.pgpu_resource_keys.is_empty());
+        assert_eq!(nvidia.gpu_resource_counts.get("vendor.com/gpu"), Some(&1));
+        assert_eq!(
+            nvidia.gpu_resource_counts.get("vendor.com/gpu-pair"),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn drop_in_removes_a_gpu_resource() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "remove", "path": "/devices/vfio/nvidia/gpu_resource_counts/nvidia.com~1pgpu"}
+        ]));
+        let counts = &settings.devices.vfio.nvidia.gpu_resource_counts;
+        assert!(!counts.contains_key("nvidia.com/pgpu"));
+        assert_eq!(counts.get("nvidia.com/gpu"), Some(&1));
+    }
+
+    #[test]
+    fn settings_without_gpu_resource_counts_keep_working() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "remove", "path": "/devices/vfio/nvidia/gpu_resource_counts"},
+            {"op": "replace", "path": "/devices/vfio/nvidia/pgpu_resource_keys", "value": ["nvidia.com/gpu", "nvidia.com/pgpu"]}
+        ]));
+        assert_eq!(
+            settings.devices.vfio.nvidia.gpu_resource_counts,
+            BTreeMap::from([
+                ("nvidia.com/gpu".to_string(), 1),
+                ("nvidia.com/pgpu".to_string(), 1),
+            ])
+        );
     }
 
     #[test]

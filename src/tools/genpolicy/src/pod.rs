@@ -1370,10 +1370,12 @@ impl Container {
             .and_then(|context| context.runAsGroup)
     }
 
-    // Count NVIDIA passthrough GPU requests using an explicit allowlist of resource keys.
-    pub fn get_nvidia_pgpu_count(&self, pgpu_resource_keys: &[String]) -> Option<usize> {
+    pub fn get_nvidia_pgpu_count(
+        &self,
+        gpu_resource_counts: &BTreeMap<String, usize>,
+    ) -> Option<usize> {
         let limits = self.resources.as_ref()?.limits.as_ref()?;
-        sum_limits_by_keys(limits, pgpu_resource_keys)
+        sum_gpu_limits(limits, gpu_resource_counts)
     }
 }
 
@@ -1426,19 +1428,18 @@ pub async fn add_pause_container(containers: &mut Vec<Container>, config: &Confi
     debug!("pause container added.");
 }
 
-fn sum_limits_by_keys(limits: &BTreeMap<String, String>, keys: &[String]) -> Option<usize> {
-    if keys.is_empty() {
-        return None;
-    }
-
+fn sum_gpu_limits(
+    limits: &BTreeMap<String, String>,
+    gpu_resource_counts: &BTreeMap<String, usize>,
+) -> Option<usize> {
     let mut total: usize = 0;
     let mut matched_any = false;
 
-    for key in keys {
-        if let Some(v) = limits.get(key) {
+    for (key, value) in limits {
+        if let Some(&weight) = gpu_resource_counts.get(key) {
             matched_any = true;
-            let n = v.parse::<usize>().ok()?;
-            total = total.saturating_add(n);
+            let count = value.parse::<usize>().ok()?.checked_mul(weight)?;
+            total = total.checked_add(count)?;
         }
     }
 
@@ -1572,43 +1573,38 @@ mod tests {
             .collect()
     }
 
+    fn ones(keys: &[&str]) -> BTreeMap<String, usize> {
+        keys.iter().map(|k| ((*k).to_owned(), 1)).collect()
+    }
+
     #[test]
-    fn sum_limits_none_when_keys_empty() {
+    fn sum_limits_none_when_counts_empty() {
         let limits = make_limits(&[("nvidia.com/pgpu", "2")]);
-        assert_eq!(sum_limits_by_keys(&limits, &[]), None);
+        assert_eq!(sum_gpu_limits(&limits, &BTreeMap::new()), None);
     }
 
     #[test]
     fn sum_limits_none_when_no_match() {
         let limits = make_limits(&[("nvidia.com/pgpu", "2")]);
-        let keys = vec!["vendor.com/gpu".to_string()];
-        assert_eq!(sum_limits_by_keys(&limits, &keys), None);
+        assert_eq!(sum_gpu_limits(&limits, &ones(&["vendor.com/gpu"])), None);
     }
 
     #[test]
     fn sum_limits_sums_matching_keys() {
         let limits = make_limits(&[("nvidia.com/pgpu", "2"), ("nvidia.com/gpu_model", "1")]);
-        let keys = vec![
-            "nvidia.com/pgpu".to_string(),
-            "nvidia.com/gpu_model".to_string(),
-        ];
-        assert_eq!(sum_limits_by_keys(&limits, &keys), Some(3));
+        let counts = ones(&["nvidia.com/pgpu", "nvidia.com/gpu_model"]);
+        assert_eq!(sum_gpu_limits(&limits, &counts), Some(3));
     }
 
     #[test]
     fn sum_limits_none_on_parse_failure() {
         let limits = make_limits(&[("nvidia.com/pgpu", "two")]);
-        let keys = vec!["nvidia.com/pgpu".to_string()];
-        assert_eq!(sum_limits_by_keys(&limits, &keys), None);
+        assert_eq!(sum_gpu_limits(&limits, &ones(&["nvidia.com/pgpu"])), None);
     }
 
     #[test]
-    fn get_nvidia_pgpu_count_uses_allowlist_keys() {
+    fn get_nvidia_pgpu_count_uses_configured_keys() {
         let limits = make_limits(&[("nvidia.com/pgpu", "1"), ("nvidia.com/GH100", "2")]);
-        let keys = vec![
-            "nvidia.com/pgpu".to_string(),
-            "nvidia.com/GH100".to_string(),
-        ];
         let c = Container {
             resources: Some(ResourceRequirements {
                 requests: None,
@@ -1617,7 +1613,67 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(c.get_nvidia_pgpu_count(&keys), Some(3));
+        let counts = ones(&["nvidia.com/pgpu", "nvidia.com/GH100"]);
+        assert_eq!(c.get_nvidia_pgpu_count(&counts), Some(3));
+    }
+
+    #[test]
+    fn get_nvidia_pgpu_count_with_default_settings() {
+        let settings: serde_json::Value =
+            serde_json::from_str(include_str!("../genpolicy-settings.json")).unwrap();
+        let nvidia: policy::VfioNvidiaDevices =
+            serde_json::from_value(settings["devices"]["vfio"]["nvidia"].clone()).unwrap();
+
+        for (entries, expected) in [
+            (vec![("nvidia.com/gpu", "2")], Some(2)),
+            (vec![("nvidia.com/pgpu", "1")], Some(1)),
+            (
+                vec![("nvidia.com/gpu", "1"), ("nvidia.com/pgpu", "2")],
+                Some(3),
+            ),
+            (vec![("other.com/gpu", "1")], None),
+            (vec![("nvidia.com/gpu", "invalid")], None),
+            (vec![("nvidia.com/gpu", "-1")], None),
+            (vec![("nvidia.com/gpu", "0")], Some(0)),
+            (vec![("nvidia.com/nvlink-2gpu", "1")], Some(2)),
+            (vec![("nvidia.com/nvlink-4gpu", "1")], Some(4)),
+            (vec![("nvidia.com/nvlink-8gpu", "1")], Some(8)),
+            (vec![("nvidia.com/nvlink-4gpu", "2")], Some(8)),
+            (
+                vec![("nvidia.com/gpu", "1"), ("nvidia.com/nvlink-2gpu", "2")],
+                Some(5),
+            ),
+            (vec![("nvidia.com/nvlink-16gpu", "1")], None),
+            (vec![("other.com/nvlink-8gpu", "1")], None),
+        ] {
+            let container = Container {
+                resources: Some(ResourceRequirements {
+                    requests: None,
+                    limits: Some(make_limits(&entries)),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                container.get_nvidia_pgpu_count(&nvidia.gpu_resource_counts),
+                expected,
+                "{entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sum_limits_none_on_overflow() {
+        let counts = BTreeMap::from([
+            ("nvidia.com/gpu".to_string(), 1),
+            ("vendor.com/gpu-octet".to_string(), 8),
+        ]);
+        let max = usize::MAX.to_string();
+
+        let limits = make_limits(&[("vendor.com/gpu-octet", &max)]);
+        assert_eq!(sum_gpu_limits(&limits, &counts), None);
+
+        let limits = make_limits(&[("nvidia.com/gpu", &max), ("vendor.com/gpu-octet", "1")]);
+        assert_eq!(sum_gpu_limits(&limits, &counts), None);
     }
 
     #[test]

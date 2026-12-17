@@ -57,6 +57,58 @@ You can pass a **directory** to `-j` instead of a single file. In that case `gen
 
 See [auto-generated Policy details](genpolicy-auto-generated-policy-details.md).
 
+## NVIDIA GPU resources
+
+The generation-time setting `devices.vfio.nvidia.gpu_resource_counts` maps
+each Kubernetes extended resource name that requests NVIDIA passthrough GPUs
+to the number of physical GPUs one unit of that resource stands for. Each
+requested unit contributes that many GPUs to the expected VFIO devices and
+CDI annotations, and resource names absent from the mapping are not treated
+as GPU requests.
+
+The default settings count `nvidia.com/gpu` and `nvidia.com/pgpu` as one GPU
+each, and the NVLink partition resources `nvidia.com/nvlink-2gpu`,
+`nvidia.com/nvlink-4gpu`, and `nvidia.com/nvlink-8gpu` as two, four, and
+eight GPUs. For example, `nvidia.com/nvlink-8gpu: 1` generates policy entries
+for eight GPUs. Override the mapping for a device plugin using different
+resource names or partition sizes.
+
+The older `devices.vfio.nvidia.pgpu_resource_keys` list is deprecated but
+still accepted, and it is empty in the default settings. When the settings
+are loaded, after the drop-ins are applied, each name in it is added to
+`gpu_resource_counts` with a count of one. A name listed more than once still
+counts as one GPU. If a name appears in both settings, the count in
+`gpu_resource_counts` wins, so a resource that stands for several GPUs is
+never reduced to one by also appearing in `pgpu_resource_keys`. Complete
+settings files written before `gpu_resource_counts` existed keep working
+unchanged.
+
+Drop-ins written against the old default list need updating:
+
+- A drop-in that addresses `pgpu_resource_keys` by index, such as
+  `/devices/vfio/nvidia/pgpu_resource_keys/1`, or that uses `test` on its
+  old contents, no longer applies to the empty list. genpolicy refuses to
+  load such settings and exits with `Failed to apply JSON Patch`. Appending
+  with `/devices/vfio/nvidia/pgpu_resource_keys/-` still works.
+- A drop-in that replaces or removes `pgpu_resource_keys` still applies, but
+  it can only add GPU resource names, not remove them, because
+  `nvidia.com/gpu` and `nvidia.com/pgpu` now come from `gpu_resource_counts`.
+
+To stop counting a resource, remove its entry from `gpu_resource_counts`
+instead. If your settings also list the name in `pgpu_resource_keys`, remove
+it from there too, or the fold adds it back with a count of one. With the
+default settings, where that list is empty, this drop-in is enough:
+
+```json
+[
+  { "op": "remove", "path": "/devices/vfio/nvidia/gpu_resource_counts/nvidia.com~1pgpu" }
+]
+```
+
+Use settings matching the device plugin's advertised partition layout; the
+policy checks the number of passed-through GPUs and their CDI annotations,
+while provisioning and allocation determine the NVLink topology.
+
 # Integration tests
 
 To run policy generation and integration tests from the repository root:
