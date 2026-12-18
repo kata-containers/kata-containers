@@ -34,7 +34,7 @@ use crate::address_space_manager::GuestMemoryState;
 use crate::device_manager::blk_dev_mgr::BlockDeviceMgrState;
 #[cfg(any(feature = "virtio-fs", feature = "vhost-user-fs"))]
 use crate::device_manager::fs_dev_mgr::FsDeviceMgrState;
-#[cfg(feature = "virtio-net")]
+#[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
 use crate::device_manager::net_dev_mgr::NetworkDeviceMgrState;
 #[cfg(feature = "virtio-vsock")]
 use crate::device_manager::vsock_dev_mgr::VsockDeviceMgrState;
@@ -53,7 +53,7 @@ pub struct DeviceManagerState {
     #[serde(default)]
     pub block: Option<BlockDeviceMgrState>,
     /// State of the virtio-net device manager.
-    #[cfg(feature = "virtio-net")]
+    #[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
     #[serde(default)]
     pub virtio_net: Option<NetworkDeviceMgrState>,
     /// State of the vsock device manager.
