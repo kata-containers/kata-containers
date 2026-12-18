@@ -31,21 +31,6 @@ const UUID_NAMESPACE_URL: [u8; 16] = [
     0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
 ];
 
-/// The fixed leading options containerd passes to `mkfs.erofs` in its default
-/// (non tar-index) mode, before the operator's configured `mkfs_options`.
-///
-/// `--tar=f` fully converts the tar into an EROFS image, `--aufs` translates
-/// aufs whiteouts, `--quiet` suppresses progress output, `-Enoinline_data`
-/// keeps file data out of inodes so that the layout is stable, and `-b4096`
-/// sets the block size.
-const CONTAINERD_FIXED_OPTS: &[&str] =
-    &["--tar=f", "--aufs", "--quiet", "-Enoinline_data", "-b4096"];
-
-/// The `mkfs_options` kata-deploy writes into containerd's differ configuration.
-/// Must stay in sync with `erofs_mkfs_options()` in
-/// `tools/packaging/kata-deploy/binary/src/artifacts/snapshotters.rs`.
-const KATA_MKFS_OPTS: &[&str] = &["-T0", "--mkfs-time", "--sort=none"];
-
 /// Derive the filesystem UUID containerd assigns to a layer's EROFS image.
 ///
 /// containerd computes `uuid.NewSHA1(uuid.NameSpaceURL, []byte("erofs:blobs/"+desc.Digest))`,
@@ -79,33 +64,53 @@ pub fn layer_uuid(layer_digest: &str) -> String {
 /// Build the exact `mkfs.erofs` argument list containerd uses for `layer_digest`,
 /// excluding the program name.
 ///
-/// The order matters: containerd appends its own `-U` *after* the configured
-/// `mkfs_options`, and `mkfs.erofs` honours the last `-U` on the command line.
-pub fn mkfs_args(image_path: &Path, layer_digest: &str) -> Vec<String> {
-    let mut args: Vec<String> = CONTAINERD_FIXED_OPTS
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    args.extend(KATA_MKFS_OPTS.iter().map(|s| s.to_string()));
+/// `options` are containerd's fixed options followed by the differ's configured
+/// `mkfs_options`. containerd appends its own `-U` after them, so they must not set one.
+pub fn mkfs_args(options: &[String], image_path: &Path, layer_digest: &str) -> Result<Vec<String>> {
+    if let Some(uuid) = options.iter().find(|o| o.starts_with("-U")) {
+        bail!("the mkfs.erofs options must not set the UUID, but have {uuid:?}");
+    }
+    let mut args = options.to_vec();
     args.push("-U".to_string());
     args.push(layer_uuid(layer_digest));
     args.push(image_path.to_string_lossy().into_owned());
-    args
+    Ok(args)
+}
+
+/// The build time that the last `-T` in `options` sets.
+fn build_time(options: &[String]) -> Result<u64> {
+    let mut time = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let value = match option.strip_prefix("-T") {
+            Some("") => options.next().map(String::as_str),
+            Some(value) => Some(value),
+            None => continue,
+        };
+        time = Some(
+            value
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| anyhow!("invalid mkfs.erofs build time after {option:?}"))?,
+        );
+    }
+    time.ok_or_else(|| {
+        anyhow!("the mkfs.erofs options must set the build time with -T, or the image is not reproducible")
+    })
 }
 
 /// The root directory entry containerd's `mkfs.erofs` makes up for a layer whose tar has none.
 ///
-/// `mkfs.erofs` gives such a root mode 0777 and the build time (0 with `-T0`), and since
-/// erofs-utils 1.9 the uid and gid of its caller, which is root for containerd. Adding this
-/// entry to such a layer builds the same image whoever runs `genpolicy`.
-fn root_entry_header() -> tar::Header {
+/// `mkfs.erofs` gives such a root mode 0777 and the build time, and since erofs-utils 1.9
+/// the uid and gid of its caller, which is root for containerd. Adding this entry to such
+/// a layer builds the same image whoever runs `genpolicy`.
+fn root_entry_header(mtime: u64) -> tar::Header {
     let mut header = tar::Header::new_gnu();
     header.as_old_mut().name[..2].copy_from_slice(b"./");
     header.set_entry_type(tar::EntryType::Directory);
     header.set_mode(0o777);
     header.set_uid(0);
     header.set_gid(0);
-    header.set_mtime(0);
+    header.set_mtime(mtime);
     header.set_size(0);
     header.set_cksum();
     header
@@ -137,13 +142,18 @@ fn has_root_entry(tar_path: &Path) -> Result<bool> {
 pub fn build_layer_image(
     decompressed_tar: &Path,
     layer_digest: &str,
+    options: &[String],
     output_dir: &Path,
 ) -> Result<PathBuf> {
     let image_path = output_dir.join("layer.erofs");
-    let args = mkfs_args(&image_path, layer_digest);
+    let args = mkfs_args(options, &image_path, layer_digest)?;
     debug!("build_layer_image: mkfs.erofs {}", args.join(" "));
 
-    let root_entry = (!has_root_entry(decompressed_tar)?).then(root_entry_header);
+    let root_entry = if has_root_entry(decompressed_tar)? {
+        None
+    } else {
+        Some(root_entry_header(build_time(options)?))
+    };
     let mut tar = std::fs::File::open(decompressed_tar)
         .map_err(|e| anyhow!("failed to open {}: {e}", decompressed_tar.display()))?;
 
@@ -187,9 +197,13 @@ pub fn build_layer_image(
 
 /// Derive the dm-verity root hash the host will compute for an image layer, and the byte offset
 /// of its hash area.
-pub fn layer_root_hash(decompressed_tar: &Path, layer_digest: &str) -> Result<(String, u64)> {
+pub fn layer_root_hash(
+    decompressed_tar: &Path,
+    layer_digest: &str,
+    options: &[String],
+) -> Result<(String, u64)> {
     let temp_dir = tempfile::tempdir()?;
-    let image = build_layer_image(decompressed_tar, layer_digest, temp_dir.path())?;
+    let image = build_layer_image(decompressed_tar, layer_digest, options, temp_dir.path())?;
     let hash = crate::verity::root_hash(
         &image,
         crate::verity::DEFAULT_BLOCK_SIZE,
@@ -206,6 +220,22 @@ pub fn layer_root_hash(decompressed_tar: &Path, layer_digest: &str) -> Result<(S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// containerd's fixed options followed by the `mkfs_options` kata-deploy configures.
+    fn kata_deploy_options() -> Vec<String> {
+        [
+            "--tar=f",
+            "--aufs",
+            "--quiet",
+            "-Enoinline_data",
+            "-b4096",
+            "-T0",
+            "--mkfs-time",
+            "--sort=none",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
 
     /// Golden UUID, cross-checked against Python's
     /// `uuid.uuid5(uuid.NAMESPACE_URL, "erofs:blobs/sha256:deadbeef")`, which is
@@ -253,11 +283,15 @@ mod tests {
     }
 
     /// The argv is an interface with containerd: it must reproduce the differ's
-    /// command line exactly, including the trailing `-U` that overrides anything
-    /// configured before it.
+    /// command line exactly, with the layer's `-U` after the configured options.
     #[test]
     fn mkfs_args_reproduce_containerd_command_line() {
-        let args = mkfs_args(Path::new("/tmp/layer.erofs"), "sha256:deadbeef");
+        let args = mkfs_args(
+            &kata_deploy_options(),
+            Path::new("/tmp/layer.erofs"),
+            "sha256:deadbeef",
+        )
+        .unwrap();
         assert_eq!(
             args,
             vec![
@@ -276,15 +310,33 @@ mod tests {
         );
     }
 
-    /// The UUID must be the last `-U` and must come after the kata-configured
-    /// options, mirroring containerd appending it to `mkfsExtraOpts`.
+    /// containerd's `-U` would override a configured one, so the layer's UUID must be the only one.
     #[test]
-    fn uuid_is_appended_after_configured_options() {
-        let args = mkfs_args(Path::new("/tmp/x"), "sha256:deadbeef");
-        let u = args.iter().position(|a| a == "-U").unwrap();
-        let sort = args.iter().position(|a| a == "--sort=none").unwrap();
-        assert!(u > sort, "-U must follow the configured mkfs_options");
-        assert_eq!(args.iter().filter(|a| *a == "-U").count(), 1);
+    fn mkfs_args_reject_a_configured_uuid() {
+        for uuid in [vec!["-U", "x"], vec!["-Ux"]] {
+            let mut options = kata_deploy_options();
+            options.extend(uuid.into_iter().map(String::from));
+            assert!(mkfs_args(&options, Path::new("/tmp/x"), "sha256:deadbeef").is_err());
+        }
+    }
+
+    #[test]
+    fn build_time_is_the_last_t_option() {
+        let time = |options: &[&str]| {
+            build_time(
+                &options
+                    .iter()
+                    .copied()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(time(&["-T0", "--mkfs-time"]).unwrap(), 0);
+        assert_eq!(time(&["-T", "5"]).unwrap(), 5);
+        assert_eq!(time(&["-T5", "-T7"]).unwrap(), 7);
+        assert!(time(&["--mkfs-time"]).is_err());
+        assert!(time(&["-Tx"]).is_err());
+        assert!(time(&["-T"]).is_err());
     }
 
     fn write_tar(paths: &[&str]) -> tempfile::NamedTempFile {
@@ -314,10 +366,10 @@ mod tests {
     }
 
     /// The added entry must read back as the root that `mkfs.erofs` makes up when running as
-    /// root: a directory owned by 0:0, mode 0777, at the `-T0` build time.
+    /// root: a directory owned by 0:0, mode 0777, at the build time.
     #[test]
     fn root_entry_matches_the_root_mkfs_makes_up() {
-        let mut bytes = root_entry_header().as_bytes().to_vec();
+        let mut bytes = root_entry_header(1234).as_bytes().to_vec();
         bytes.resize(512 * 3, 0);
         let mut archive = tar::Archive::new(&bytes[..]);
         let mut entries = archive.entries().unwrap();
@@ -327,12 +379,8 @@ mod tests {
         assert_eq!(header.entry_type(), tar::EntryType::Directory);
         assert_eq!(header.mode().unwrap(), 0o777);
         assert_eq!((header.uid().unwrap(), header.gid().unwrap()), (0, 0));
-        assert_eq!(header.mtime().unwrap(), 0);
+        assert_eq!(header.mtime().unwrap(), 1234);
         assert_eq!(header.size().unwrap(), 0);
-        assert!(
-            KATA_MKFS_OPTS.contains(&"-T0"),
-            "the entry's mtime assumes -T0"
-        );
         assert!(entries.next().is_none());
     }
 
@@ -354,7 +402,7 @@ mod tests {
             (Ok(t), Ok(d), Ok(h)) => (t, d, h),
             _ => return,
         };
-        let (hash, _) = layer_root_hash(Path::new(&tar), &digest).unwrap();
+        let (hash, _) = layer_root_hash(Path::new(&tar), &digest, &kata_deploy_options()).unwrap();
         assert_eq!(hash, expected);
     }
 }
