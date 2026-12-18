@@ -68,13 +68,13 @@ impl Container {
         let mut passwd = String::new();
         let mut group = String::new();
 
-        let verity_mkfs_options = crate::registry::verity_mkfs_options(config);
+        let verity_mkfs = crate::registry::verity_mkfs(config);
         let image_layers = get_image_layers(
             &config.layers_cache,
             &manifest,
             &config_layer,
             &ctrd_client,
-            verity_mkfs_options.as_deref(),
+            verity_mkfs.as_ref(),
         )
         .await?;
 
@@ -287,7 +287,7 @@ pub async fn get_image_layers(
     manifest: &serde_json::Value,
     config_layer: &DockerConfigLayer,
     client: &containerd_client::Client,
-    verity_mkfs_options: Option<&[String]>,
+    verity_mkfs: Option<&crate::erofs::Mkfs>,
 ) -> Result<Vec<ImageLayer>> {
     let mut layer_index = 0;
     let mut layersVec = Vec::new();
@@ -299,7 +299,7 @@ pub async fn get_image_layers(
         if crate::registry::is_readable_layer(
             layer_media_type,
             layer["digest"].as_str().unwrap(),
-            verity_mkfs_options.is_some(),
+            verity_mkfs.is_some(),
         )? {
             if layer_index < config_layer.rootfs.diff_ids.len() {
                 let mut imageLayer = get_users_from_layer(
@@ -307,7 +307,7 @@ pub async fn get_image_layers(
                     layer["digest"].as_str().unwrap(),
                     client,
                     &config_layer.rootfs.diff_ids[layer_index].clone(),
-                    verity_mkfs_options,
+                    verity_mkfs,
                 )
                 .await?;
                 imageLayer.diff_id = config_layer.rootfs.diff_ids[layer_index].clone();
@@ -327,10 +327,10 @@ async fn get_users_from_layer(
     layer_digest: &str,
     client: &containerd_client::Client,
     diff_id: &str,
-    verity_mkfs_options: Option<&[String]>,
+    verity_mkfs: Option<&crate::erofs::Mkfs>,
 ) -> Result<ImageLayer> {
-    let cached = match verity_mkfs_options {
-        Some(options) => layers_cache.get_verity_layer(diff_id, layer_digest, options),
+    let cached = match verity_mkfs {
+        Some(mkfs) => layers_cache.get_verity_layer(diff_id, layer_digest, mkfs),
         None => layers_cache.get_layer(diff_id),
     };
     if let Some(layer) = cached {
@@ -359,17 +359,14 @@ async fn get_users_from_layer(
         ));
     }
 
-    let (verity_hash, verity_hash_offset) = match crate::registry::get_verity_hash(
-        &decompressed_path,
-        layer_digest,
-        verity_mkfs_options,
-    ) {
-        Ok(verity) => verity,
-        Err(e) => {
-            temp_dir.close()?;
-            return Err(e);
-        }
-    };
+    let (verity_hash, verity_hash_offset) =
+        match crate::registry::get_verity_hash(&decompressed_path, layer_digest, verity_mkfs) {
+            Ok(verity) => verity,
+            Err(e) => {
+                temp_dir.close()?;
+                return Err(e);
+            }
+        };
 
     match get_users_from_decompressed_layer(&decompressed_path) {
         Err(e) => {
@@ -383,12 +380,12 @@ async fn get_users_from_layer(
                 group,
                 verity_hash,
                 verity_hash_offset,
-                verity_layer_digest: if verity_mkfs_options.is_some() {
+                verity_layer_digest: if verity_mkfs.is_some() {
                     layer_digest.to_string()
                 } else {
                     String::new()
                 },
-                verity_mkfs_options: verity_mkfs_options.unwrap_or_default().to_vec(),
+                verity_mkfs: verity_mkfs.cloned(),
             };
             layers_cache.insert_layer(&layer);
             Ok(layer)

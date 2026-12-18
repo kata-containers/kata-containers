@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use crate::erofs::Mkfs;
 use crate::registry::ImageLayer;
 
 use fs2::FileExt;
@@ -90,13 +91,12 @@ impl ImageLayersCache {
             .cloned()
     }
 
-    /// A layer whose dm-verity data was derived for this compressed layer digest and these
-    /// `mkfs.erofs` options.
+    /// A layer whose dm-verity data was derived for this compressed layer digest and `mkfs.erofs`.
     pub fn get_verity_layer(
         &self,
         diff_id: &str,
         layer_digest: &str,
-        mkfs_options: &[String],
+        mkfs: &Mkfs,
     ) -> Option<ImageLayer> {
         let layers = self.inner.lock().unwrap();
         layers
@@ -104,7 +104,7 @@ impl ImageLayersCache {
             .find(|layer| {
                 layer.diff_id == diff_id
                     && layer.verity_layer_digest == layer_digest
-                    && layer.verity_mkfs_options == mkfs_options
+                    && layer.verity_mkfs.as_ref() == Some(mkfs)
                     && !layer.verity_hash.is_empty()
             })
             .cloned()
@@ -148,14 +148,18 @@ mod tests {
     const DIFF_ID: &str = "sha256:0123456789abcdef";
 
     #[test]
-    fn verity_lookup_requires_the_same_compressed_digest_and_mkfs_options() {
-        let options = vec!["-T0".to_string()];
+    fn verity_lookup_requires_the_same_compressed_digest_and_mkfs() {
+        let mkfs = |version: &str, option: &str| Mkfs {
+            version: version.to_string(),
+            options: vec![option.to_string()],
+        };
+        let current = mkfs("1.9.3", "-T0");
         let cache = ImageLayersCache::new(&None);
-        for (layer_digest, verity_hash, mkfs_options) in [
-            ("sha256:gzip-a", "aa", options.clone()),
-            ("sha256:gzip-b", "bb", options.clone()),
-            ("", "cc", options.clone()), // cached before the compressed digest was recorded
-            ("sha256:gzip-d", "dd", vec![]), // cached before the mkfs options were recorded
+        for (layer_digest, verity_hash, verity_mkfs) in [
+            ("sha256:gzip-a", "aa", Some(current.clone())),
+            ("sha256:gzip-b", "bb", Some(current.clone())),
+            ("", "cc", Some(current.clone())), // cached before the compressed digest was recorded
+            ("sha256:gzip-d", "dd", None),     // cached before mkfs.erofs was recorded
         ] {
             cache.insert_layer(&ImageLayer {
                 diff_id: DIFF_ID.to_string(),
@@ -164,20 +168,21 @@ mod tests {
                 verity_hash: verity_hash.to_string(),
                 verity_hash_offset: 4096,
                 verity_layer_digest: layer_digest.to_string(),
-                verity_mkfs_options: mkfs_options,
+                verity_mkfs,
             });
         }
 
-        let hash = |digest, options: &[String]| {
+        let hash = |digest, mkfs: &Mkfs| {
             cache
-                .get_verity_layer(DIFF_ID, digest, options)
+                .get_verity_layer(DIFF_ID, digest, mkfs)
                 .map(|l| l.verity_hash)
         };
-        assert_eq!(hash("sha256:gzip-a", &options).as_deref(), Some("aa"));
-        assert_eq!(hash("sha256:gzip-b", &options).as_deref(), Some("bb"));
-        assert_eq!(hash("sha256:gzip-c", &options), None);
-        assert_eq!(hash("sha256:gzip-d", &options), None);
-        assert_eq!(hash("sha256:gzip-a", &["-T1".to_string()]), None);
+        assert_eq!(hash("sha256:gzip-a", &current).as_deref(), Some("aa"));
+        assert_eq!(hash("sha256:gzip-b", &current).as_deref(), Some("bb"));
+        assert_eq!(hash("sha256:gzip-c", &current), None);
+        assert_eq!(hash("sha256:gzip-d", &current), None);
+        assert_eq!(hash("sha256:gzip-a", &mkfs("1.9.3", "-T1")), None);
+        assert_eq!(hash("sha256:gzip-a", &mkfs("1.8.10", "-T0")), None);
     }
 
     #[test]
@@ -193,7 +198,7 @@ mod tests {
             verity_hash: String::new(),
             verity_hash_offset: 0,
             verity_layer_digest: String::new(),
-            verity_mkfs_options: Vec::new(),
+            verity_mkfs: None,
         });
 
         cache.persist();
