@@ -9,13 +9,15 @@ mod share_fs_rootfs;
 use agent::Storage;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use kata_types::mount::Mount;
+use kata_types::mount::{
+    KataVirtualVolume, Mount, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL, KATA_VIRTUAL_VOLUME_PREFIX,
+};
 mod block_rootfs;
 mod erofs_rootfs;
 pub mod virtual_volume;
 
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
-use virtual_volume::{is_kata_virtual_volume, VirtualVolume};
+use virtual_volume::VirtualVolume;
 
 use std::{collections::HashMap, sync::Arc, vec::Vec};
 use tokio::sync::RwLock;
@@ -118,7 +120,7 @@ impl RootFsResource {
                 let layer = &rootfs_mounts[0];
                 let mut inner = self.inner.write().await;
 
-                if is_guest_pull_volume(share_fs, layer) {
+                if is_guest_pull_volume(layer)? {
                     let mount_options = layer.options.clone();
                     let virtual_volume: Arc<dyn Rootfs> = Arc::new(
                         VirtualVolume::new(cid, annotations, mount_options.to_vec())
@@ -198,9 +200,63 @@ fn is_single_layer_rootfs(rootfs_mounts: &[Mount]) -> bool {
     rootfs_mounts.len() == 1
 }
 
-pub fn is_guest_pull_volume(
-    share_fs: &Option<Arc<dyn ShareFs>>,
-    m: &kata_types::mount::Mount,
-) -> bool {
-    share_fs.is_none() && is_kata_virtual_volume(m)
+/// Returns true if the mount is an image_guest_pull virtual volume, independent of
+/// whether filesystem sharing is enabled.
+pub fn is_guest_pull_volume(m: &kata_types::mount::Mount) -> Result<bool> {
+    for o in &m.options {
+        if let Some(stripped_str) = o.strip_prefix(KATA_VIRTUAL_VOLUME_PREFIX) {
+            let virt_volume = KataVirtualVolume::from_base64(stripped_str).context(format!(
+                "Failed to decode KataVirtualVolume from base64: {stripped_str}"
+            ))?;
+            return Ok(virt_volume.volume_type == KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kata_types::mount::KATA_VIRTUAL_VOLUME_IMAGE_RAW_BLOCK;
+
+    #[test]
+    fn test_is_guest_pull_volume() {
+        // Guest pull volume should return Ok(true)
+        let virt_vol = KataVirtualVolume {
+            volume_type: KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL.to_string(),
+            ..Default::default()
+        };
+        let encoded = virt_vol.to_base64().unwrap();
+        let mount = Mount {
+            options: vec![format!("{KATA_VIRTUAL_VOLUME_PREFIX}{encoded}")],
+            ..Default::default()
+        };
+        assert!(is_guest_pull_volume(&mount).unwrap());
+
+        // Other virtual volume types (e.g. raw block) should return Ok(false)
+        let raw_block_vol = KataVirtualVolume {
+            volume_type: KATA_VIRTUAL_VOLUME_IMAGE_RAW_BLOCK.to_string(),
+            ..Default::default()
+        };
+        let encoded_raw = raw_block_vol.to_base64().unwrap();
+        let raw_mount = Mount {
+            options: vec![format!("{KATA_VIRTUAL_VOLUME_PREFIX}{encoded_raw}")],
+            ..Default::default()
+        };
+        assert!(!is_guest_pull_volume(&raw_mount).unwrap());
+
+        // Mount without virtual volume option should return Ok(false)
+        let normal_mount = Mount {
+            options: vec!["ro".to_string(), "bind".to_string()],
+            ..Default::default()
+        };
+        assert!(!is_guest_pull_volume(&normal_mount).unwrap());
+
+        // Malformed option should return Err
+        let malformed_mount = Mount {
+            options: vec![format!("{KATA_VIRTUAL_VOLUME_PREFIX}invalid_base64!#%")],
+            ..Default::default()
+        };
+        assert!(is_guest_pull_volume(&malformed_mount).is_err());
+    }
 }

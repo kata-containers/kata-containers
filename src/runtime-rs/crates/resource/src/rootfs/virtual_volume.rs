@@ -17,7 +17,9 @@ use hypervisor::device::device_manager::DeviceManager;
 use kata_types::{
     annotations,
     container::ContainerType,
-    mount::{KataVirtualVolume, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL, KATA_VIRTUAL_VOLUME_PREFIX},
+    mount::{
+        KataVirtualVolume, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL, KATA_VIRTUAL_VOLUME_PREFIX,
+    },
 };
 
 /// Image guest-pull related consts
@@ -107,11 +109,11 @@ fn handle_virtual_volume_storage(
         // get container image reference
         let image_ref = get_image_reference(annotations).context("get image reference failed.")?;
 
-        // build the agent Storage Object
+        // driver_options is intentionally left empty: the agent's ImagePullHandler
+        // does not consume it, and genpolicy's policy requires it to be empty.
         Ok(agent::Storage {
             source: image_ref.to_string(),
             driver: KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL.to_string(),
-            driver_options: Vec::new(),
             fs_type: KATA_VIRTUAL_VOLUME_TYPE_OVERLAY_FS.to_string(),
             mount_point: Path::new(KATA_GUEST_ROOT_SHARED_FS)
                 .join(cid)
