@@ -8,7 +8,7 @@
             {
                 "destination": "/dev/shm",
                 "type_": "bind",
-                "source": "/run/kata-containers/sandbox/shm",
+                "source": "^/run/kata-containers/sandbox/shm$",
                 "options": [
                     "rbind"
                 ]
@@ -107,7 +107,7 @@
             {
                 "destination": "/dev/shm",
                 "type_": "bind",
-                "source": "/run/kata-containers/sandbox/shm",
+                "source": "^/run/kata-containers/sandbox/shm$",
                 "options": [
                     "rbind"
                 ]
@@ -253,6 +253,12 @@
         "/var/run/secrets/kubernetes.io/serviceaccount",
         "/var/run/secrets/azure/tokens"
     ],
+    "allow_unsafe_variables": {
+        "node-name": false,
+        "pod-uid": false,
+        "resource-field": false,
+        "missing-annotation": false
+    },
     "sandbox": {
         "storages": [
             {

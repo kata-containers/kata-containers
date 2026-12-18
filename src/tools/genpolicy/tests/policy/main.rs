@@ -493,6 +493,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_mount_source() {
+        runtests("createcontainer/mount_source").await;
+    }
+
+    #[tokio::test]
     async fn test_create_container_sandboxapi_resolver() {
         // Variants sharing a case file share a work directory, so run them
         // sequentially.
@@ -678,6 +683,11 @@ mod tests {
     #[tokio::test]
     async fn test_create_container_ignored_fields() {
         runtests("createcontainer/ignored_fields").await;
+    }
+
+    #[tokio::test]
+    async fn test_create_container_linux() {
+        runtests("createcontainer/linux").await;
     }
 
     #[tokio::test]

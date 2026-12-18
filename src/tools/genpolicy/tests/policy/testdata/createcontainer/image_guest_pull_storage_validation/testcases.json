@@ -144,6 +144,7 @@
           },
           "Version": "1.1.0"
         },
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "storages": [
           {
             "driver": "blk",
@@ -173,6 +174,28 @@
   },
   "cases": [
     {
+      "description": "invalid root path - bundle ID injection (needs to be tested first because of state mechanics)",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/container_id",
+          "value": "shared/containers/foo-bar"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Root/Path",
+          "value": "/run/kata-containers/shared/containers/foo-bar/rootfs"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/1/mount_point",
+          "value": "/run/kata-containers/shared/containers/foo-bar/rootfs"
+        }
+      ]
+    },
+    {
       "description": "valid image_guest_pull storage",
       "base": "create-container",
       "allowed": true,
@@ -187,6 +210,30 @@
           "op": "replace",
           "path": "/storages/1/mount_point",
           "value": "/run/kata-containers/unexpected/rootfs"
+        }
+      ]
+    },
+    {
+      "description": "invalid root path - path traversal",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Root/Path",
+          "value": "/run/kata-containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs/../../../.."
+        }
+      ]
+    },
+    {
+      "description": "invalid root path - prefix",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Root/Path",
+          "value": "/run/kata-containers/shared/containers/foo-bar/run/kata-containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs"
         }
       ]
     },

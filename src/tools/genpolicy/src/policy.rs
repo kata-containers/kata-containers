@@ -1061,10 +1061,6 @@ impl AgentPolicy {
             }
         }
 
-        if !is_pause_container {
-            process.Env.push("HOSTNAME=$(host-name)".to_string());
-        }
-
         let service_account_name = if let Some(s) = &yaml_container.serviceAccountName {
             s
         } else {
@@ -1078,6 +1074,7 @@ impl AgentPolicy {
             namespace,
             resource,
             service_account_name,
+            &self.config.settings.allow_unsafe_variables,
         );
         debug!(
             "get_container_process: after get_env_variables: User = {:?}",

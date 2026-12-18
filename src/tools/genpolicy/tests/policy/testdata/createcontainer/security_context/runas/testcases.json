@@ -244,6 +244,7 @@
           "Version": "1.1.0",
           "Windows": null
         },
+        "container_id": "a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4",
         "storages": [
           {
             "driver": "image_guest_pull",
@@ -585,7 +586,7 @@
           "Version": "1.1.0",
           "Windows": null
         },
-        "container_id": "dummy",
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "storages": [
           {
             "driver": "image_guest_pull",
