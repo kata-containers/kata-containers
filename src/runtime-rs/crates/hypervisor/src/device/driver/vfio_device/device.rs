@@ -15,7 +15,7 @@ use crate::device::util::{do_decrease_count, do_increase_count};
 use crate::device::{Device, DeviceType, PCIeDevice};
 use crate::vfio_device::core::{
     discover_vfio_ap_device, discover_vfio_device, discover_vfio_group_device, is_vfio_ap_device,
-    VfioDevice, VfioDeviceType,
+    DeviceAddress, VfioDevice, VfioDeviceType,
 };
 use crate::Hypervisor;
 
@@ -139,10 +139,31 @@ impl VfioDeviceModern {
         } else {
             discover_vfio_group_device(group_path)?
         };
+
+        // Record the host BDF(s) so callers can recognise the same physical
+        // device regardless of which node named it (legacy `/dev/vfio/N`
+        // group node or its IOMMUFD cdev).
+        let mut config = base.clone();
+        let pci_bdf = |addr: &DeviceAddress| match addr {
+            DeviceAddress::Pci(bdf) => Some(bdf.to_string()),
+            DeviceAddress::Ccw(_) | DeviceAddress::Mmio(_) | DeviceAddress::MdevUuid(_) => None,
+        };
+        if let Some(host_bdf) = pci_bdf(&device.primary.addr) {
+            config.host_bdfs = device
+                .devices
+                .iter()
+                .filter_map(|dev| pci_bdf(&dev.addr))
+                .collect();
+            if config.host_bdfs.is_empty() {
+                config.host_bdfs.push(host_bdf.clone());
+            }
+            config.host_bdf = host_bdf;
+        }
+
         Ok(Self {
             device_id,
             device,
-            config: base.clone(),
+            config,
             device_options: Vec::new(),
             is_allocated: false,
             attach_count: 0,
@@ -231,10 +252,32 @@ impl Device for VfioDeviceModernHandle {
             .with(|d| d.device.device_type == VfioDeviceType::MediatedAp)
             .await;
 
+        // Attach directly to the flat PCI root bus (no root/switch port) when
+        // the hypervisor exposes one and the selected topology is NoPort.
+        // QEMU/CH rely on root/switch ports and keep the default capability.
+        let flat_root = !is_ap
+            && h.supports_flat_pci_root()
+            && pcie_topo
+                .as_deref()
+                .and_then(|t| t.get_pcie_port())
+                .map(|(p, _)| p == PCIePort::NoPort)
+                .unwrap_or(true);
+
         if is_ap {
             // AP devices have no PCIe topology; call the hypervisor directly.
             if let Err(e) = h.add_device(DeviceType::VfioModern(self.arc())).await {
                 error!(sl!(), "failed to attach vfio-ap device: {:?}", e);
+                self.decrease_attach_count().await?;
+                return Err(e);
+            }
+        } else if flat_root {
+            // The hypervisor exposes a flat PCI root bus (e.g. Dragonball) and
+            // registers pass-through devices directly on it. No root/switch
+            // port needs to be reserved, so skip topology registration. The
+            // guest PCI slot is assigned by the VMM at boot (cold-plug) and
+            // read back afterwards.
+            if let Err(e) = h.add_device(DeviceType::VfioModern(self.arc())).await {
+                error!(sl!(), "failed to attach vfio device: {:?}", e);
                 self.decrease_attach_count().await?;
                 return Err(e);
             }

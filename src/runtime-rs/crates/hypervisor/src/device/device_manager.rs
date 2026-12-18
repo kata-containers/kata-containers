@@ -236,6 +236,30 @@ impl DeviceManager {
         ))
     }
 
+    /// Find a registered VFIO device with the same host BDF as `device`.
+    ///
+    /// A physical PCI device can be addressed through both its legacy IOMMU
+    /// group node and its IOMMUFD cdev; both discover to the same host BDF.
+    async fn find_vfio_device_by_host_bdf(
+        &self,
+        device: &VfioDeviceModernHandle,
+    ) -> Option<String> {
+        let host_bdf = device.with(|d| d.config.host_bdf.clone()).await;
+        if host_bdf.is_empty() {
+            return None;
+        }
+
+        for (device_id, dev) in &self.devices {
+            if let DeviceType::VfioModern(existing) = dev.lock().await.get_device_info().await {
+                if existing.lock().await.config.host_bdf == host_bdf {
+                    return Some(device_id.to_string());
+                }
+            }
+        }
+
+        None
+    }
+
     async fn find_device(&self, host_path: String) -> Option<String> {
         for (device_id, dev) in &self.devices {
             match dev.lock().await.get_device_info().await {
@@ -329,15 +353,39 @@ impl DeviceManager {
                 vfio_base.iommu_group_devnode = PathBuf::from(dev_host_path);
                 vfio_base.virt_path = virt_path;
 
-                match VfioDeviceModernHandle::new(device_id.clone(), &vfio_base) {
-                    Ok(device) => Arc::new(Mutex::new(device)),
+                let vfio_device = match VfioDeviceModernHandle::new(device_id.clone(), &vfio_base) {
+                    Ok(device) => device,
                     Err(err) => {
                         if let Some((index, _)) = vfio_base.virt_path.as_ref() {
                             self.shared_info.release_device_index(*index, false);
                         }
                         return Err(err);
                     }
+                };
+
+                // One physical device can be reached through more than one
+                // node: the legacy IOMMU group (`/dev/vfio/N`) and its
+                // IOMMUFD cdev (`/dev/vfio/devices/vfioX`). Both discover to
+                // the same host BDF, so reuse the device already registered
+                // under either alias. Otherwise the hypervisor is asked to
+                // assign the same host device twice and fails with
+                // `DeviceAlreadyInUse`.
+                if let Some(device_matched_id) =
+                    self.find_vfio_device_by_host_bdf(&vfio_device).await
+                {
+                    if let Some((index, _)) = vfio_base.virt_path.as_ref() {
+                        self.shared_info.release_device_index(*index, false);
+                    }
+                    info!(
+                        sl!(),
+                        "vfio device with host BDF {:?} is already registered as {:?}, reusing it",
+                        vfio_device.with(|d| d.config.host_bdf.clone()).await,
+                        device_matched_id
+                    );
+                    return Ok(device_matched_id);
                 }
+
+                Arc::new(Mutex::new(vfio_device))
             }
             DeviceConfig::VhostUserBlkCfg(config) => {
                 // try to find the device, found and just return id.
@@ -689,6 +737,40 @@ pub async fn find_cold_plugged_vfio_ap(
         }
     }
     None
+}
+
+/// Returns `(host_bdf, Option<guest_pci_path>)` for every sandbox-level
+/// cold-plugged VFIO PCI device that has already been assigned a guest PCI
+/// slot.
+///
+/// These devices are injected before VM boot (so they are already present in
+/// the guest) and their slot is read back after boot. `handler_devices` uses
+/// this to skip `do_handle_device` for a container's `/dev/vfio/*` node that
+/// belongs to such a device, mirroring the network-endpoint cold-plug skip.
+/// Only devices with a resolved guest PCI path are returned: a device without
+/// one cannot yield a valid agent device option and is left to the caller.
+pub async fn list_cold_plugged_vfio_bdfs(
+    d: &RwLock<DeviceManager>,
+) -> Vec<(String, Option<String>)> {
+    // Avoid holding the DeviceManager read-lock across .await points.
+    let devices: Vec<ArcMutexDevice> = {
+        let dm = d.read().await;
+        dm.devices.values().cloned().collect()
+    };
+    let mut result = Vec::new();
+    for dev in devices {
+        if let DeviceType::VfioModern(inner) = dev.lock().await.get_device_info().await {
+            let guard = inner.lock().await;
+            if guard.device.device_type != VfioDeviceType::Normal {
+                continue;
+            }
+            let guest_pci_path = guard.config.guest_pci_path.as_ref().map(|p| p.to_string());
+            for bdf in &guard.config.host_bdfs {
+                result.push((bdf.clone(), guest_pci_path.clone()));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
