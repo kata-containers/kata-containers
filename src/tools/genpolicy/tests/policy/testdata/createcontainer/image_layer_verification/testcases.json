@@ -1,0 +1,694 @@
+{
+  "bases": {
+    "create-container": {
+      "kind": "CreateContainerRequest",
+      "request": {
+        "OCI": {
+          "Annotations": {
+            "io.katacontainers.pkg.oci.bundle_path": "/run/containerd/io.containerd.runtime.v2.task/k8s.io/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "io.katacontainers.pkg.oci.container_type": "pod_container",
+            "io.kubernetes.cri.container-name": "dummy",
+            "io.kubernetes.cri.container-type": "container",
+            "io.kubernetes.cri.sandbox-id": "0000000000000000000000000000000000000000000000000000000000000000",
+            "io.kubernetes.cri.sandbox-name": "dummy",
+            "io.kubernetes.cri.sandbox-namespace": "default",
+            "io.kubernetes.cri.image-name": "quay.io/kata-containers/test-images/opstree/redis:sha256-2642c7b07713df6897fa88cbe6db85170690cf3650018ceb2ab16cfa0b4f8d48@sha256:cb66ac22878b05bc7fd5d6510d2f918c68359f7a925dd7622e88f9c5f2a8db83"
+          },
+          "Linux": {
+            "GIDMappings": [],
+            "MaskedPaths": [
+              "/proc/acpi",
+              "/proc/asound",
+              "/proc/kcore",
+              "/proc/keys",
+              "/proc/latency_stats",
+              "/proc/timer_list",
+              "/proc/timer_stats",
+              "/proc/sched_debug",
+              "/sys/firmware",
+              "/proc/scsi"
+            ],
+            "MountLabel": "",
+            "Namespaces": [
+              {
+                "Path": "",
+                "Type": "ipc"
+              },
+              {
+                "Path": "",
+                "Type": "uts"
+              },
+              {
+                "Path": "",
+                "Type": "mount"
+              },
+              {
+                "Path": "/run/netns/podns",
+                "Type": "network"
+              }
+            ],
+            "ReadonlyPaths": [
+              "/proc/bus",
+              "/proc/fs",
+              "/proc/irq",
+              "/proc/sys",
+              "/proc/sysrq-trigger"
+            ],
+            "Resources": {
+              "Devices": []
+            },
+            "RootfsPropagation": ""
+          },
+          "Mounts": [
+            {
+              "destination": "/data",
+              "options": [
+                "rbind",
+                "rprivate",
+                "rw"
+              ],
+              "source": "/run/kata-containers/shared/containers/0000000000000000000000000000000000000000000000000000000000000000/rootfs/local/scratch",
+              "type_": "local"
+            }
+          ],
+          "Process": {
+            "Args": [
+              "sleep",
+              "infinity"
+            ],
+            "Capabilities": {
+              "Ambient": [],
+              "Bounding": [
+                "CAP_CHOWN",
+                "CAP_DAC_OVERRIDE",
+                "CAP_FSETID",
+                "CAP_FOWNER",
+                "CAP_MKNOD",
+                "CAP_NET_RAW",
+                "CAP_SETGID",
+                "CAP_SETUID",
+                "CAP_SETFCAP",
+                "CAP_SETPCAP",
+                "CAP_NET_BIND_SERVICE",
+                "CAP_SYS_CHROOT",
+                "CAP_KILL",
+                "CAP_AUDIT_WRITE"
+              ],
+              "Effective": [
+                "CAP_CHOWN",
+                "CAP_DAC_OVERRIDE",
+                "CAP_FSETID",
+                "CAP_FOWNER",
+                "CAP_MKNOD",
+                "CAP_NET_RAW",
+                "CAP_SETGID",
+                "CAP_SETUID",
+                "CAP_SETFCAP",
+                "CAP_SETPCAP",
+                "CAP_NET_BIND_SERVICE",
+                "CAP_SYS_CHROOT",
+                "CAP_KILL",
+                "CAP_AUDIT_WRITE"
+              ],
+              "Permitted": [
+                "CAP_CHOWN",
+                "CAP_DAC_OVERRIDE",
+                "CAP_FSETID",
+                "CAP_FOWNER",
+                "CAP_MKNOD",
+                "CAP_NET_RAW",
+                "CAP_SETGID",
+                "CAP_SETUID",
+                "CAP_SETFCAP",
+                "CAP_SETPCAP",
+                "CAP_NET_BIND_SERVICE",
+                "CAP_SYS_CHROOT",
+                "CAP_KILL",
+                "CAP_AUDIT_WRITE"
+              ]
+            },
+            "Cwd": "/data",
+            "NoNewPrivileges": false,
+            "SelinuxLabel": "",
+            "User": {
+              "AdditionalGids": [
+                1000
+              ],
+              "GID": 1000,
+              "UID": 1000,
+              "Username": ""
+            },
+            "Env": [
+              "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+              "REDIS_PORT=6379",
+              "HOSTNAME=dummy"
+            ]
+          },
+          "Root": {
+            "Path": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "Readonly": false
+          },
+          "Version": "1.1.0"
+        },
+        "storages": [
+          {
+            "driver": "local",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "local",
+            "mount_point": "/run/kata-containers/shared/containers/0000000000000000000000000000000000000000000000000000000000000000/rootfs/local/scratch",
+            "options": [
+              "mode=0777"
+            ],
+            "source": "local",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=1",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=4b5abe88cce1fcfa3a8aba9c5d1d8982b80da47646c3abad1c11a733095677bf",
+              "X-kata.dmverity.hashoffset=4096",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=2",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=d7ede28c852e5a27f4920227e8e60c67de10385b48b63220b804862413b64d43",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=3",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=821a6215069f4b3bf94f46d5d7e831aee9ad71d74f7ea78e0d629d8fa3f21cec",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=4",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=13552680dedcaa405fc4e7cac63487ec9604df2fc1aa889984678deecb3b93e3",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=5",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=285e220a524653f38d4786472298315e49bcc20914c7bd97a62786b5d6f66c96",
+              "X-kata.dmverity.hashoffset=12288",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=6",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=8a76f9db886f1ce3bca92e3b3ee071e8353d5eae1edd1d374dba344ae0758f0f",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=7",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=83535a7efe91fce574b708495a54441343e3fe8afa9f7c5adb286772c9b97fb7",
+              "X-kata.dmverity.hashoffset=2240512",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=8",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=10ec20274b9d9442fdfa221f886ed88183fe60cef032e79774e28a2392412703",
+              "X-kata.dmverity.hashoffset=2224128",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=9",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=cf23f5dad831b71bb8e40c9d69ca06fc21c158bc86352f4009d06fea74d81e54",
+              "X-kata.dmverity.hashoffset=7745536",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=10",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=be00fe3b112e7df83fdbe7d34ad3e43dff759148b752e3668964bb6f60d7cf8e",
+              "X-kata.dmverity.hashoffset=17707008",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          },
+          {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=11",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=152ef44aaa19150c5e8dbdd90948c8c61479d699354b6eb6e671d7f37741e167",
+              "X-kata.dmverity.hashoffset=7729152",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          }
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "description": "all declared layers with their root hashes",
+      "allowed": true,
+      "base": "create-container",
+      "patch": []
+    },
+    {
+      "description": "top layer omitted and emptyDir duplicated to keep the storage count",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1",
+          "value": {
+            "driver": "local",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "local",
+            "mount_point": "/run/kata-containers/shared/containers/0000000000000000000000000000000000000000000000000000000000000000/rootfs/local/scratch",
+            "options": [
+              "mode=0777"
+            ],
+            "source": "local",
+            "shared": false
+          }
+        }
+      ]
+    },
+    {
+      "description": "top layer omitted",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/storages/1"
+        }
+      ]
+    },
+    {
+      "description": "top layer replaced by a second copy of the layer below it",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1",
+          "value": {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=2",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=d7ede28c852e5a27f4920227e8e60c67de10385b48b63220b804862413b64d43",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          }
+        }
+      ]
+    },
+    {
+      "description": "top layer with a different root hash",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/5",
+          "value": "X-kata.dmverity.roothash=0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "description": "top layer root hash presented at the next layer's partition",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1",
+          "value": {
+            "driver": "blk",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "/run/kata-containers/shared/containers/passthrough/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
+            "options": [
+              "X-kata.overlay-lower",
+              "X-kata.multi-layer=true",
+              "X-kata.gpt-partitioned=true",
+              "X-kata.partition-number=2",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=4b5abe88cce1fcfa3a8aba9c5d1d8982b80da47646c3abad1c11a733095677bf",
+              "X-kata.dmverity.hashoffset=4096",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
+            ],
+            "source": "02/00",
+            "shared": false
+          }
+        }
+      ]
+    },
+    {
+      "description": "top layer with a second root hash borrowed from the layer below it",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/storages/1/options/-",
+          "value": "X-kata.dmverity.roothash=d7ede28c852e5a27f4920227e8e60c67de10385b48b63220b804862413b64d43"
+        }
+      ]
+    },
+    {
+      "description": "top layer with an undeclared dm-verity option",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/storages/1/options/-",
+          "value": "X-kata.dmverity.blocksize=512"
+        }
+      ]
+    },
+    {
+      "description": "top layer with a salt other than containerd's default",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/7",
+          "value": "X-kata.dmverity.salt=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        }
+      ]
+    },
+    {
+      "description": "top layer without a salt",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/storages/1/options/7"
+        }
+      ]
+    },
+    {
+      "description": "top layer with a different hash offset",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/6",
+          "value": "X-kata.dmverity.hashoffset=8192"
+        }
+      ]
+    },
+    {
+      "description": "top layer without a superblock",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/8",
+          "value": "X-kata.dmverity.no-superblock=true"
+        }
+      ]
+    },
+    {
+      "description": "all declared layers on a virtio-scsi disk",
+      "allowed": true,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/1/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/2/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/2/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/3/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/3/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/4/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/4/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/5/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/5/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/6/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/6/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/7/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/7/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/8/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/8/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/9/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/9/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/10/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/10/source",
+          "value": "0:3"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/11/driver",
+          "value": "scsi"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/11/source",
+          "value": "0:3"
+        }
+      ]
+    }
+  ]
+}

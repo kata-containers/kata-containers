@@ -79,6 +79,12 @@ qemu_rootless_skip_reason() {
 			echo "rootless QEMU with generated policy requires runtime-rs block-source FD transport"
 			return 0
 		fi
+		# The policy pins each layer's mount point to root_path, without the
+		# rootless XDG_RUNTIME_DIR prefix.
+		if [[ "${SNAPSHOTTER:-}" == "erofs" && "${EROFS_DMVERITY:-}" == "dmverity" ]]; then
+			echo "rootless QEMU with generated policy does not support dm-verity EROFS layers"
+			return 0
+		fi
 	fi
 
 	# Inclusions:
