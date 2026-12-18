@@ -21,8 +21,9 @@
 use anyhow::{anyhow, bail, Result};
 use log::{debug, info};
 use sha1::Digest;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Namespace UUID used by containerd when deriving a layer's filesystem UUID.
 /// This is RFC 4122's standard URL namespace.
@@ -92,9 +93,46 @@ pub fn mkfs_args(image_path: &Path, layer_digest: &str) -> Vec<String> {
     args
 }
 
+/// The root directory entry containerd's `mkfs.erofs` makes up for a layer whose tar has none.
+///
+/// `mkfs.erofs` gives such a root mode 0777 and the build time (0 with `-T0`), and since
+/// erofs-utils 1.9 the uid and gid of its caller, which is root for containerd. Adding this
+/// entry to such a layer builds the same image whoever runs `genpolicy`.
+fn root_entry_header() -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.as_old_mut().name[..2].copy_from_slice(b"./");
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_mode(0o777);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(0);
+    header.set_cksum();
+    header
+}
+
+/// Whether the tar has an entry for its root directory (`./`, `.` or `/`).
+fn has_root_entry(tar_path: &Path) -> Result<bool> {
+    let file = std::fs::File::open(tar_path)
+        .map_err(|e| anyhow!("failed to open {}: {e}", tar_path.display()))?;
+    let mut archive = tar::Archive::new(file);
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let path = entry.path_bytes();
+        let mut path: &[u8] = &path;
+        while let Some(stripped) = path.strip_suffix(b"/") {
+            path = stripped;
+        }
+        if path.is_empty() || path == b"." {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Build the EROFS image for a decompressed layer tarball and return its path.
 ///
-/// `mkfs.erofs` reads the tar from stdin, exactly as containerd's differ feeds
+/// `mkfs.erofs` reads the tar from a pipe, exactly as containerd's differ feeds
 /// it from the decompressing reader.
 pub fn build_layer_image(
     decompressed_tar: &Path,
@@ -105,13 +143,16 @@ pub fn build_layer_image(
     let args = mkfs_args(&image_path, layer_digest);
     debug!("build_layer_image: mkfs.erofs {}", args.join(" "));
 
-    let tar = std::fs::File::open(decompressed_tar)
+    let root_entry = (!has_root_entry(decompressed_tar)?).then(root_entry_header);
+    let mut tar = std::fs::File::open(decompressed_tar)
         .map_err(|e| anyhow!("failed to open {}: {e}", decompressed_tar.display()))?;
 
-    let output = Command::new("mkfs.erofs")
+    let mut child = Command::new("mkfs.erofs")
         .args(&args)
-        .stdin(tar)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             anyhow!(
                 "failed to run mkfs.erofs (is erofs-utils installed?): {e}. \
@@ -120,12 +161,26 @@ pub fn build_layer_image(
             )
         })?;
 
+    let mut stdin = child.stdin.take().expect("mkfs.erofs stdin is piped");
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        if let Some(header) = root_entry {
+            stdin.write_all(header.as_bytes())?;
+        }
+        std::io::copy(&mut tar, &mut stdin)?;
+        Ok(())
+    });
+    let output = child.wait_with_output()?;
+    let written = writer
+        .join()
+        .map_err(|_| anyhow!("writing layer {layer_digest} to mkfs.erofs panicked"))?;
+
     if !output.status.success() {
         bail!(
             "mkfs.erofs failed for layer {layer_digest}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    written.map_err(|e| anyhow!("failed to write layer {layer_digest} to mkfs.erofs: {e}"))?;
 
     Ok(image_path)
 }
@@ -230,6 +285,55 @@ mod tests {
         let sort = args.iter().position(|a| a == "--sort=none").unwrap();
         assert!(u > sort, "-U must follow the configured mkfs_options");
         assert_eq!(args.iter().filter(|a| *a == "-U").count(), 1);
+    }
+
+    fn write_tar(paths: &[&str]) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut builder = tar::Builder::new(file.reopen().unwrap());
+        for path in paths {
+            let mut header = tar::Header::new_gnu();
+            let name = &mut header.as_old_mut().name;
+            name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+        }
+        builder.finish().unwrap();
+        file
+    }
+
+    #[test]
+    fn root_entry_is_detected_in_any_form() {
+        for root in ["./", ".", "/"] {
+            let tar = write_tar(&["etc/", root, "usr/"]);
+            assert!(has_root_entry(tar.path()).unwrap(), "root entry {root:?}");
+        }
+        assert!(!has_root_entry(write_tar(&["etc/", "./etc/x/"]).path()).unwrap());
+    }
+
+    /// The added entry must read back as the root that `mkfs.erofs` makes up when running as
+    /// root: a directory owned by 0:0, mode 0777, at the `-T0` build time.
+    #[test]
+    fn root_entry_matches_the_root_mkfs_makes_up() {
+        let mut bytes = root_entry_header().as_bytes().to_vec();
+        bytes.resize(512 * 3, 0);
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let mut entries = archive.entries().unwrap();
+        let entry = entries.next().unwrap().unwrap();
+        let header = entry.header();
+        assert_eq!(&*entry.path_bytes(), b"./");
+        assert_eq!(header.entry_type(), tar::EntryType::Directory);
+        assert_eq!(header.mode().unwrap(), 0o777);
+        assert_eq!((header.uid().unwrap(), header.gid().unwrap()), (0, 0));
+        assert_eq!(header.mtime().unwrap(), 0);
+        assert_eq!(header.size().unwrap(), 0);
+        assert!(
+            KATA_MKFS_OPTS.contains(&"-T0"),
+            "the entry's mtime assumes -T0"
+        );
+        assert!(entries.next().is_none());
     }
 
     /// End-to-end verification against a real containerd artifact.
