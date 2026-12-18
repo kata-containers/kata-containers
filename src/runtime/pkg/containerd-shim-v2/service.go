@@ -769,6 +769,12 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 
 	select {
 	case <-ctx.Done():
+		shimLog.WithFields(logrus.Fields{
+			"container":  r.ID,
+			"phase":      "create-rpc",
+			"checkpoint": r.Checkpoint,
+			"elapsed_ms": time.Since(start).Milliseconds(),
+		}).WithError(ctx.Err()).Error("kata shim Create RPC context done")
 		return nil, errors.Errorf("create container timeout: %v", r.ID)
 	case res := <-ch:
 		if res.err != nil {

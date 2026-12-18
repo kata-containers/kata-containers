@@ -2728,48 +2728,90 @@ func (k *kataAgent) check(ctx context.Context) error {
 	k.Logger().WithError(err).Info("agent check timed out, reconnecting and retrying once")
 	if reconnErr := k.reconnectAtGen(ctx, gen); reconnErr != nil {
 		k.Logger().WithError(reconnErr).Warn("reconnect after check timeout failed")
-		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
+		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out: %v", reconnErr)
 	}
 	if _, retryErr := k.sendReq(ctx, &grpc.CheckRequest{}); retryErr == nil {
 		return nil
+	} else {
+		k.Logger().WithError(retryErr).Warn("agent check retry failed")
+		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out: %v", retryErr)
 	}
-	return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
 }
 
-// checkFastVerifiedTimeout bounds the initial probe in checkFast. A restored VM
-// has reset every vsock connection, so the first CheckRequest rides a transport
-// the guest will never answer. A quick timeout fails that probe fast and lets
-// checkFast rebuild the client before the caller's real RPCs, instead of
-// blocking for the full checkRequestTimeout on a dead connection.
-var checkFastProbeTimeout = 300 * time.Millisecond
+var (
+	checkFastProbeTimeout   = 500 * time.Millisecond
+	checkFastTotalTimeout   = 10 * time.Second
+	checkFastInitialBackoff = 50 * time.Millisecond
+	checkFastMaxBackoff     = 500 * time.Millisecond
+)
 
-// checkFast is a restore-aware liveness probe. It first issues a CheckRequest
-// under a short deadline; if that times out (expected on a stale transport) it
-// reconnects and retries once under the caller's normal timeout. This collapses
-// the post-restore "wait the full check timeout, then reconnect" cost to roughly
-// the probe timeout while keeping the reconnect-and-retry safety net of check.
 func (k *kataAgent) checkFast(ctx context.Context) error {
-	gen := k.clientGen.Load()
+	totalCtx, cancel := context.WithTimeout(ctx, checkFastTotalTimeout)
+	defer cancel()
+	backoff := checkFastInitialBackoff
+	var lastErr error
+	attempts := 0
+	needReconnect := false
 
-	probeCtx, cancel := context.WithTimeout(ctx, checkFastProbeTimeout)
-	_, err := k.sendReq(probeCtx, &grpc.CheckRequest{})
-	cancel()
-	if err == nil {
-		return nil
-	}
-	if err.Error() != context.DeadlineExceeded.Error() && !isConnResetErr(err) {
-		return fmt.Errorf("Failed to Check if grpc server is working: %s", err)
+	for totalCtx.Err() == nil {
+		attempts++
+		gen := k.clientGen.Load()
+		if !needReconnect {
+			if err := k.connect(totalCtx); err != nil {
+				lastErr = err
+				needReconnect = true
+			} else {
+				probeCtx, probeCancel := context.WithTimeout(totalCtx, checkFastProbeTimeout)
+				_, err := k.sendReq(probeCtx, &grpc.CheckRequest{})
+				probeCancel()
+				if err == nil {
+					return nil
+				}
+				if lastErr == nil || totalCtx.Err() == nil || !errors.Is(err, totalCtx.Err()) {
+					lastErr = err
+				}
+				if grpcStatus.Code(err) != codes.DeadlineExceeded &&
+					!errors.Is(err, context.DeadlineExceeded) &&
+					!isConnResetErr(err) &&
+					!errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "EOF") {
+					return fmt.Errorf("Failed to Check if grpc server is working: %w", err)
+				}
+			}
+		}
+
+		k.Logger().WithFields(logrus.Fields{
+			"attempt": attempts,
+			"backoff": backoff,
+		}).WithError(lastErr).Warn("agent fast check retryable failure")
+		timer := time.NewTimer(backoff)
+		select {
+		case <-totalCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if totalCtx.Err() != nil {
+			break
+		}
+		if err := k.reconnectAtGen(totalCtx, gen); err != nil {
+			lastErr = err
+			needReconnect = true
+			k.Logger().WithFields(logrus.Fields{
+				"attempt": attempts,
+				"backoff": backoff,
+			}).WithError(err).Warn("agent fast check reconnect failed")
+		} else {
+			needReconnect = false
+		}
+		backoff *= 2
+		if backoff > checkFastMaxBackoff {
+			backoff = checkFastMaxBackoff
+		}
 	}
 
-	k.Logger().WithError(err).Info("agent fast check timed out, reconnecting and retrying once")
-	if reconnErr := k.reconnectAtGen(ctx, gen); reconnErr != nil {
-		k.Logger().WithError(reconnErr).Warn("reconnect after fast check timeout failed")
-		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
+	if lastErr == nil {
+		lastErr = totalCtx.Err()
 	}
-	if _, retryErr := k.sendReq(ctx, &grpc.CheckRequest{}); retryErr == nil {
-		return nil
-	}
-	return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
+	return fmt.Errorf("CheckRequest failed after %d attempts: %w", attempts, lastErr)
 }
 
 // isConnResetErr reports whether err is a connection-level failure that a
@@ -2780,6 +2822,9 @@ func isConnResetErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	if grpcStatus.Convert(err).Code() == codes.DeadlineExceeded {
 		return false
 	}
@@ -2787,7 +2832,8 @@ func isConnResetErr(err error) bool {
 	return strings.Contains(msg, "ttrpc: closed") ||
 		strings.Contains(msg, "closed") && strings.Contains(msg, "connection") ||
 		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "broken pipe")
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "unexpected EOF")
 }
 
 // isContainerGoneErr is only used for RemoveContainerRequest failures. The agent's
