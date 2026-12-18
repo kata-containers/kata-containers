@@ -40,8 +40,10 @@ use std::str::FromStr;
 
 const EPHEMERAL_ENCRYPTION_DRIVER_OPTION: &str = "encryption_key=ephemeral";
 const MKFS_EXT4: &str = "mkfs.ext4";
+// 256-byte inodes (the mke2fs default) keep nanosecond timestamps and dates
+// past 2038. 128-byte inodes do not.
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
-    ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
+    ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "256"];
 
 #[derive(Debug, Eq, PartialEq)]
 struct BlockStorageDriverOptions {
@@ -142,11 +144,10 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
         // Keep the agent SIGCHLD handler from reaping this child before
         // tokio::process observes it.
         let _locker = rustjail::container::WAIT_PID_LOCKER.lock().await;
-        // BLOCK_EMPTYDIR_EXT4_MKFS_OPTS mirrors CDH's EXT4_INTEGRITY_MKFS_OPTS
-        // from confidential-data-hub/hub/src/storage/volume_type/blockdevice/mod.rs.
-        // CDH's FsFormatter adds "-F" and its mapped device path separately in
-        // confidential-data-hub/hub/src/storage/drivers/filesystem.rs; here the
-        // agent invokes mkfs.ext4 directly, so add "-F" and source below.
+        // BLOCK_EMPTYDIR_EXT4_MKFS_OPTS is also passed to CDH for encrypted
+        // block emptyDirs, where CDH's FsFormatter adds "-F" and its mapped
+        // device path separately in confidential-data-hub/hub/src/storage/drivers/filesystem.rs;
+        // here the agent invokes mkfs.ext4 directly, so add "-F" and source below.
         tokio::process::Command::new(MKFS_EXT4)
             .arg("-F")
             .args(BLOCK_EMPTYDIR_EXT4_MKFS_OPTS)
