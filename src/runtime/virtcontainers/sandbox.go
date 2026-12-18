@@ -29,8 +29,8 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 
-	cri "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	crio "github.com/cri-o/cri-o/pkg/annotations"
+	cri "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
@@ -247,7 +247,8 @@ type Sandbox struct {
 	sandboxController  resCtrl.ResourceController
 	overheadController resCtrl.ResourceController
 
-	containers map[string]*Container
+	containersLock sync.RWMutex
+	containers     map[string]*Container
 
 	id string
 
@@ -402,14 +403,42 @@ func (s *Sandbox) configureGuestNetwork(ctx context.Context) error {
 	return nil
 }
 
+func (s *Sandbox) lookupContainer(containerID string) (*Container, bool) {
+	s.containersLock.RLock()
+	defer s.containersLock.RUnlock()
+
+	c, ok := s.containers[containerID]
+	return c, ok
+}
+
+func (s *Sandbox) snapshotContainers() []*Container {
+	s.containersLock.RLock()
+	defer s.containersLock.RUnlock()
+
+	containers := make([]*Container, 0, len(s.containers))
+	for _, c := range s.containers {
+		containers = append(containers, c)
+	}
+	return containers
+}
+
+func (s *Sandbox) snapshotContainersMap() map[string]*Container {
+	s.containersLock.RLock()
+	defer s.containersLock.RUnlock()
+
+	containers := make(map[string]*Container, len(s.containers))
+	for id, c := range s.containers {
+		containers[id] = c
+	}
+	return containers
+}
+
 // GetAllContainers returns all containers.
 func (s *Sandbox) GetAllContainers() []VCContainer {
-	ifa := make([]VCContainer, len(s.containers))
-
-	i := 0
-	for _, v := range s.containers {
+	containers := s.snapshotContainers()
+	ifa := make([]VCContainer, len(containers))
+	for i, v := range containers {
 		ifa[i] = v
-		i++
 	}
 
 	return ifa
@@ -417,7 +446,7 @@ func (s *Sandbox) GetAllContainers() []VCContainer {
 
 // GetContainer returns the container named by the containerID.
 func (s *Sandbox) GetContainer(containerID string) VCContainer {
-	if c, ok := s.containers[containerID]; ok {
+	if c, ok := s.lookupContainer(containerID); ok {
 		return c
 	}
 	return nil
@@ -437,7 +466,7 @@ func (s *Sandbox) Release(ctx context.Context) error {
 // Status gets the status of the sandbox
 func (s *Sandbox) Status() SandboxStatus {
 	var contStatusList []ContainerStatus
-	for _, c := range s.containers {
+	for _, c := range s.snapshotContainers() {
 		rootfs := c.config.RootFs.Source
 		if c.config.RootFs.Mounted {
 			rootfs = c.config.RootFs.Target
@@ -1054,7 +1083,7 @@ func (s *Sandbox) findContainer(containerID string) (*Container, error) {
 		return nil, types.ErrNeedContainerID
 	}
 
-	if c, ok := s.containers[containerID]; ok {
+	if c, ok := s.lookupContainer(containerID); ok {
 		return c, nil
 	}
 
@@ -1072,6 +1101,9 @@ func (s *Sandbox) removeContainer(containerID string) error {
 	if containerID == "" {
 		return types.ErrNeedContainerID
 	}
+
+	s.containersLock.Lock()
+	defer s.containersLock.Unlock()
 
 	if _, ok := s.containers[containerID]; !ok {
 		return errors.Wrapf(types.ErrNoSuchContainer, "Could not remove the container %q from the sandbox %q containers list",
@@ -1092,7 +1124,7 @@ func (s *Sandbox) Delete(ctx context.Context) error {
 		return fmt.Errorf("Sandbox not ready, paused or stopped, impossible to delete")
 	}
 
-	for _, c := range s.containers {
+	for _, c := range s.snapshotContainers() {
 		if err := c.delete(ctx); err != nil {
 			s.Logger().WithError(err).WithField("container`", c.id).Debug("failed to delete container")
 		}
@@ -1795,6 +1827,9 @@ func (s *Sandbox) stopVMForDeadAgent(ctx context.Context) error {
 }
 
 func (s *Sandbox) addContainer(c *Container) error {
+	s.containersLock.Lock()
+	defer s.containersLock.Unlock()
+
 	if _, ok := s.containers[c.id]; ok {
 		return fmt.Errorf("Duplicated container: %s", c.id)
 	}
@@ -1999,7 +2034,7 @@ func (s *Sandbox) StatusContainer(containerID string) (ContainerStatus, error) {
 		return ContainerStatus{}, types.ErrNeedContainerID
 	}
 
-	if c, ok := s.containers[containerID]; ok {
+	if c, ok := s.lookupContainer(containerID); ok {
 		rootfs := c.config.RootFs.Source
 		if c.config.RootFs.Mounted {
 			rootfs = c.config.RootFs.Target
@@ -2204,7 +2239,7 @@ func (s *Sandbox) Start(ctx context.Context) error {
 			s.setSandboxState(prevState)
 		}
 	}()
-	for _, c := range s.containers {
+	for _, c := range s.snapshotContainers() {
 		if startErr = c.start(ctx); startErr != nil {
 			return startErr
 		}
@@ -2247,7 +2282,7 @@ func (s *Sandbox) Stop(ctx context.Context, force bool) error {
 		}
 	}
 
-	for _, c := range s.containers {
+	for _, c := range s.snapshotContainers() {
 		if err := c.stop(ctx, force); err != nil {
 			return err
 		}
@@ -2732,7 +2767,7 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 
 func (s *Sandbox) prepareEphemeralMounts(memoryMB uint32) ([]*grpc.Storage, error) {
 	tmpfsMounts := []*grpc.Storage{}
-	for _, c := range s.containers {
+	for _, c := range s.snapshotContainers() {
 		for _, mount := range c.mounts {
 			// if a tmpfs ephemeral mount is present
 			// update its size to occupy the entire sandbox's memory
@@ -2807,7 +2842,7 @@ func (s *Sandbox) calculateSandboxMemory() (uint64, bool, int64) {
 	swapSandbox := int64(0)
 	for _, c := range s.config.Containers {
 		// Do not hot add again non-running containers resources
-		if cont, ok := s.containers[c.ID]; ok && cont.state.State == types.StateStopped {
+		if cont, ok := s.lookupContainer(c.ID); ok && cont.state.State == types.StateStopped {
 			s.Logger().WithField("container", c.ID).Debug("Do not taking into account memory resources of not running containers")
 			continue
 		}
@@ -2854,7 +2889,7 @@ func (s *Sandbox) calculateSandboxCPUs() (float32, error) {
 
 	for _, c := range s.config.Containers {
 		// Do not hot add again non-running containers resources
-		if cont, ok := s.containers[c.ID]; ok && cont.state.State == types.StateStopped {
+		if cont, ok := s.lookupContainer(c.ID); ok && cont.state.State == types.StateStopped {
 			s.Logger().WithField("container", c.ID).Debug("Do not taking into account CPU resources of not running containers")
 			continue
 		}
@@ -3085,7 +3120,7 @@ func (s *Sandbox) guestMountPath(volumePath string) (string, error) {
 	}
 
 	// verify that we have a mount in this sandbox who's source maps to this
-	for _, c := range s.containers {
+	for _, c := range s.snapshotContainers() {
 		for _, m := range c.mounts {
 			if volumePath == m.Source {
 				return m.GuestDeviceMount, nil

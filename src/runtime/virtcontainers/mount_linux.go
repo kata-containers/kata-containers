@@ -175,7 +175,7 @@ func bindUnmountAllRootfs(ctx context.Context, sharedDir string, sandbox *Sandbo
 	span.SetAttributes(otelLabel.String("shared-dir", sharedDir), otelLabel.String("sandbox-id", sandbox.id))
 
 	var errors *merr.Error
-	for _, c := range sandbox.containers {
+	for _, c := range sandbox.snapshotContainers() {
 		if isSymlink(filepath.Join(sharedDir, c.id)) {
 			mountLogger().WithField("container", c.id).Warnf("container dir is a symlink, malicious guest?")
 			continue
