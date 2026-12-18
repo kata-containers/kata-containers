@@ -61,9 +61,10 @@ image that the host's containerd EROFS snapshotter presents for it. `genpolicy`
 rebuilds every layer's EROFS image the way containerd does and computes its root
 hash, so the system running `genpolicy` needs:
 
-- `mkfs.erofs` from `erofs-utils`, in the same version as the nodes. A different
-  version can build a different image for some layers, so the policy denies pods
-  that use them.
+- `mkfs.erofs` from `erofs-utils`, in the nodes' version, set in
+  `common.erofs_utils_version` (kata-deploy's 1.9.3 by default). A different
+  version can build a different image for some layers, so `genpolicy` fails if
+  the installed `mkfs.erofs` is not that version.
 - `veritysetup` from `cryptsetup`.
 
 The nodes' containerd must present image layers the way `genpolicy` models them:
@@ -108,7 +109,7 @@ Limitations:
 
 When the layers cache is enabled (see [`genpolicy` advanced command line
 parameters](genpolicy-advanced-command-line-parameters.md)), the root hashes are
-cached too. Delete the cache after changing the `erofs-utils` version.
+cached too, along with the `erofs-utils` version and options they were derived with.
 
 # Policy details
 

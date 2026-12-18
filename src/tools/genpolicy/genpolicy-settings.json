@@ -341,6 +341,7 @@
             "CAP_CHECKPOINT_RESTORE"
         ],
         "image_layer_verification": "none",
+        "erofs_utils_version": "1.9.3",
         "erofs_mkfs_fixed_options": [
             "--tar=f",
             "--aufs",

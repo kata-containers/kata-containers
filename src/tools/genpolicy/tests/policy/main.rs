@@ -474,19 +474,38 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_container_image_layer_verification() {
-        // The expected root hashes depend on the erofs-utils version; they match the
-        // 1.8.10 CI installs.
-        for tool in ["mkfs.erofs", "veritysetup"] {
-            if std::process::Command::new(tool)
-                .arg("--version")
-                .output()
-                .is_err()
-            {
-                eprintln!("skipping: {tool} not found");
-                return;
-            }
+        // The expected root hashes depend on the erofs-utils version; these give the same ones.
+        const VERSIONS: [&str; 2] = ["1.8.10", "1.9.3"];
+        if std::process::Command::new("veritysetup")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: veritysetup not found");
+            return;
         }
-        runtests("createcontainer/image_layer_verification").await;
+        let Ok(output) = std::process::Command::new("mkfs.erofs").arg("-V").output() else {
+            eprintln!("skipping: mkfs.erofs not found");
+            return;
+        };
+        let banner = String::from_utf8_lossy(&output.stdout);
+        let Some(version) = VERSIONS
+            .into_iter()
+            .find(|v| banner.lines().next() == Some(&format!("mkfs.erofs (erofs-utils) {v}")))
+        else {
+            eprintln!("skipping: expected erofs-utils {VERSIONS:?}, found {banner:?}");
+            return;
+        };
+        runtests_variant(
+            "createcontainer/image_layer_verification",
+            &Variant {
+                settings_patch: json_patch(serde_json::json!([
+                    {"op": "replace", "path": "/common/erofs_utils_version", "value": version}
+                ])),
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
