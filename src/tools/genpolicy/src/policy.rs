@@ -457,6 +457,14 @@ pub struct CommonData {
 
     #[serde(default)]
     pub image_layer_verification: ImageLayerVerification,
+
+    /// The options containerd's EROFS differ always passes to `mkfs.erofs`.
+    #[serde(skip_serializing)]
+    pub erofs_mkfs_fixed_options: Vec<String>,
+
+    /// The `mkfs_options` configured for the nodes' containerd EROFS differ.
+    #[serde(skip_serializing)]
+    pub erofs_mkfs_options: Vec<String>,
 }
 
 /// How the policy binds container image layers. Unknown values are rejected when the settings are parsed.
