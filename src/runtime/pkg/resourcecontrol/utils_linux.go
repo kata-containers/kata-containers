@@ -8,6 +8,8 @@ package resourcecontrol
 import (
 	"context"
 	"fmt"
+	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -144,4 +146,149 @@ func SetThreadAffinity(threadID int, cpuSetSlice []int) error {
 	}
 
 	return nil
+}
+
+func parseCgroupV2MountRoot(mountinfo string) string {
+	lines := strings.Split(mountinfo, "\n")
+	// Iterate in reverse so stacked mounts resolve to the active top mount.
+	for i := len(lines) - 1; i >= 0; i-- {
+		left, right, ok := strings.Cut(lines[i], " - ")
+		if !ok {
+			continue
+		}
+		rightFields := strings.Fields(right)
+		if len(rightFields) == 0 || rightFields[0] != "cgroup2" {
+			continue
+		}
+		leftFields := strings.Fields(left)
+		if len(leftFields) < 5 {
+			continue
+		}
+		if leftFields[4] == unifiedMountpoint {
+			return leftFields[3]
+		}
+	}
+	return ""
+}
+
+func resolveCgroupV2Path(procCgroup, mountRoot string) string {
+	var rawRel string
+	found := false
+	for _, line := range strings.Split(procCgroup, "\n") {
+		if after, ok := strings.CutPrefix(line, "0::"); ok {
+			rawRel = strings.TrimSpace(after)
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ""
+	}
+
+	rel := rawRel
+	if mountRoot != "" && mountRoot != "/" {
+		trimmedRoot := strings.TrimRight(mountRoot, "/")
+		if after, ok := strings.CutPrefix(rawRel, trimmedRoot); ok && (after == "" || strings.HasPrefix(after, "/")) {
+			rel = after
+		}
+	}
+
+	for _, seg := range strings.Split(strings.TrimLeft(rel, "/"), "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+
+	cleaned := path.Clean("/" + strings.TrimLeft(rel, "/"))
+	return cleaned
+}
+
+// ProcCgroupV2Path returns the cgroup v2 group path (relative to /sys/fs/cgroup,
+// starting with "/") for pid, or "" if it cannot be resolved safely.
+func ProcCgroupV2Path(pid int) string {
+	procCgroup, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return ""
+	}
+	var mountRoot string
+	if mountinfo, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		mountRoot = parseCgroupV2MountRoot(string(mountinfo))
+	}
+	return resolveCgroupV2Path(string(procCgroup), mountRoot)
+}
+
+func normalizeCgroupV2Path(p string) string {
+	if p == "" {
+		return ""
+	}
+	return path.Clean("/" + strings.TrimLeft(p, "/"))
+}
+
+func isSameOrSubpath(candidate, target string) bool {
+	if target == "" {
+		return false
+	}
+	if candidate == target {
+		return true
+	}
+	if target == "/" {
+		return strings.HasPrefix(candidate, "/")
+	}
+	return strings.HasPrefix(candidate, target+"/")
+}
+
+// EvacuationCandidatesV2 returns ordered existing cgroup v2 paths to evacuate
+// processes into before deleting cgroupPath:
+//  1. originPath (the runtime's initial leaf cgroup before joining the sandbox/overhead cgroup)
+//  2. ancestors of cgroupPath up to "/"
+//  3. pid1Path (PID 1's cgroup v2 leaf, as fallback inside a cgroup namespace)
+//
+// Any candidate equal to or nested under cgroupPath or any entry in excluded is skipped.
+func EvacuationCandidatesV2(cgroupPath, originPath, pid1Path string, excluded []string) []string {
+	target := normalizeCgroupV2Path(cgroupPath)
+	if target == "" || target == "/" {
+		return nil
+	}
+	normExcluded := make([]string, 0, len(excluded))
+	for _, ex := range excluded {
+		if n := normalizeCgroupV2Path(ex); n != "" && n != "/" {
+			normExcluded = append(normExcluded, n)
+		}
+	}
+
+	candidates := make([]string, 0, 4)
+	seen := make(map[string]struct{})
+	push := func(raw string) {
+		c := normalizeCgroupV2Path(raw)
+		if c == "" {
+			return
+		}
+		if isSameOrSubpath(c, target) {
+			return
+		}
+		for _, ex := range normExcluded {
+			if isSameOrSubpath(c, ex) {
+				return
+			}
+		}
+		if _, dup := seen[c]; dup {
+			return
+		}
+		seen[c] = struct{}{}
+		candidates = append(candidates, c)
+	}
+
+	push(originPath)
+
+	if target != "" && target != "/" {
+		for cur := path.Dir(target); ; cur = path.Dir(cur) {
+			push(cur)
+			if cur == "/" || cur == "." {
+				break
+			}
+		}
+	}
+
+	push(pid1Path)
+	return candidates
 }
