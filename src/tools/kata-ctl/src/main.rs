@@ -59,8 +59,18 @@ fn real_main() -> Result<i32> {
 
     let log_level = args.log_level.unwrap_or(slog::Level::Info);
 
+    // env prints its result on stdout; keep its logs on stderr so JSON/TOML stay valid.
+    let env_owns_stdout = matches!(&args.command, Some(Commands::Env(_)));
+
     let (logger, _guard) = if args.json_logging {
-        logging::create_logger(crate_name!(), crate_name!(), log_level, io::stdout())
+        if env_owns_stdout {
+            logging::create_logger(crate_name!(), crate_name!(), log_level, io::stderr())
+        } else {
+            logging::create_logger(crate_name!(), crate_name!(), log_level, io::stdout())
+        }
+    // exec also owns stdout (guest command output); keep human-readable logs on stderr.
+    } else if env_owns_stdout || matches!(&args.command, Some(Commands::Exec(_))) {
+        logging::create_term_logger_stderr(log_level)
     } else {
         logging::create_term_logger(log_level)
     };
