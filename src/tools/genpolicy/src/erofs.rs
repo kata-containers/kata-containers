@@ -20,10 +20,20 @@
 
 use anyhow::{anyhow, bail, Result};
 use log::{debug, info};
+use serde::{Deserialize, Serialize};
 use sha1::Digest;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// How the nodes' containerd builds a layer's EROFS image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mkfs {
+    /// The erofs-utils version of the nodes' `mkfs.erofs`.
+    pub version: String,
+    /// containerd's fixed `mkfs.erofs` options followed by the differ's `mkfs_options`.
+    pub options: Vec<String>,
+}
 
 /// Namespace UUID used by containerd when deriving a layer's filesystem UUID.
 /// This is RFC 4122's standard URL namespace.
@@ -135,6 +145,33 @@ fn has_root_entry(tar_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Fail unless `mkfs.erofs` is from erofs-utils `expected`: other versions can build different
+/// images for some layers.
+fn check_version(expected: &str) -> Result<()> {
+    let output = Command::new("mkfs.erofs")
+        .arg("-V")
+        .output()
+        .map_err(|e| anyhow!("failed to run mkfs.erofs (is erofs-utils installed?): {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let installed = parse_version(&stdout)
+        .ok_or_else(|| anyhow!("unexpected mkfs.erofs -V output: {stdout:?}"))?;
+    if installed != expected {
+        bail!(
+            "mkfs.erofs is from erofs-utils {installed}, but the nodes use {expected}; \
+             other versions can build different layer images"
+        );
+    }
+    Ok(())
+}
+
+fn parse_version(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .next()?
+        .strip_prefix("mkfs.erofs (erofs-utils) ")
+        .map(str::trim)
+}
+
 /// Build the EROFS image for a decompressed layer tarball and return its path.
 ///
 /// `mkfs.erofs` reads the tar from a pipe, exactly as containerd's differ feeds
@@ -142,17 +179,18 @@ fn has_root_entry(tar_path: &Path) -> Result<bool> {
 pub fn build_layer_image(
     decompressed_tar: &Path,
     layer_digest: &str,
-    options: &[String],
+    mkfs: &Mkfs,
     output_dir: &Path,
 ) -> Result<PathBuf> {
+    check_version(&mkfs.version)?;
     let image_path = output_dir.join("layer.erofs");
-    let args = mkfs_args(options, &image_path, layer_digest)?;
+    let args = mkfs_args(&mkfs.options, &image_path, layer_digest)?;
     debug!("build_layer_image: mkfs.erofs {}", args.join(" "));
 
     let root_entry = if has_root_entry(decompressed_tar)? {
         None
     } else {
-        Some(root_entry_header(build_time(options)?))
+        Some(root_entry_header(build_time(&mkfs.options)?))
     };
     let mut tar = std::fs::File::open(decompressed_tar)
         .map_err(|e| anyhow!("failed to open {}: {e}", decompressed_tar.display()))?;
@@ -163,13 +201,7 @@ pub fn build_layer_image(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            anyhow!(
-                "failed to run mkfs.erofs (is erofs-utils installed?): {e}. \
-                 Deriving EROFS layer root hashes requires the same erofs-utils \
-                 version as the target nodes"
-            )
-        })?;
+        .map_err(|e| anyhow!("failed to run mkfs.erofs (is erofs-utils installed?): {e}"))?;
 
     let mut stdin = child.stdin.take().expect("mkfs.erofs stdin is piped");
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
@@ -200,10 +232,10 @@ pub fn build_layer_image(
 pub fn layer_root_hash(
     decompressed_tar: &Path,
     layer_digest: &str,
-    options: &[String],
+    mkfs: &Mkfs,
 ) -> Result<(String, u64)> {
     let temp_dir = tempfile::tempdir()?;
-    let image = build_layer_image(decompressed_tar, layer_digest, options, temp_dir.path())?;
+    let image = build_layer_image(decompressed_tar, layer_digest, mkfs, temp_dir.path())?;
     let hash = crate::verity::root_hash(
         &image,
         crate::verity::DEFAULT_BLOCK_SIZE,
@@ -339,6 +371,24 @@ mod tests {
         assert!(time(&["-T"]).is_err());
     }
 
+    #[test]
+    fn version_is_read_from_mkfs_banner() {
+        let output = "mkfs.erofs (erofs-utils) 1.9.3\navailable compressors: lz4, zstd\n";
+        assert_eq!(parse_version(output), Some("1.9.3"));
+        assert_eq!(parse_version("mkfs.erofs 1.9.3\n"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn check_version_rejects_another_version() {
+        if Command::new("mkfs.erofs").arg("-V").output().is_err() {
+            eprintln!("skipping: mkfs.erofs not found");
+            return;
+        }
+        let error = check_version("0.0").unwrap_err().to_string();
+        assert!(error.contains("but the nodes use 0.0"), "{error}");
+    }
+
     fn write_tar(paths: &[&str]) -> tempfile::NamedTempFile {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut builder = tar::Builder::new(file.reopen().unwrap());
@@ -402,7 +452,14 @@ mod tests {
             (Ok(t), Ok(d), Ok(h)) => (t, d, h),
             _ => return,
         };
-        let (hash, _) = layer_root_hash(Path::new(&tar), &digest, &kata_deploy_options()).unwrap();
+        let output = Command::new("mkfs.erofs").arg("-V").output().unwrap();
+        let mkfs = Mkfs {
+            version: parse_version(&String::from_utf8_lossy(&output.stdout))
+                .unwrap()
+                .to_string(),
+            options: kata_deploy_options(),
+        };
+        let (hash, _) = layer_root_hash(Path::new(&tar), &digest, &mkfs).unwrap();
         assert_eq!(hash, expected);
     }
 }
