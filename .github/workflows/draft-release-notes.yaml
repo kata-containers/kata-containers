@@ -53,8 +53,12 @@ jobs:
       - name: Install CSpell for draft feedback
         shell: bash
         run: |
-          npm install --prefix "$RUNNER_TEMP/release-notes-tools" \
-            --ignore-scripts --no-audit --no-fund cspell@10.0.0
+          mkdir -p "$RUNNER_TEMP/release-notes-tools"
+          cp .github/release-notes-tools/package.json \
+            .github/release-notes-tools/package-lock.json \
+            "$RUNNER_TEMP/release-notes-tools/"
+          npm ci --prefix "$RUNNER_TEMP/release-notes-tools" \
+            --ignore-scripts --no-audit --no-fund
 
       - name: Resolve the release range
         shell: bash

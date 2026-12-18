@@ -39,3 +39,6 @@ paths:
     ignore:
       # We use if: false to "temporarily" skip jobs with issues
       - 'constant expression "false" in condition'
+      # Ignore until actionlint supports GitHub's $/ self-repository syntax
+      # (https://github.com/rhysd/actionlint/issues/711)
+      - 'reusable workflow call "\$/.+" at "uses" is not following the format'

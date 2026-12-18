@@ -15,12 +15,12 @@ concurrency:
 name: Static checks self-hosted
 jobs:
   gate:
-    uses: ./.github/workflows/ok-to-test-gate.yaml
+    uses: $/.github/workflows/ok-to-test-gate.yaml
 
   skipper:
     needs: gate
     if: ${{ needs.gate.outputs.approved == 'true' }}
-    uses: ./.github/workflows/gatekeeper-skipper.yaml
+    uses: $/.github/workflows/gatekeeper-skipper.yaml
     with:
       commit-hash: ${{ github.event.pull_request.head.sha }}
       target-branch: ${{ github.event.pull_request.base.ref }}
@@ -35,6 +35,6 @@ jobs:
         instance:
           - "ubuntu-24.04-arm"
           - "ubuntu-26.04-s390x"
-    uses: ./.github/workflows/build-checks.yaml
+    uses: $/.github/workflows/build-checks.yaml
     with:
       instance: ${{ matrix.instance }}
