@@ -129,8 +129,10 @@ impl StorageHandler for MultiLayerErofsHandler {
             "mount-point" => &storage.mount_point,
         );
 
-        let path = crate::storage::common_storage_handler(ctx.logger, &storage)?;
-        crate::storage::new_device(path)
+        let mount = crate::storage::common_storage_handler(ctx.logger, &storage)?;
+        let device = crate::storage::new_device(storage.mount_point.clone())?;
+        *ctx.mount = Some(mount);
+        Ok(device)
     }
 }
 

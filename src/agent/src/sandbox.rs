@@ -98,6 +98,10 @@ impl StorageState {
         self.shared
     }
 
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
     pub async fn ref_count(&self) -> u32 {
         self.count.load(Ordering::Relaxed)
     }
@@ -219,6 +223,17 @@ impl Sandbox {
                 let state = self.storages.insert(path.to_string(), state).unwrap();
                 Ok(state.device)
             }
+        }
+    }
+
+    /// Discard only the uninitialized registration belonging to this setup attempt.
+    pub(crate) fn remove_pending_storage(&mut self, path: &str, pending: &StorageState) {
+        if self
+            .storages
+            .get(path)
+            .is_some_and(|state| !state.initialized && Arc::ptr_eq(&state.count, &pending.count))
+        {
+            self.storages.remove(path);
         }
     }
 
