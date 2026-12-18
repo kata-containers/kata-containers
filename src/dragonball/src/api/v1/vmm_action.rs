@@ -204,6 +204,12 @@ pub enum VmmAction {
     /// can only be called after the microVM has booted. A running VM is paused
     /// while capturing the state and resumed afterwards; an already-paused VM
     /// remains paused.
+    ///
+    /// To include vhost-net in a template, leave `host_dev_name` empty for a
+    /// temporary TAP, boot with `StartMicroVmForTemplate`, then call
+    /// `PauseMicroVm` before saving. Saving detaches the TAP to stop kernel
+    /// I/O. Shut down the source VM even if the save fails. `ResumeMicroVm`
+    /// cannot reconnect the queues.
     #[cfg(target_arch = "x86_64")]
     SaveMicrovm {
         /// Path of the snapshot state file to write.
@@ -218,6 +224,9 @@ pub enum VmmAction {
     /// booting. The microVM must have been configured with the same machine
     /// and devices the snapshot was taken with; no boot source is required.
     /// This action can only be called before the microVM has booted.
+    ///
+    /// For vhost-net, supply the target VM's TAP and keep the template's
+    /// interface ID, MAC address, queue layout and IRQ settings.
     #[cfg(target_arch = "x86_64")]
     StartMicroVmFromSnapshot {
         /// Path of the snapshot state file to read.
@@ -407,8 +416,10 @@ impl VmmService {
             VmmAction::ConfigureBootSource(boot_source_body) => {
                 self.configure_boot_source(vmm, boot_source_body)
             }
-            VmmAction::StartMicroVm => self.start_microvm(vmm, event_mgr, true),
-            VmmAction::StartMicroVmForTemplate => self.start_microvm(vmm, event_mgr, false),
+            VmmAction::StartMicroVm | VmmAction::StartMicroVmForTemplate => {
+                let for_template = matches!(request, VmmAction::StartMicroVmForTemplate);
+                self.start_microvm(vmm, event_mgr, for_template)
+            }
             VmmAction::ShutdownMicroVm => self.shutdown_microvm(vmm),
             VmmAction::PauseMicroVm => self.pause_microvm(vmm),
             VmmAction::ResumeMicroVm => self.resume_microvm(vmm),
@@ -587,7 +598,7 @@ impl VmmService {
         &mut self,
         vmm: &mut Vmm,
         event_mgr: &mut EventManager,
-        initialize_upcall: bool,
+        for_template: bool,
     ) -> VmmRequestResult {
         use self::StartMicroVmError::MicroVMAlreadyRunning;
         use self::VmmActionError::StartMicroVm;
@@ -598,9 +609,12 @@ impl VmmService {
             return Err(StartMicroVm(MicroVMAlreadyRunning));
         }
 
+        let initialize_upcall = !for_template;
         vm.start_microvm(event_mgr, seccomp_filters, initialize_upcall)
-            .map(|_| VmmData::Empty)
-            .map_err(StartMicroVm)
+            .map_err(StartMicroVm)?;
+        vm.template_source = for_template;
+
+        Ok(VmmData::Empty)
     }
 
     #[instrument(skip(self))]

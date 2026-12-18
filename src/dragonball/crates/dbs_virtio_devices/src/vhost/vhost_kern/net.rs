@@ -9,6 +9,7 @@
 
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dbs_device::resources::ResourceConstraint;
@@ -74,7 +75,7 @@ where
     ctrl_queue_size: u16,
     subscriber_id: Option<SubscriberId>,
     id: String,
-    kernel_vring_bases: Option<Vec<(u32, u32)>>,
+    restoring: bool,
     metrics: Arc<NetDeviceMetrics>,
 
     // Type-Q placeholder
@@ -203,7 +204,7 @@ where
                 }
             },
             id,
-            kernel_vring_bases: None,
+            restoring: false,
             _mark_r: PhantomData,
             _mark_q: PhantomData,
             metrics: Arc::new(NetDeviceMetrics::default()),
@@ -229,18 +230,8 @@ where
         Self::new_with_tap(tap, guest_mac, queue_sizes, event_mgr, f_access_platform)
     }
 
-    fn do_device_activate(
-        &mut self,
-        config: &VirtioDeviceConfig<AS, Q, R>,
-        vq_pairs: usize,
-    ) -> VirtioResult<()>
-    where
-        Q: QueueT + Send + 'static,
-        R: GuestMemoryRegion + Sync + Send + 'static,
-    {
-        let guard = config.lock_guest_memory();
-        let mem = guard.deref();
-
+    fn setup_vhost_backend(&mut self, config: &VirtioDeviceConfig<AS, Q, R>) -> VirtioResult<()> {
+        let vq_pairs = self.taps.len();
         if self.handles.is_empty() {
             for _ in 0..vq_pairs {
                 self.handles.push(
@@ -250,50 +241,24 @@ where
             }
         }
 
-        if self.kernel_vring_bases.is_none() {
-            self.setup_vhost_backend(config, mem)?
-        }
-
-        Ok(())
-    }
-
-    fn setup_vhost_backend(
-        &mut self,
-        config: &VirtioDeviceConfig<AS, Q, R>,
-        mem: &AS::M,
-    ) -> VirtioResult<()>
-    where
-        Q: QueueT + Send + 'static,
-        R: GuestMemoryRegion + Sync + Send + 'static,
-    {
-        let vq_pairs = self.queue_sizes.len() / 2;
-        trace!(target: "vhost-net", "{NET_DRIVER_NAME}: Net::setup_vhost_backend(vq_pairs: {vq_pairs})");
-
-        if vq_pairs < 1 {
-            error!(
-                "{NET_DRIVER_NAME}: Invalid virtio queue pairs, expected a value greater than 0, but got {vq_pairs}"
-            );
-            return Err(VirtioError::ActivateError(Box::new(
-                ActivateError::InvalidParam,
-            )));
-        }
-
-        if self.handles.len() != vq_pairs || self.taps.len() != vq_pairs {
-            error!("{}: Invalid handlers or taps, handlers length {}, taps length {}, virtio queue pairs = {}",
-                NET_DRIVER_NAME,
-                self.handles.len(),
-                self.taps.len(),
-                vq_pairs);
+        if self.handles.len() != vq_pairs {
             return Err(VirtioError::ActivateError(Box::new(
                 ActivateError::InternalError,
             )));
         }
 
+        let mem = config.lock_guest_memory();
         for idx in 0..vq_pairs {
-            self.init_vhost_dev(idx, config, mem)?;
+            self.init_vhost_dev(idx, config, &mem)?;
         }
 
-        self.kernel_vring_bases = None;
+        // A pending control request survives in guest RAM, but its eventfd is new.
+        if self.restoring {
+            if let Some(ctrl) = &config.ctrl_queue {
+                ctrl.generate_event()?;
+            }
+            self.restoring = false;
+        }
 
         Ok(())
     }
@@ -331,7 +296,7 @@ where
 
         self.setup_mem_table(pair_index, mem)?;
 
-        self.init_vhost_queues(pair_index, config)?;
+        self.init_vhost_queues(pair_index, config, mem)?;
 
         Ok(())
     }
@@ -367,6 +332,7 @@ where
         &mut self,
         pair_index: usize,
         config: &VirtioDeviceConfig<AS, Q, R>,
+        mem: &AS::M,
     ) -> VirtioResult<()>
     where
         Q: QueueT + Send + 'static,
@@ -394,20 +360,17 @@ where
                 .set_vring_num(vq_index, queue_cfg.queue.size())
                 .map_err(|err| VirtioError::VhostNet(Error::VhostError(err)))?;
 
-            if let Some(vring_base) = &self.kernel_vring_bases {
-                let base = if vq_index == 0 {
-                    vring_base[pair_index].0
-                } else {
-                    vring_base[pair_index].1
-                };
-                handle
-                    .set_vring_base(vq_index, base as u16)
-                    .map_err(|err| VirtioError::VhostNet(Error::VhostError(err)))?;
+            // The kernel advances the data queues without updating the VMM's
+            // queue objects. After detaching the template TAP, the used ring
+            // in guest RAM records the descriptors already completed.
+            let base = if self.restoring {
+                queue.used_idx(mem, Ordering::Acquire)?.0
             } else {
-                handle
-                    .set_vring_base(vq_index, 0)
-                    .map_err(|err| VirtioError::VhostNet(Error::VhostError(err)))?;
-            }
+                0
+            };
+            handle
+                .set_vring_base(vq_index, base)
+                .map_err(|err| VirtioError::VhostNet(Error::VhostError(err)))?;
 
             let config_data = &VringConfigData {
                 queue_max_size: queue.max_size(),
@@ -462,6 +425,38 @@ where
     }
 }
 
+impl<AS, Q, R> crate::persist::VirtioDevicePersist<'_> for Net<AS, Q, R>
+where
+    AS: DbsGuestAddressSpace,
+    Q: QueueT + Send + 'static,
+    R: GuestMemoryRegion + Sync + Send + 'static,
+{
+    type State = crate::persist::VirtioDeviceInfoState;
+    type SaveArgs = ();
+    type RestoreArgs = ();
+    type Error = VirtioError;
+
+    fn save_state(&mut self, _: ()) -> VirtioResult<Self::State> {
+        // Only the disposable factory VM takes this path. Stop kernel I/O
+        // before copying guest RAM, even though the vCPUs are already paused.
+        for handle in &self.handles {
+            for index in 0..2 {
+                handle
+                    .set_backend(index, None)
+                    .map_err(|err| VirtioError::VhostNet(Error::VhostError(err)))?;
+            }
+        }
+
+        Ok(self.device_info.save_state())
+    }
+
+    fn restore_state(&mut self, state: &Self::State, _: ()) -> VirtioResult<()> {
+        self.device_info.restore_state(state)?;
+        self.restoring = true;
+        Ok(())
+    }
+}
+
 impl<AS, Q, R> VirtioDevice<AS, Q, R> for Net<AS, Q, R>
 where
     AS: DbsGuestAddressSpace,
@@ -509,7 +504,6 @@ where
     fn activate(&mut self, config: crate::VirtioDeviceConfig<AS, Q, R>) -> crate::ActivateResult {
         trace!(target: "vhost-net", "{}: Net::activate()", self.id);
 
-        // Do not support control queue and multi-queue.
         let vq_pairs = config.queues.len() / 2;
         if !config.queues.len().is_multiple_of(2) || self.taps.len() != vq_pairs {
             self.metrics.activate_fails.inc();
@@ -520,10 +514,11 @@ where
             .check_queue_sizes(&config.queues)
             .inspect_err(|_| self.metrics.activate_fails.inc())?;
 
-        if let Err(err) = self.do_device_activate(&config, vq_pairs) {
-            error!(target: "vhost-net", "device {:?} activate failed: {:?}", self.id, err);
-            panic!("vhost-net device {:?} activate failed: {:?}", self.id, err);
-        }
+        self.setup_vhost_backend(&config).inspect_err(|_| {
+            // Closing the vhost fds also stops any queues already attached.
+            self.handles.clear();
+            self.metrics.activate_fails.inc();
+        })?;
 
         let handler = Box::new(NetEpollHandler {
             config,
@@ -785,6 +780,11 @@ mod tests {
 
     #[test]
     fn test_vhost_kern_net_virtio_activate() {
+        use std::io::ErrorKind;
+
+        use crate::persist::VirtioDevicePersist;
+        use vm_memory::Bytes;
+
         skip_if_kvm_unaccessable!();
         let guest_mac_str = "11:22:33:44:55:66";
         let guest_mac = MacAddr::parse_str(guest_mac_str).unwrap();
@@ -830,19 +830,15 @@ mod tests {
 
             assert!(dev.activate(config).is_err());
         }
-        // Success
-        {
+
+        for restore in [false, true] {
             let (_vmfd, irq_manager) = create_vm_and_irq_manager();
             let group = irq_manager
                 .create_group(InterruptSourceType::LegacyIrq, 0, 1)
                 .unwrap();
             let status = Arc::new(InterruptStatusRegister32::new());
             let notifier = create_queue_notifier(group, status, 0u32 as InterruptIndex);
-            let queue: Queue = Queue::new(1024).unwrap();
-            let queue2 = Queue::new(1024).unwrap();
-            let queue_eventfd = Arc::new(EventFd::new(0).unwrap());
-            let queue_eventfd2 = Arc::new(EventFd::new(0).unwrap());
-            let queue_sizes = Arc::new(vec![128, 128]);
+            let queue_sizes = Arc::new(vec![128; 4]);
             let epoll_mgr = EpollManager::default();
 
             let tap_name = unique_tap_name("vtap");
@@ -862,12 +858,26 @@ mod tests {
                 }
             };
 
-            let queues = vec![
-                VirtioQueueConfig::new(queue, queue_eventfd, notifier.clone(), 1),
-                VirtioQueueConfig::new(queue2, queue_eventfd2, notifier, 1),
-            ];
-
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+            let mut queues = Vec::new();
+            // Distinct RX and TX used indices catch a reset or a swapped queue.
+            let indices = [7u16, 11, 13, 17];
+            for idx in indices {
+                let mut cfg = VirtioQueueConfig::<Queue>::create(128, queues.len() as u16).unwrap();
+                cfg.set_interrupt_notifier(notifier.clone());
+                let ring = GuestAddress(0x1000 * (u64::from(cfg.index()) + 1));
+                cfg.queue.try_set_used_ring_address(ring).unwrap();
+                mem.write_obj(idx.to_le(), ring.unchecked_add(2)).unwrap();
+                queues.push(cfg);
+            }
+            let ctrl = VirtioQueueConfig::create(CTRL_QUEUE_SIZE, queues.len() as u16).unwrap();
+            let kick = ctrl.eventfd.clone();
+
+            if restore {
+                let state = dev.save_state(()).unwrap();
+                dev.restore_state(&state, ()).unwrap();
+            }
+
             let kvm = Kvm::new().unwrap();
             let vm_fd = Arc::new(kvm.create_vm().unwrap());
             let resources = DeviceResources::new();
@@ -878,11 +888,21 @@ mod tests {
                 vm_fd,
                 resources,
                 queues,
-                None,
+                Some(ctrl),
                 Arc::new(NoopNotifier::default()),
             );
 
-            assert!(dev.activate(config).is_ok());
+            dev.activate(config).unwrap();
+            if restore {
+                assert_eq!(kick.read().unwrap(), 1);
+            } else {
+                assert_eq!(kick.read().unwrap_err().kind(), ErrorKind::WouldBlock);
+            }
+
+            for (i, &idx) in indices.iter().enumerate() {
+                let base = dev.handles[i / 2].get_vring_base(i % 2).unwrap();
+                assert_eq!(base, if restore { u32::from(idx) } else { 0 });
+            }
         }
     }
 

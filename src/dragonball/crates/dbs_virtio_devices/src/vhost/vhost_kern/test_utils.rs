@@ -15,11 +15,16 @@ pub type Result<T> = std::result::Result<T, VhostError>;
 pub struct MockVhostNet<AS: GuestAddressSpace> {
     pub(crate) fd: i32,
     pub(crate) mem: AS,
+    vring_bases: [u16; 2],
 }
 
 impl<AS: GuestAddressSpace> MockVhostNet<AS> {
     pub fn new(mem: AS) -> Result<Self> {
-        Ok(MockVhostNet { fd: 0, mem })
+        Ok(MockVhostNet {
+            fd: 0,
+            mem,
+            vring_bases: [0; 2],
+        })
     }
 
     pub fn set_backend(&self, _queue_index: usize, _fd: Option<&File>) -> Result<()> {
@@ -58,7 +63,7 @@ pub trait MockVhostBackend: std::marker::Sized {
     fn set_vring_err(&mut self, queue_index: usize, fd: &EventFd) -> Result<()>;
 }
 
-impl<T: VhostKernBackend> MockVhostBackend for T {
+impl<AS: GuestAddressSpace> MockVhostBackend for MockVhostNet<AS> {
     fn set_owner(&mut self) -> Result<()> {
         Ok(())
     }
@@ -99,12 +104,13 @@ impl<T: VhostKernBackend> MockVhostBackend for T {
         Ok(())
     }
 
-    fn set_vring_base(&mut self, _queue_index: usize, _base: u16) -> Result<()> {
+    fn set_vring_base(&mut self, queue_index: usize, base: u16) -> Result<()> {
+        self.vring_bases[queue_index] = base;
         Ok(())
     }
 
-    fn get_vring_base(&self, _queue_index: usize) -> Result<u32> {
-        Ok(0)
+    fn get_vring_base(&self, queue_index: usize) -> Result<u32> {
+        Ok(self.vring_bases[queue_index].into())
     }
 
     fn set_vring_call(&mut self, _queue_index: usize, _fd: &EventFd) -> Result<()> {
