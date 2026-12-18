@@ -17,7 +17,7 @@ use docker_credential::{CredentialRetrievalError, DockerCredential};
 use k8s_cri::v1::{image_service_client::ImageServiceClient, AuthConfig};
 use log::{debug, info, warn};
 use oci_client::Reference;
-use std::{collections::HashMap, convert::TryFrom, io::Write, path::Path};
+use std::{collections::HashMap, convert::TryFrom, path::Path};
 use tokio::{
     io,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -396,16 +396,5 @@ async fn create_decompressed_layer_file(
         .await
         .map_err(|e| anyhow!(e))
         .expect("Failed to flush file");
-    let compressed_file = std::fs::File::open(compressed_path).map_err(|e| anyhow!(e))?;
-    let mut decompressed_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(decompressed_path)?;
-    let mut gz_decoder = flate2::read::GzDecoder::new(compressed_file);
-    std::io::copy(&mut gz_decoder, &mut decompressed_file).map_err(|e| anyhow!(e))?;
-
-    decompressed_file.flush().map_err(|e| anyhow!(e))?;
-    Ok(())
+    crate::registry::decompress_layer(compressed_path, decompressed_path)
 }

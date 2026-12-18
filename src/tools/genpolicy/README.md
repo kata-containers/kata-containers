@@ -63,7 +63,7 @@ To run policy generation and integration tests from the repository root:
 
 ```sh
 make -C src/tools/genpolicy src/version.rs
-cargo test -p genpolicy --test generate --test policy
+cargo test -p genpolicy --test generate --test policy --test registry
 ```
 
 For additional test information, see [integration tests](tests/README.md).
