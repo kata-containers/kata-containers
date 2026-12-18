@@ -99,6 +99,10 @@ pub struct Agent {
     #[serde(default)]
     pub visible_cdi_devices: bool,
 
+    /// Restrict container capabilities, mounts and guest device access.
+    #[serde(default)]
+    pub guest_device_hardening: bool,
+
     /// Agent server port
     #[serde(default = "default_server_port")]
     pub server_port: u32,
@@ -187,6 +191,7 @@ impl std::default::Default for Agent {
             enable_tracing: false,
             debug_console_enabled: false,
             visible_cdi_devices: false,
+            guest_device_hardening: false,
             server_port: DEFAULT_AGENT_VSOCK_PORT,
             log_port: DEFAULT_AGENT_LOG_PORT,
             passfd_listener_port: DEFAULT_PASSFD_LISTENER_PORT,

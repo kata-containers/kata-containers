@@ -6,6 +6,14 @@
 Kata Containers supports creation of containers that are "privileged" (i.e. have additional capabilities and access
 that is not normally granted).
 
+When `guest_device_hardening` is enabled, its
+[capability restrictions](../design/architecture/README.md#guest-device-hardening)
+also apply to privileged containers. Workloads needing additional capabilities
+require an explicit
+[guest device hardening exemption](how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions).
+An exemption preserves OCI requests; it does not grant capabilities or change
+`securityContext.privileged`.
+
 ## Enabling privileged containers without host devices
 
 > [!TIP]
@@ -17,7 +25,9 @@ By default, a privileged container attempts to expose all devices from the host.
 Containers as the container is running a different kernel than the host.
 
 Instead, the following sections document how to disable this behavior in different container runtimes. Note that this
-mitigation does not affect a container's ability to mount *guest* devices.
+mitigation is separate from guest device hardening. With hardening enabled,
+containers without an exemption cannot mount guest devices because `SYS_ADMIN`
+is removed.
 
 ## Containerd
 

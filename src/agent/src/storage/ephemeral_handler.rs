@@ -23,8 +23,7 @@ use tracing::instrument;
 use crate::mount::baremount;
 use crate::sandbox::Sandbox;
 use crate::storage::{
-    mount_storage, new_device, parse_options, set_ownership, StorageContext, StorageHandler,
-    MODE_SETGID,
+    mount_storage, parse_options, set_ownership, StorageContext, StorageHandler, MODE_SETGID,
 };
 use kata_types::device::DRIVER_EPHEMERAL_TYPE;
 
@@ -48,6 +47,7 @@ impl StorageHandler for EphemeralHandler {
         mut storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
+        let claim = super::reserve_storage_source(&storage.source, ctx.sandbox, ctx.logger).await?;
         // hugetlbfs
         let opts = if storage.fstype == FS_TYPE_HUGETLB {
             info!(ctx.logger, "handle hugetlbfs storage");
@@ -86,9 +86,10 @@ impl StorageHandler for EphemeralHandler {
             fs::set_permissions(&storage.mount_point, permission)?;
         }
 
-        let device = new_device("".to_string())?;
-        scopeguard::ScopeGuard::into_inner(mount);
-        Ok(device)
+        Ok(super::device_claims::protect(
+            super::finish_mount_device(String::new(), mount),
+            claim,
+        ))
     }
 }
 

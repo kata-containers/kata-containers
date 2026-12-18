@@ -26,6 +26,76 @@ mod tests {
     use kata_agent_policy::policy::{AgentPolicy, PolicyCopyFileRequest};
 
     #[tokio::test]
+    async fn test_guest_hardening_exemptions_require_exact_policy_authorization() {
+        use kata_types::annotations::KATA_ANNO_CONTAINER_GUEST_DEVICE_HARDENING_EXEMPTIONS as EXEMPTIONS;
+        use serde_json::json;
+
+        let workdir = tempfile::tempdir().unwrap();
+        let policy_path = workdir.path().join("policy.rego");
+        fs::write(
+            &policy_path,
+            format!(
+                "{}\n{}",
+                include_str!("../../rules.rego"),
+                r#"
+policy_data := {}
+default TestGuestHardening := false
+TestGuestHardening if {
+    allow_anno(input.container, input.oci)
+}
+"#,
+            ),
+        )
+        .unwrap();
+        let mut policy = AgentPolicy::new();
+        policy
+            .initialize(
+                slog::Level::Debug.as_usize(),
+                policy_path.to_str().unwrap().into(),
+                Some(workdir.path().join("policy.log").to_str().unwrap().into()),
+            )
+            .await
+            .unwrap();
+
+        for (approved, supplied, allowed) in [
+            (None, None, true),
+            (Some(r#"["my-container"]"#), None, true),
+            (
+                Some(r#"["my-container"]"#),
+                Some(r#"["my-container"]"#),
+                true,
+            ),
+            (None, Some(r#"["my-container"]"#), false),
+            (
+                Some(r#"["my-container"]"#),
+                Some(r#"["my-container","sidecar"]"#),
+                false,
+            ),
+        ] {
+            let mut approved_annotations = serde_json::Map::new();
+            if let Some(value) = approved {
+                approved_annotations.insert(EXEMPTIONS.into(), json!(value));
+            }
+            let mut supplied_annotations = serde_json::Map::new();
+            if let Some(value) = supplied {
+                supplied_annotations.insert(EXEMPTIONS.into(), json!(value));
+            }
+            let input = json!({
+                "container": {
+                    "OCI": {"Annotations": approved_annotations},
+                    "runtime_anno_patterns": {".*": ".*"}
+                },
+                "oci": {"Annotations": supplied_annotations}
+            });
+            let decision = policy
+                .evaluate_request("TestGuestHardening", &input.to_string())
+                .await
+                .unwrap();
+            assert_eq!(decision.allowed(), allowed, "{input}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_state_create_container_remove_without_state_returns_empty_patch() {
         let workdir = tempfile::tempdir().unwrap();
         let policy_path = workdir.path().join("policy.rego");

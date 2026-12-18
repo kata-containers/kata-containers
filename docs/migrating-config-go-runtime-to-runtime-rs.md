@@ -119,6 +119,32 @@ intent, so they need to be translated when porting a configuration file.
 
 ## Options that are `runtime-rs` specific
 
+### Guest device hardening
+
+The runtime-rs templates enable `guest_device_hardening = true` under
+`[agent.kata]`. The runtime passes `agent.guest_device_hardening=true` or
+`false` on the guest kernel command line. This explicit value overrides the
+same setting in a guest agent configuration file.
+
+The last occurrence of this kernel parameter takes precedence. Additional
+parameters supplied through
+`io.katacontainers.config.hypervisor.kernel_params` can therefore override
+the configured value, including disabling hardening for the entire VM.
+Restrict this annotation and other guest boot configuration controls to
+trusted administrators; enabling hardening in TOML alone does not prevent
+such overrides.
+
+Both the host parser and agent code default to `false` when the setting is
+omitted. Existing custom configuration files and the Go runtime therefore
+retain legacy behavior unless hardening is explicitly enabled. No equivalent
+Go runtime TOML option is added.
+
+Remote VM providers must configure their guest agent with the same setting;
+the remote hypervisor does not forward the local guest kernel command line.
+For prebuilt or measured confidential guests, coordinate guest provisioning
+and attestation expectations when changing kernel parameters.
+
+
 These options are parsed by `runtime-rs` but have **no equivalent
 configuration-file option** in the Go runtime.
 
