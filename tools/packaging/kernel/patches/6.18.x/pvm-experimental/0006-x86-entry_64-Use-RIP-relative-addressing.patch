@@ -1,0 +1,100 @@
+From 69f3a8f8511db1a5b136678c41cda3f642eb7305 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Tue, 15 Jul 2025 19:47:37 +0800
+Subject: [PATCH 06/58] x86/entry_64: Use RIP-relative addressing
+
+Fix up a couple of occurrences in the x86_64 entry code where we take
+the absolute address of a symbol while we could use RIP-relative
+addressing just the same. This avoids relocation fixups at boot for
+these quantities.
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/calling.h  |  9 +++++----
+ arch/x86/entry/entry_64.S | 14 ++++++++++----
+ 2 files changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/arch/x86/entry/calling.h b/arch/x86/entry/calling.h
+index 77e2d920a640..7bcdad226786 100644
+--- a/arch/x86/entry/calling.h
++++ b/arch/x86/entry/calling.h
+@@ -376,8 +376,8 @@ For 32-bit we have the following conventions - kernel is built with
+ .endm
+ 
+ .macro SAVE_AND_SET_GSBASE scratch_reg:req save_reg:req
++	GET_PERCPU_BASE \scratch_reg \save_reg
+ 	rdgsbase \save_reg
+-	GET_PERCPU_BASE \scratch_reg
+ 	wrgsbase \scratch_reg
+ .endm
+ 
+@@ -413,15 +413,16 @@ For 32-bit we have the following conventions - kernel is built with
+  * Thus the kernel would consume a guest's TSC_AUX if an NMI arrives
+  * while running KVM's run loop.
+  */
+-.macro GET_PERCPU_BASE reg:req
++.macro GET_PERCPU_BASE reg:req scratch_reg:req
+ 	LOAD_CPU_AND_NODE_SEG_LIMIT \reg
+ 	andq	$VDSO_CPUNODE_MASK, \reg
+-	movq	__per_cpu_offset(, \reg, 8), \reg
++	leaq	__per_cpu_offset(%rip), \scratch_reg
++	movq	(\scratch_reg, \reg, 8), \reg
+ .endm
+ 
+ #else
+ 
+-.macro GET_PERCPU_BASE reg:req
++.macro GET_PERCPU_BASE reg:req scratch_reg:req
+ 	movq	pcpu_unit_offsets(%rip), \reg
+ .endm
+ 
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index 1bb73f4c26c2..9d18cadd2555 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -1046,7 +1046,8 @@ SYM_CODE_START(error_entry)
+ 
+ 	HANDLE_INTR_SAFERET 8(%rsp)
+ 
+-	cmpq	$.Lgs_change, RIP+8(%rsp)
++	leaq	.Lgs_change(%rip), %rcx
++	cmpq	%rcx, RIP+8(%rsp)
+ 	jne	.Lerror_entry_done_lfence
+ 
+ 	/*
+@@ -1257,10 +1258,10 @@ SYM_CODE_START(asm_exc_nmi)
+ 	 * the outer NMI.
+ 	 */
+ 
+-	movq	$repeat_nmi, %rdx
++	leaq	repeat_nmi(%rip), %rdx
+ 	cmpq	8(%rsp), %rdx
+ 	ja	1f
+-	movq	$end_repeat_nmi, %rdx
++	leaq	end_repeat_nmi(%rip), %rdx
+ 	cmpq	8(%rsp), %rdx
+ 	ja	nested_nmi_out
+ 1:
+@@ -1314,7 +1315,8 @@ nested_nmi:
+ 	pushq	%rdx
+ 	pushfq
+ 	pushq	$__KERNEL_CS
+-	pushq	$repeat_nmi
++	leaq	repeat_nmi(%rip), %rdx
++	pushq	%rdx
+ 
+ 	/* Put stack back */
+ 	addq	$(6*8), %rsp
+@@ -1353,7 +1355,11 @@ first_nmi:
+ 	addq	$8, (%rsp)	/* Fix up RSP */
+ 	pushfq			/* RFLAGS */
+ 	pushq	$__KERNEL_CS	/* CS */
++#ifdef CONFIG_X86_PIE
++	pushq	1f@GOTPCREL(%rip) /* RIP */
++#else
+ 	pushq	$1f		/* RIP */
++#endif
+ 	iretq			/* continues at repeat_nmi below */
+ 	UNWIND_HINT_IRET_REGS
+ 1:

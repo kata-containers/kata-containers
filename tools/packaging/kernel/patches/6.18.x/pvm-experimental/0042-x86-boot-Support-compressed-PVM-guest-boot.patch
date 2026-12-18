@@ -1,0 +1,123 @@
+From bce53abb261e18de59a86f5bf282b86a4f0482dc Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 17 Apr 2024 11:46:24 +0800
+Subject: [PATCH 42/58] x86/boot: Support compressed PVM guest boot
+
+Decide whether to use LA57 using PVM CPUID in a PVM guest and the
+native CPUID check otherwise. Honor no5lvl. Leave address
+randomization to startup after the guest window is known.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/boot/compressed/kaslr.c      | 16 ++++++++++++
+ arch/x86/boot/compressed/misc.h       |  2 ++
+ arch/x86/boot/compressed/pgtable_64.c | 35 ++++++++++++++++++++++++++-
+ 3 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/boot/compressed/kaslr.c b/arch/x86/boot/compressed/kaslr.c
+index 2bbb260bd6d9..8e51096f250b 100644
+--- a/arch/x86/boot/compressed/kaslr.c
++++ b/arch/x86/boot/compressed/kaslr.c
+@@ -874,6 +874,22 @@ void choose_random_location(unsigned long input,
+ 
+ 	boot_params_ptr->hdr.loadflags |= KASLR_FLAG;
+ 
++	/*
++	 * For PVM guest, both physical address randomization and virtual
++	 * address randomization should be disabled. This is because if
++	 * physical address randomization chooses an output address above 4GB,
++	 * it will trigger a #PF during decompression. In order to handle this,
++	 * PVM event handling initialization for the #PF handler needs to be
++	 * done. For simplicity, physical address randomization should be
++	 * skipped. As for virtual address randomization, PVM guest needs to
++	 * detect the allowed range first, and thus it should also be skipped
++	 * and can be done after kernel entry.
++	 */
++	if (IS_ENABLED(CONFIG_PVM_GUEST) && pvm_detected) {
++		warn("Skip relocation for PVM guest.");
++		return;
++	}
++
+ 	if (IS_ENABLED(CONFIG_X86_32))
+ 		mem_limit = KERNEL_IMAGE_SIZE;
+ 	else
+diff --git a/arch/x86/boot/compressed/misc.h b/arch/x86/boot/compressed/misc.h
+index db1048621ea2..58511e7278b4 100644
+--- a/arch/x86/boot/compressed/misc.h
++++ b/arch/x86/boot/compressed/misc.h
+@@ -115,6 +115,8 @@ static inline void choose_random_location(unsigned long input,
+ }
+ #endif
+ 
++extern bool pvm_detected;
++
+ /* cpuflags.c */
+ bool has_cpuflag(int flag);
+ 
+diff --git a/arch/x86/boot/compressed/pgtable_64.c b/arch/x86/boot/compressed/pgtable_64.c
+index 0e89e197e112..b8c60106d2cb 100644
+--- a/arch/x86/boot/compressed/pgtable_64.c
++++ b/arch/x86/boot/compressed/pgtable_64.c
+@@ -5,6 +5,7 @@
+ #include <asm/e820/types.h>
+ #include <asm/pgtable.h>
+ #include <asm/processor.h>
++#include <asm/pvm_para.h>
+ #include "../string.h"
+ #include "efi.h"
+ 
+@@ -100,6 +101,33 @@ static unsigned long find_trampoline_placement(void)
+ 	return bios_start - TRAMPOLINE_32BIT_SIZE;
+ }
+ 
++#ifdef CONFIG_PVM_GUEST
++bool pvm_detected __section(".data");
++#endif
++
++static bool detect_cpuid_la57(void)
++{
++#ifdef CONFIG_PVM_GUEST
++	if (pvm_detected) {
++		u32 eax, ebx, ecx, edx;
++
++		eax = 0;
++		ecx = 0;
++		pvm_cpuid(&eax, &ebx, &ecx, &edx);
++		if (eax >= 7) {
++			eax = 7;
++			ecx = 0;
++			pvm_cpuid(&eax, &ebx, &ecx, &edx);
++			if (ecx & (1 << (X86_FEATURE_LA57 & 31)))
++				return true;
++		}
++		return false;
++	}
++#endif
++
++	return native_cpuid_eax(0) >= 7 && (native_cpuid_ecx(7) & BIT(16));
++}
++
+ asmlinkage void configure_5level_paging(struct boot_params *bp, void *pgtable)
+ {
+ 	void (*toggle_la57)(void *cr3);
+@@ -109,6 +137,11 @@ asmlinkage void configure_5level_paging(struct boot_params *bp, void *pgtable)
+ 	sanitize_boot_params(bp);
+ 	boot_params_ptr = bp;
+ 
++#ifdef CONFIG_PVM_GUEST
++	/* Detect PVM hypervisor support before checking CPUID. */
++	pvm_detected = pvm_detect();
++#endif
++
+ 	/*
+ 	 * Check if LA57 is desired and supported.
+ 	 *
+@@ -119,7 +152,7 @@ asmlinkage void configure_5level_paging(struct boot_params *bp, void *pgtable)
+ 	 *     + the leaf has the feature bit set
+ 	 */
+ 	if (!cmdline_find_option_bool("no5lvl") &&
+-	    native_cpuid_eax(0) >= 7 && (native_cpuid_ecx(7) & BIT(16))) {
++	    detect_cpuid_la57()) {
+ 		l5_required = true;
+ 
+ 		/* Initialize variables for 5-level paging */

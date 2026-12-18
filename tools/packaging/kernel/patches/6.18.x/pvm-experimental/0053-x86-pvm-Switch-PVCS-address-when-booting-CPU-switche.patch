@@ -1,0 +1,52 @@
+From 9c276004a5490d3fd0ce6e22f5a0145e57e0f8f3 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 4 Aug 2025 11:52:18 +0800
+Subject: [PATCH 53/58] x86/pvm: Switch PVCS address when booting CPU switches
+ GSBASE
+
+During the boot process, the boot CPU will switch GSBASE from the
+.init.data area to the runtime per-CPU area. Therefore, we need to
+immediately switch the physical address of PVCS after that.  Otherwise,
+the hypervisor will write data into the old address, and the guest can't
+access valid data, such as CR2 for #PF.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/pvm.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index f753df1883c7..c3290dd83e3f 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -120,6 +120,8 @@ static unsigned long long pvm_read_msr(unsigned int msr)
+ 
+ static int notrace pvm_write_msr_safe(u32 msr, u64 base)
+ {
++	u64 pvcs_pa;
++	long ret;
+ 
+ 	switch (msr) {
+ 	case MSR_FS_BASE:
+@@ -132,6 +134,21 @@ static int notrace pvm_write_msr_safe(u32 msr, u64 base)
+ 			return -EIO;
+ 		this_cpu_write(pvm_vcpu_struct.user_gsbase, base);
+ 		return 0;
++	case MSR_GS_BASE:
++		ret = pvm_hypercall2(PVM_HC_WRMSR, msr, base);
++		if (ret)
++			return ret;
++
++		/*
++		 * During the boot process, the boot CPU will switch GSBASE
++		 * from the .init.data area to the runtime per-CPU area (via
++		 * the PV-awared wrmsr() and reach here), so the architectural
++		 * physical address of PVCS needs to be updated.
++		 */
++		pvcs_pa = slow_virt_to_phys(this_cpu_ptr(&pvm_vcpu_struct));
++
++		wrmsrl(MSR_PVM_VCPU_STRUCT, pvcs_pa);
++		return 0;
+ 	default:
+ 		return pvm_hypercall2(PVM_HC_WRMSR, msr, base);
+ 	}

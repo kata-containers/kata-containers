@@ -1,0 +1,105 @@
+From be25cd98a2a44d12c7216f0ad8dce54d9a16ce6f Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 28 Jul 2025 16:29:33 +0800
+Subject: [PATCH 15/58] objtool: Adapt GOT indirect call of __fentry__() for
+ PIE support
+
+When using PIE with function tracing, GCC versions before 14 generate a
+call through the GOT (call *__fentry__@GOTPCREL). This instruction takes
+6 bytes instead of 5 bytes with a direct call. So replace the 6-byte GOT
+indirect call by a 5-byte nop and a 1-byte nop in objtool, so that
+ftrace can handle the previous 5-bytes as before.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ tools/objtool/arch/loongarch/decode.c |  5 +++++
+ tools/objtool/arch/powerpc/decode.c   |  5 +++++
+ tools/objtool/arch/x86/decode.c       | 16 ++++++++++++++++
+ tools/objtool/check.c                 |  2 +-
+ tools/objtool/include/objtool/arch.h  |  1 +
+ 5 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/tools/objtool/arch/loongarch/decode.c b/tools/objtool/arch/loongarch/decode.c
+index 2e555c4060c5..a8c6892da475 100644
+--- a/tools/objtool/arch/loongarch/decode.c
++++ b/tools/objtool/arch/loongarch/decode.c
+@@ -364,6 +364,11 @@ const char *arch_nop_insn(int len)
+ 	return (const char *)&nop;
+ }
+ 
++const char *arch_ftrace_nop_insn(int len)
++{
++	return arch_nop_insn(len);
++}
++
+ const char *arch_ret_insn(int len)
+ {
+ 	static u32 ret;
+diff --git a/tools/objtool/arch/powerpc/decode.c b/tools/objtool/arch/powerpc/decode.c
+index c851c51d4bd3..d277b800bb43 100644
+--- a/tools/objtool/arch/powerpc/decode.c
++++ b/tools/objtool/arch/powerpc/decode.c
+@@ -34,6 +34,11 @@ const char *arch_nop_insn(int len)
+ 	exit(-1);
+ }
+ 
++const char *arch_ftrace_nop_insn(int len)
++{
++	return arch_nop_insn(len);
++}
++
+ const char *arch_ret_insn(int len)
+ {
+ 	exit(-1);
+diff --git a/tools/objtool/arch/x86/decode.c b/tools/objtool/arch/x86/decode.c
+index eae8539ce6be..abd1eff2504b 100644
+--- a/tools/objtool/arch/x86/decode.c
++++ b/tools/objtool/arch/x86/decode.c
+@@ -779,6 +779,22 @@ const char *arch_nop_insn(int len)
+ 	return nops[len-1];
+ }
+ 
++const char *arch_ftrace_nop_insn(int len)
++{
++	/*
++	 * GCC versions before 14 generate a 6-byte GOT indirect call for
++	 * ftrace, so use a 5-byte nop and 1-byte nop to keep the ftrace
++	 * hooking algorithm working correct.
++	 */
++	static const char got_nops[6] = {
++		BYTES_NOP5, BYTES_NOP1,
++	};
++
++	if (len == 6)
++		return got_nops;
++	return arch_nop_insn(len);
++}
++
+ #define BYTE_RET	0xC3
+ 
+ const char *arch_ret_insn(int len)
+diff --git a/tools/objtool/check.c b/tools/objtool/check.c
+index 99fbec1838dd..8439bc5ca88d 100644
+--- a/tools/objtool/check.c
++++ b/tools/objtool/check.c
+@@ -1352,7 +1352,7 @@ static int annotate_call_site(struct objtool_file *file,
+ 
+ 			if (elf_write_insn(file->elf, insn->sec,
+ 					   insn->offset, insn->len,
+-					   arch_nop_insn(insn->len))) {
++					   arch_ftrace_nop_insn(insn->len))) {
+ 				return -1;
+ 			}
+ 
+diff --git a/tools/objtool/include/objtool/arch.h b/tools/objtool/include/objtool/arch.h
+index be33c7b43180..03474443d3bb 100644
+--- a/tools/objtool/include/objtool/arch.h
++++ b/tools/objtool/include/objtool/arch.h
+@@ -86,6 +86,7 @@ unsigned long arch_jump_destination(struct instruction *insn);
+ unsigned long arch_dest_reloc_offset(int addend);
+ 
+ const char *arch_nop_insn(int len);
++const char *arch_ftrace_nop_insn(int len);
+ const char *arch_ret_insn(int len);
+ 
+ int arch_decode_hint_reg(u8 sp_reg, int *base);

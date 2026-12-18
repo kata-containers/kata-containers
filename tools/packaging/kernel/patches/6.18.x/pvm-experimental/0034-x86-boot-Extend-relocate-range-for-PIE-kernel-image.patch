@@ -1,0 +1,202 @@
+From fb846ad31e43ec4d40f3d012952f58e0ccf5dec9 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 5 Dec 2022 20:45:35 +0800
+Subject: [PATCH 34/58] x86/boot: Extend relocate range for PIE kernel image
+
+Allow the kernel image to use free ranges in the upper 512 GiB of the
+virtual address space. Use the same slot selection in the
+decompressor and EFI stub, with a caller-specific purpose.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ Documentation/arch/x86/x86_64/mm.rst    |  4 ++
+ arch/x86/Kconfig                        | 11 +++++
+ arch/x86/boot/compressed/kaslr.c        |  6 ++-
+ arch/x86/boot/compressed/misc.c         |  2 +
+ arch/x86/include/asm/kaslr.h            |  6 +++
+ arch/x86/lib/kaslr.c                    | 58 +++++++++++++++++++++++++
+ drivers/firmware/efi/libstub/x86-stub.c |  2 +
+ 7 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/arch/x86/x86_64/mm.rst b/Documentation/arch/x86/x86_64/mm.rst
+index a6cf05d51bd8..db2af3bc52b1 100644
+--- a/Documentation/arch/x86/x86_64/mm.rst
++++ b/Documentation/arch/x86/x86_64/mm.rst
+@@ -172,6 +172,10 @@ Note that if CONFIG_RANDOMIZE_MEMORY is enabled, the direct mapping of all
+ physical memory, vmalloc/ioremap space and virtual memory map are randomized.
+ Their order is preserved but their base will be offset early at boot time.
+ 
++Note that if EXTENDED_RANDOMIZE_BASE is enabled, the kernel image area
++including kernel image, module area and fixmap area is randomized as a whole
++in top 512G of address space.
++
+ Be very careful vs. KASLR when changing anything here. The KASLR address
+ range must not overlap with anything except the KASAN shadow area, which is
+ correct as KASAN disables KASLR.
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index d26f1e278efd..16af06b02f5f 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -2141,6 +2141,17 @@ config RANDOMIZE_BASE
+ 
+ 	  If unsure, say Y.
+ 
++config EXTENDED_RANDOMIZE_BASE
++	bool "Randomize the address of the kernel image (PIE)"
++	default y
++	depends on X86_PIE && RANDOMIZE_BASE
++	help
++	  This packs kernel image, module area and fixmap area as a
++	  whole, and allows it to be randomized in top 512G of virtual
++	  address space when PIE is enabled.
++
++	  If unsure, say Y.
++
+ # Relocation on x86 needs some additional build support
+ config X86_NEED_RELOCS
+ 	def_bool y
+diff --git a/arch/x86/boot/compressed/kaslr.c b/arch/x86/boot/compressed/kaslr.c
+index 3b0948ad449f..2bbb260bd6d9 100644
+--- a/arch/x86/boot/compressed/kaslr.c
++++ b/arch/x86/boot/compressed/kaslr.c
+@@ -23,6 +23,7 @@
+ #include "error.h"
+ #include "../string.h"
+ #include "efi.h"
++#include <asm/kaslr.h>
+ 
+ #include <generated/compile.h>
+ #include <generated/utsversion.h>
+@@ -902,7 +903,10 @@ void choose_random_location(unsigned long input,
+ 
+ 
+ 	/* Pick random virtual address starting from LOAD_PHYSICAL_ADDR. */
+-	if (IS_ENABLED(CONFIG_X86_64))
++	if (IS_ENABLED(CONFIG_X86_64)) {
+ 		random_addr = find_random_virt_addr(LOAD_PHYSICAL_ADDR, output_size);
++		if (IS_ENABLED(CONFIG_EXTENDED_RANDOMIZE_BASE))
++			random_addr += kaslr_pie_offset("PIE slot");
++	}
+ 	*virt_addr = random_addr;
+ }
+diff --git a/arch/x86/boot/compressed/misc.c b/arch/x86/boot/compressed/misc.c
+index d1b636668e61..d7bb46e38402 100644
+--- a/arch/x86/boot/compressed/misc.c
++++ b/arch/x86/boot/compressed/misc.c
+@@ -500,8 +500,10 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
+ #ifdef CONFIG_X86_64
+ 	if (heap > 0x3fffffffffffUL)
+ 		error("Destination address too large");
++#ifndef CONFIG_X86_PIE
+ 	if (virt_addr + needed_size > KERNEL_IMAGE_SIZE)
+ 		error("Destination virtual address is beyond the kernel mapping area");
++#endif
+ #else
+ 	if (heap > ((-__PAGE_OFFSET-(128<<20)-1) & 0x7fffffff))
+ 		error("Destination address too large");
+diff --git a/arch/x86/include/asm/kaslr.h b/arch/x86/include/asm/kaslr.h
+index 0648190467ba..35e5745162f2 100644
+--- a/arch/x86/include/asm/kaslr.h
++++ b/arch/x86/include/asm/kaslr.h
+@@ -2,6 +2,12 @@
+ #ifndef _ASM_KASLR_H_
+ #define _ASM_KASLR_H_
+ 
++#ifdef CONFIG_EXTENDED_RANDOMIZE_BASE
++unsigned long kaslr_pie_offset(const char *purpose);
++#else
++static inline unsigned long kaslr_pie_offset(const char *purpose) { return 0; }
++#endif
++
+ unsigned long kaslr_get_random_long(const char *purpose);
+ 
+ #ifdef CONFIG_RANDOMIZE_MEMORY
+diff --git a/arch/x86/lib/kaslr.c b/arch/x86/lib/kaslr.c
+index b5893928d55c..11658796c619 100644
+--- a/arch/x86/lib/kaslr.c
++++ b/arch/x86/lib/kaslr.c
+@@ -6,8 +6,11 @@
+  * kernel starts. This file is included in the compressed kernel and
+  * normally linked in the regular.
+  */
++#include <linux/array_size.h>
++#include <linux/sizes.h>
+ #include <asm/asm.h>
+ #include <asm/kaslr.h>
++#include <asm/page_types.h>
+ #include <asm/tsc.h>
+ #include <asm/archrandom.h>
+ #include <asm/e820/api.h>
+@@ -96,3 +99,58 @@ unsigned long kaslr_get_random_long(const char *purpose)
+ 
+ 	return random;
+ }
++
++#ifdef CONFIG_EXTENDED_RANDOMIZE_BASE
++struct kernel_image_range {
++	unsigned long start;
++	unsigned long end;	/* inclusive */
++};
++
++/*
++ * Use the unused ranges in the top 512 GiB for the kernel image.
++ * See Documentation/arch/x86/x86_64/mm.rst.
++ */
++static const struct kernel_image_range kernel_image_ranges[] = {
++	{
++		.start = 0xffffff8000000000UL,
++		.end   = 0xffffffeeffffffffUL,
++	},
++	{
++		.start = 0xffffffff00000000UL,
++		.end   = 0xffffffffffffffffUL,
++	},
++};
++
++static unsigned long kernel_image_slots(const struct kernel_image_range *range)
++{
++	unsigned long puds = (range->end - range->start + 1) / SZ_1G;
++
++	/* Leave one PUD after the kernel image for modules and fixmap. */
++	return puds > 1 ? puds - 1 : 0;
++}
++
++unsigned long kaslr_pie_offset(const char *purpose)
++{
++	unsigned long total = 0, slot;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(kernel_image_ranges); i++)
++		total += kernel_image_slots(&kernel_image_ranges[i]);
++
++	if (!total)
++		return 0;
++
++	slot = kaslr_get_random_long(purpose) % total;
++	for (i = 0; i < ARRAY_SIZE(kernel_image_ranges); i++) {
++		const struct kernel_image_range *range = &kernel_image_ranges[i];
++		unsigned long slots = kernel_image_slots(range);
++
++		if (slot < slots)
++			return range->start + slot * SZ_1G - __START_KERNEL_map;
++
++		slot -= slots;
++	}
++
++	return 0;
++}
++#endif
+diff --git a/drivers/firmware/efi/libstub/x86-stub.c b/drivers/firmware/efi/libstub/x86-stub.c
+index 2fac7f257b10..adbcb9a471fb 100644
+--- a/drivers/firmware/efi/libstub/x86-stub.c
++++ b/drivers/firmware/efi/libstub/x86-stub.c
+@@ -754,6 +754,8 @@ static efi_status_t efi_decompress_kernel(unsigned long *kernel_entry,
+ 
+ 		virt_addr += (range * seed[1]) >> 32;
+ 		virt_addr &= ~(CONFIG_PHYSICAL_ALIGN - 1);
++		if (IS_ENABLED(CONFIG_EXTENDED_RANDOMIZE_BASE))
++			virt_addr += kaslr_pie_offset("EFI PIE slot");
+ 
+ 		/*
+ 		 * Older Dell systems with AMI UEFI firmware v2.0 may hang

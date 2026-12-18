@@ -1,0 +1,77 @@
+From 05984fe4752815be1be7aa084770dac381ad756f Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 16 May 2023 15:58:51 +0800
+Subject: [PATCH 19/58] x86/pie: Make the GOT read-only
+
+Even after hiding all symbol references, the compiler would still
+generate some GOT indirect references, resulting in a non-empty GOT when
+PIE is enabled. The GOT is fixed up when relocations are applied. It
+should be marked as read-only after booting, so the GOT should be put
+into the read-only data section.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/vmlinux.lds.S     | 9 +++++++++
+ include/asm-generic/vmlinux.lds.h | 8 ++++++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/arch/x86/kernel/vmlinux.lds.S b/arch/x86/kernel/vmlinux.lds.S
+index 4ed82b1fe173..e103af1b52c1 100644
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -21,6 +21,13 @@
+ #define EMITS_PT_NOTE
+ #define RO_EXCEPTION_TABLE_ALIGN	16
+ 
++#ifdef CONFIG_X86_PIE
++#define RO_GOT				\
++	.got : AT(ADDR(.got) - LOAD_OFFSET) {	\
++		*(.got) *(.igot.*)		\
++	}
++#endif
++
+ #include <asm-generic/vmlinux.lds.h>
+ #include <asm/asm-offsets.h>
+ #include <asm/thread_info.h>
+@@ -442,6 +449,7 @@ SECTIONS
+ #endif
+ 	       "Unexpected GOT/PLT entries detected!")
+ 
++#ifndef CONFIG_X86_PIE
+ 	/*
+ 	 * Sections that should stay zero sized, which is safer to
+ 	 * explicitly check instead of blindly discarding.
+@@ -450,6 +458,7 @@ SECTIONS
+ 		*(.got) *(.igot.*)
+ 	}
+ 	ASSERT(SIZEOF(.got) == 0, "Unexpected GOT entries detected!")
++#endif
+ 
+ 	.plt : {
+ 		*(.plt) *(.plt.*) *(.iplt)
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 6640e06ef2f1..4200c366453b 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -455,6 +455,13 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ #endif
+ #endif
+ 
++/*
++ * Allow architectures to put GOT in RO_DATA.
++ */
++#ifndef RO_GOT
++#define RO_GOT
++#endif
++
+ /*
+  * Read only Data
+  */
+@@ -486,6 +493,7 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ 		BOUNDED_SECTION_PRE_LABEL(.pci_fixup_suspend_late, _pci_fixups_suspend_late, __start, __end) \
+ 	}								\
+ 									\
++	RO_GOT								\
+ 	FW_LOADER_BUILT_IN_DATA						\
+ 	TRACEDATA							\
+ 									\

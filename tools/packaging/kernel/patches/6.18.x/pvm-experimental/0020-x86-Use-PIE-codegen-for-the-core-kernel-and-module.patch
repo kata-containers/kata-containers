@@ -1,0 +1,106 @@
+From caf7b71f019a442b91c80c0095edddd76048dad6 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Mon, 21 Jul 2025 17:19:36 +0800
+Subject: [PATCH 20/58] x86: Use PIE codegen for the core kernel and module
+
+As an intermediate step towards enabling PIE linking for the 64-bit x86
+kernel, enable PIE codegen for all objects that are linked into the
+kernel proper.
+
+This substantially reduces the number of relocations that need to be
+processed when booting a relocatable KASLR kernel.
+
+Before (size in bytes of the reloc table):
+
+  797372 arch/x86/boot/compressed/vmlinux.relocs
+
+After:
+
+  400252 arch/x86/boot/compressed/vmlinux.relocs
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/Makefile                 | 11 +++++++++++
+ arch/x86/boot/Makefile            |  1 +
+ arch/x86/boot/compressed/Makefile |  2 +-
+ arch/x86/entry/vdso/Makefile      |  2 ++
+ arch/x86/realmode/rm/Makefile     |  1 +
+ 5 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/Makefile b/arch/x86/Makefile
+index 9f3553263f7b..aaa67529723f 100644
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -184,6 +184,17 @@ endif
+         KBUILD_RUSTFLAGS += -Cno-redzone=y
+         KBUILD_RUSTFLAGS += -Ccode-model=kernel
+ 
++        ifeq ($(CONFIG_X86_PIE),y)
++                PIE_CFLAGS-y := -fpie -mcmodel=small \
++                                -include $(srctree)/include/linux/hidden.h
++
++                PIE_CFLAGS-$(CONFIG_CC_IS_GCC) += $(call cc-option,-mdirect-extern-access)
++                PIE_CFLAGS-$(CONFIG_CC_IS_CLANG) += -fdirect-access-external-data
++
++                KBUILD_CFLAGS_KERNEL += $(PIE_CFLAGS-y)
++                KBUILD_CFLAGS_MODULE += $(PIE_CFLAGS-y)
++        endif
++
+         percpu_seg := gs
+ endif
+ 
+diff --git a/arch/x86/boot/Makefile b/arch/x86/boot/Makefile
+index 3f9fb3698d66..491b3b2a9a02 100644
+--- a/arch/x86/boot/Makefile
++++ b/arch/x86/boot/Makefile
+@@ -55,6 +55,7 @@ KBUILD_CFLAGS	:= $(REALMODE_CFLAGS) -D_SETUP
+ KBUILD_AFLAGS	:= $(KBUILD_CFLAGS) -D__ASSEMBLY__
+ KBUILD_CFLAGS	+= -fno-asynchronous-unwind-tables
+ KBUILD_CFLAGS	+= $(CONFIG_CC_IMPLICIT_FALLTHROUGH)
++KBUILD_CFLAGS_KERNEL :=
+ 
+ $(obj)/bzImage: asflags-y  := $(SVGA_MODE)
+ 
+diff --git a/arch/x86/boot/compressed/Makefile b/arch/x86/boot/compressed/Makefile
+index 99d85503e509..bd7b2eb40e7a 100644
+--- a/arch/x86/boot/compressed/Makefile
++++ b/arch/x86/boot/compressed/Makefile
+@@ -74,7 +74,7 @@ LDFLAGS_vmlinux += -T
+ hostprogs	:= mkpiggy
+ HOST_EXTRACFLAGS += -I$(srctree)/tools/include
+ 
+-sed-voffset := -e 's/^\([0-9a-fA-F]*\) [ABbCDGRSTtVW] \(_text\|__start_rodata\|_sinittext\|__inittext_end\|__bss_start\|_end\)$$/\#define VO_\2 _AC(0x\1,UL)/p'
++sed-voffset := -e 's/^\([0-9a-fA-F]*\) [ABbCDdGRSTtVW] \(_text\|__start_rodata\|_sinittext\|__inittext_end\|__bss_start\|_end\)$$/\#define VO_\2 _AC(0x\1,UL)/p'
+ 
+ quiet_cmd_voffset = VOFFSET $@
+       cmd_voffset = $(NM) $< | sed -n $(sed-voffset) > $@
+diff --git a/arch/x86/entry/vdso/Makefile b/arch/x86/entry/vdso/Makefile
+index 5836d77aa974..1cb7e8fe737b 100644
+--- a/arch/x86/entry/vdso/Makefile
++++ b/arch/x86/entry/vdso/Makefile
+@@ -64,6 +64,7 @@ endif
+ endif
+ 
+ $(vobjs): KBUILD_CFLAGS := $(filter-out $(PADDING_CFLAGS) $(CC_FLAGS_LTO) $(CC_FLAGS_CFI) $(RANDSTRUCT_CFLAGS) $(KSTACK_ERASE_CFLAGS) $(GCC_PLUGINS_CFLAGS) $(RETPOLINE_CFLAGS),$(KBUILD_CFLAGS)) $(CFL)
++$(vobjs): KBUILD_CFLAGS_KERNEL :=
+ $(vobjs): KBUILD_AFLAGS += -DBUILD_VDSO
+ 
+ #
+@@ -144,6 +145,7 @@ endif
+ endif
+ 
+ $(obj)/vdso32.so.dbg: KBUILD_CFLAGS = $(KBUILD_CFLAGS_32)
++$(obj)/vdso32.so.dbg: KBUILD_CFLAGS_KERNEL :=
+ 
+ $(obj)/vdso32.so.dbg: $(obj)/vdso32/vdso32.lds $(vobjs32) FORCE
+ 	$(call if_changed,vdso_and_check)
+diff --git a/arch/x86/realmode/rm/Makefile b/arch/x86/realmode/rm/Makefile
+index a0fb39abc5c8..70bf0a26da91 100644
+--- a/arch/x86/realmode/rm/Makefile
++++ b/arch/x86/realmode/rm/Makefile
+@@ -67,3 +67,4 @@ KBUILD_CFLAGS	:= $(REALMODE_CFLAGS) -D_SETUP -D_WAKEUP \
+ 		   -I$(srctree)/arch/x86/boot
+ KBUILD_AFLAGS	:= $(KBUILD_CFLAGS) -D__ASSEMBLY__
+ KBUILD_CFLAGS	+= -fno-asynchronous-unwind-tables
++KBUILD_CFLAGS_KERNEL :=

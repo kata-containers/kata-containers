@@ -1,0 +1,51 @@
+From d5bbbd7be067e2451fa18a524097e6a5de07a2cd Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Mon, 30 Aug 2021 16:11:09 +0800
+Subject: [PATCH 36/58] x86/pvm: Add the guest Kconfig option and CPU feature
+ bit
+
+Add CONFIG_PVM_GUEST to let users opt in to PVM guest support.
+Keep it off by default and define a dedicated CPU feature bit
+to identify PVM guests at runtime.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/Kconfig                   | 11 +++++++++++
+ arch/x86/include/asm/cpufeatures.h |  1 +
+ 2 files changed, 12 insertions(+)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 16af06b02f5f..42d6d24302b3 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -861,6 +861,17 @@ config KVM_GUEST
+ 	  underlying device model, the host provides the guest with
+ 	  timing infrastructure such as time of day, and system time
+ 
++config PVM_GUEST
++	bool "PVM Guest support"
++	depends on X86_64 && KVM_GUEST && X86_PIE && !KASAN
++	depends on RANDOMIZE_BASE
++	select PARAVIRT_XXL
++	select RANDOMIZE_MEMORY
++	default n
++	help
++	  This option enables the kernel to run as a PVM guest under the PVM
++	  hypervisor.
++
+ config ARCH_CPUIDLE_HALTPOLL
+ 	def_bool n
+ 	prompt "Disable host haltpoll when loading haltpoll driver"
+diff --git a/arch/x86/include/asm/cpufeatures.h b/arch/x86/include/asm/cpufeatures.h
+index b60b4a82ea20..21a86c0874ab 100644
+--- a/arch/x86/include/asm/cpufeatures.h
++++ b/arch/x86/include/asm/cpufeatures.h
+@@ -228,6 +228,7 @@
+ #define X86_FEATURE_PVUNLOCK		( 8*32+20) /* PV unlock function */
+ #define X86_FEATURE_VCPUPREEMPT		( 8*32+21) /* PV vcpu_is_preempted function */
+ #define X86_FEATURE_TDX_GUEST		( 8*32+22) /* "tdx_guest" Intel Trust Domain Extensions Guest */
++#define X86_FEATURE_KVM_PVM_GUEST	( 8*32+23) /* KVM Pagetable-based Virtual Machine guest */
+ 
+ /* Intel-defined CPU features, CPUID level 0x00000007:0 (EBX), word 9 */
+ #define X86_FEATURE_FSGSBASE		( 9*32+ 0) /* "fsgsbase" RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE instructions*/
