@@ -32,6 +32,8 @@ on:
         value: ${{ jobs.skipper.outputs.skip_static }}
       skip_docs:
         value: ${{ jobs.skipper.outputs.skip_docs }}
+      runtimes:
+        value: ${{ jobs.skipper.outputs.runtimes }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-gatekeeper-skipper
@@ -49,6 +51,7 @@ jobs:
       skip_test: ${{ steps.skipper.outputs.skip_test }}
       skip_static: ${{ steps.skipper.outputs.skip_static }}
       skip_docs: ${{ steps.skipper.outputs.skip_docs }}
+      runtimes: ${{ steps.skipper.outputs.runtimes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
