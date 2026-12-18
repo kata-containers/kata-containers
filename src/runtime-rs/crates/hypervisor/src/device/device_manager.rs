@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use kata_sys_util::rand::RandomBytes;
 use kata_types::config::hypervisor::{
     BlockDeviceInfo, SharedFsInfo, TopologyConfigInfo, VIRTIO_SCSI,
@@ -311,6 +311,23 @@ impl DeviceManager {
             DeviceConfig::BlockCfgModern(config) => {
                 if let Some(device_matched_id) = self.find_device(config.path_on_host.clone()).await
                 {
+                    let requested_pmem = config.driver_option == VIRTIO_PMEM;
+                    match self.get_device_info(&device_matched_id).await? {
+                        DeviceType::BlockModern(device) => {
+                            let device = device.lock().await;
+                            let attached_pmem = device.config.driver_option == KATA_NVDIMM_DEV_TYPE;
+                            if (attached_pmem || requested_pmem)
+                                && (attached_pmem != requested_pmem
+                                    || device.config.is_readonly != config.is_readonly)
+                            {
+                                bail!("backing file is already attached with an incompatible PMEM configuration");
+                            }
+                        }
+                        _ if requested_pmem => {
+                            bail!("PMEM backing path is already attached as another device type");
+                        }
+                        _ => {}
+                    }
                     return Ok(device_matched_id);
                 }
 
@@ -697,7 +714,7 @@ mod tests {
     use crate::{
         device::{device_manager::get_block_device_info, DeviceConfig, DeviceType},
         qemu::Qemu,
-        BlockConfigModern, KATA_BLK_DEV_TYPE,
+        BlockConfigModern, KATA_BLK_DEV_TYPE, VIRTIO_PMEM,
     };
     use anyhow::{anyhow, Context, Result};
     use kata_types::config::hypervisor::TopologyConfigInfo;
@@ -912,6 +929,63 @@ mod tests {
         assert!(
             matches!(device_info, DeviceType::BlockModern(device) if device.lock().await.attach_count == 1)
         );
+    }
+
+    #[actix_rt::test]
+    async fn test_pinned_pmem_survives_mount_cleanup_and_reuse() {
+        let d = new_device_manager().await.unwrap();
+        let config = DeviceConfig::BlockCfgModern(BlockConfigModern {
+            path_on_host: "/dev/pinned-pmem-test".to_string(),
+            driver_option: VIRTIO_PMEM.to_string(),
+            ..Default::default()
+        });
+        let device_id = d.write().await.new_device(&config).await.unwrap();
+        for _ in 0..3 {
+            d.write().await.try_add_device(&device_id).await.unwrap();
+        }
+        for _ in 0..2 {
+            d.write().await.try_remove_device(&device_id).await.unwrap();
+        }
+        let info = d.read().await.get_device_info(&device_id).await.unwrap();
+        assert!(
+            matches!(info, DeviceType::BlockModern(device) if device.lock().await.attach_count == 1)
+        );
+        assert_eq!(
+            d.write().await.new_device(&config).await.unwrap(),
+            device_id
+        );
+        d.write().await.try_add_device(&device_id).await.unwrap();
+        d.write().await.try_remove_device(&device_id).await.unwrap();
+        assert!(d.read().await.get_device_info(&device_id).await.is_ok());
+    }
+
+    #[actix_rt::test]
+    async fn test_pmem_reuse_requires_matching_config() {
+        let d = new_device_manager().await.unwrap();
+        let block_driver = get_block_device_info(&d).await.block_device_driver;
+        let config = |driver_option: &str, is_readonly| {
+            DeviceConfig::BlockCfgModern(BlockConfigModern {
+                path_on_host: "/dev/pmem-reuse-test".to_string(),
+                driver_option: driver_option.to_string(),
+                is_readonly,
+                ..Default::default()
+            })
+        };
+
+        let pmem = config(VIRTIO_PMEM, true);
+        let device_id = d.write().await.new_device(&pmem).await.unwrap();
+        assert_eq!(d.write().await.new_device(&pmem).await.unwrap(), device_id);
+        for incompatible in [config(VIRTIO_PMEM, false), config(&block_driver, true)] {
+            assert!(d.write().await.new_device(&incompatible).await.is_err());
+        }
+
+        let d = new_device_manager().await.unwrap();
+        d.write()
+            .await
+            .new_device(&config(&block_driver, true))
+            .await
+            .unwrap();
+        assert!(d.write().await.new_device(&pmem).await.is_err());
     }
 
     #[tokio::test]
