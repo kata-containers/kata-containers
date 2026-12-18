@@ -577,13 +577,6 @@ Get snapshotter setup list from structured config
 {{- end -}}
 
 {{/*
-Get EROFS merge mode from structured config ("merged" or "unmerged")
-*/}}
-{{- define "kata-deploy.getErofsMergeMode" -}}
-{{- .Values.snapshotter.erofsMergeMode | default "" -}}
-{{- end -}}
-
-{{/*
 The nodeBinaries entries, validated.
 
 Values making an entry a no-op fail the render, as on the node they would only
@@ -840,11 +833,6 @@ e.g. `{{- include "kata-deploy.commonEnv" . | nindent 8 }}`.
 {{- if $snapshotterSetup }}
 - name: EXPERIMENTAL_SETUP_SNAPSHOTTER
   value: {{ $snapshotterSetup | quote }}
-{{- end }}
-{{- $erofsMergeMode := include "kata-deploy.getErofsMergeMode" . | trim -}}
-{{- if $erofsMergeMode }}
-- name: EROFS_MERGE_MODE
-  value: {{ $erofsMergeMode | quote }}
 {{- end }}
 {{- if .Values.snapshotter.erofsSnapshotterMode | trim }}
 - name: EROFS_SNAPSHOTTER_MODE

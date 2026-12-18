@@ -968,9 +968,6 @@ function load_dm_verity_modules() {
 # integrity path.  fs-verity is the one thing left out: it needs the host root
 # filesystem prepared up front (tune2fs -O verity) and it protects the layer
 # blobs on the host rather than anything the guest sees.
-#
-# max_unmerged_layers = 0 collapses the layers into a single fsmeta.erofs, which
-# only runtime-rs can consume - and runtime-rs is all this is used with.
 function configure_containerd_erofs_snapshotter() {
 	local -r drop_in="/etc/containerd/conf.d/60-kata-ci-erofs-snapshotter.toml"
 	local schema dump
@@ -1002,7 +999,6 @@ function configure_containerd_erofs_snapshotter() {
 	  enable_fsverity = false
 	  dmverity_mode = 'on'
 	  default_size = '0'
-	  max_unmerged_layers = 0
 	EOF
 
 	restart_containerd_service

@@ -41,17 +41,17 @@ jobs:
       matrix:
         environment: [
           { vmm: clh, containerd_version: latest },
-          { vmm: clh, containerd_version: latest, snapshotter: erofs, erofs_mode: disk, erofs_merge_mode: unmerged },
+          { vmm: clh, containerd_version: latest, snapshotter: erofs, erofs_mode: disk },
           { vmm: clh, containerd_version: minimum },
           { vmm: dragonball, containerd_version: latest },
           { vmm: dragonball, containerd_version: minimum },
           { vmm: qemu, containerd_version: latest },
-          { vmm: qemu, containerd_version: latest, snapshotter: erofs, erofs_mode: disk, erofs_merge_mode: unmerged },
+          { vmm: qemu, containerd_version: latest, snapshotter: erofs, erofs_mode: disk },
           { vmm: qemu, containerd_version: minimum },
           { vmm: qemu-runtime-rs, containerd_version: latest },
           { vmm: qemu-runtime-rs, containerd_version: minimum },
           { vmm: clh-runtime-rs, containerd_version: latest },
-          { vmm: clh-runtime-rs, containerd_version: latest, snapshotter: erofs, erofs_mode: disk, erofs_merge_mode: unmerged },
+          { vmm: clh-runtime-rs, containerd_version: latest, snapshotter: erofs, erofs_mode: disk },
           { vmm: clh-runtime-rs, containerd_version: minimum },
           { vmm: qemu-nvidia-cpu, containerd_version: latest },
           { vmm: qemu-nvidia-cpu-runtime-rs, containerd_version: latest, snapshotter: erofs, erofs_mode: memory, erofs_dmverity: dmverity, ip_family: ipv4, cni: bridge },
@@ -81,7 +81,6 @@ jobs:
       SNAPSHOTTER: ${{ matrix.environment.snapshotter }}
       EROFS_SNAPSHOTTER_MODE: ${{ matrix.environment.erofs_mode }}
       EROFS_DMVERITY: ${{ matrix.environment.erofs_dmverity }}
-      EROFS_MERGE_MODE: ${{ matrix.environment.erofs_merge_mode }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
