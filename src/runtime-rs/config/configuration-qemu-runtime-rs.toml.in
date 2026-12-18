@@ -184,6 +184,10 @@ shared_fs = "@DEFSHAREDFS_QEMU_VIRTIOFS@"
 # Path to vhost-user-fs daemon.
 virtio_fs_daemon = "@DEFVIRTIOFSDAEMON@"
 
+# Opt in to passing a listener with --fd to standalone virtiofsd.
+# Kata shim lets virtiofsd create the socket when a host SELinux label applies.
+# virtio_fs_use_listener_fd = false
+
 # List of valid annotations values for the virtiofs daemon
 # The default if not set is empty (all annotations rejected.)
 # Your distribution recommends: @DEFVALIDVIRTIOFSDAEMONPATHS@
