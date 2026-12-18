@@ -216,6 +216,19 @@ mod tests {
         SANDBOX_CPU_PERIOD_KEY, SANDBOX_CPU_QUOTA_KEY, SANDBOX_MEM_KEY,
     };
 
+    #[test]
+    fn preplug_network_distinguishes_pool_templates() {
+        let mut vm = VmConfig::default();
+        vm.hypervisor_config.factory.template_pool = Some("/tmp/pool".into());
+        let ordinary = template_path(&vm).unwrap();
+        // Existing templates do not have this key.
+        assert!(vm_config_value(&vm).unwrap()["hypervisor_config"]
+            .get("preplug_network")
+            .is_none());
+        vm.hypervisor_config.network_info.preplug_network = true;
+        assert_ne!(template_path(&vm).unwrap(), ordinary);
+    }
+
     fn qemu_static_config(template_path: &Path) -> TomlConfig {
         // These fixtures exercise configuration matching, not the QEMU driver.
         kata_types::config::QemuConfig::new().register();
