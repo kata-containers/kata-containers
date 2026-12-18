@@ -748,6 +748,14 @@ async fn create_decompressed_layer_file(
     file.flush().await.map_err(|e| anyhow!(e))?;
 
     info!("create_decompressed_layer_file: decompressing layer");
+    decompress_layer(compressed_path, decompressed_path)
+}
+
+/// Decompress a gzip-compressed layer blob into a tar file.
+///
+/// A blob may hold several gzip members (eStargz has one per file chunk), and containerd
+/// decompresses all of them.
+pub fn decompress_layer(compressed_path: &Path, decompressed_path: &Path) -> Result<()> {
     let compressed_file = std::fs::File::open(compressed_path).map_err(|e| anyhow!(e))?;
     let mut decompressed_file = std::fs::OpenOptions::new()
         .read(true)
@@ -755,7 +763,7 @@ async fn create_decompressed_layer_file(
         .create(true)
         .truncate(true)
         .open(decompressed_path)?;
-    let mut gz_decoder = flate2::read::GzDecoder::new(compressed_file);
+    let mut gz_decoder = flate2::read::MultiGzDecoder::new(compressed_file);
     std::io::copy(&mut gz_decoder, &mut decompressed_file).map_err(|e| anyhow!(e))?;
 
     decompressed_file.flush().map_err(|e| anyhow!(e))?;
