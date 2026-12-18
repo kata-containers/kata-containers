@@ -91,11 +91,7 @@ EOF
 	# for two different containerd versions.
 	install_tomlq
 
-	containerd_arch="$(uname -m)"
-	case "${containerd_arch}" in
-		x86_64) containerd_arch="amd64" ;;
-		aarch64|arm64) containerd_arch="arm64" ;;
-	esac
+	containerd_arch="$(arch_to_golang)"
 
 	echo "Updating containerd config with tomlq..."
 	config_tmp_file="$(sudo mktemp)"
