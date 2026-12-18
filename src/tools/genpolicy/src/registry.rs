@@ -88,6 +88,9 @@ pub struct ImageLayer {
     /// has a different root hash.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verity_layer_digest: String,
+    /// The `mkfs.erofs` options the layer image was rebuilt with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verity_mkfs_options: Vec<String>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -191,13 +194,14 @@ impl Container {
         let mut passwd = String::new();
         let mut group = String::new();
 
+        let verity_mkfs_options = verity_mkfs_options(config);
         let image_layers = get_image_layers(
             &config.layers_cache,
             &mut client,
             &reference,
             &manifest,
             &config_layer,
-            derive_verity_hashes(config),
+            verity_mkfs_options.as_deref(),
         )
         .await?;
 
@@ -589,13 +593,17 @@ async fn get_image_layers(
     reference: &Reference,
     manifest: &manifest::OciImageManifest,
     config_layer: &DockerConfigLayer,
-    derive_verity: bool,
+    verity_mkfs_options: Option<&[String]>,
 ) -> Result<Vec<ImageLayer>> {
     let mut layer_index = 0;
     let mut layers = Vec::new();
 
     for layer in &manifest.layers {
-        if is_readable_layer(&layer.media_type, &layer.digest, derive_verity)? {
+        if is_readable_layer(
+            &layer.media_type,
+            &layer.digest,
+            verity_mkfs_options.is_some(),
+        )? {
             if layer_index < config_layer.rootfs.diff_ids.len() {
                 let mut imageLayer = get_users_from_layer(
                     layers_cache,
@@ -603,7 +611,7 @@ async fn get_image_layers(
                     reference,
                     &layer.digest,
                     &config_layer.rootfs.diff_ids[layer_index].clone(),
-                    derive_verity,
+                    verity_mkfs_options,
                 )
                 .await?;
                 imageLayer.diff_id = config_layer.rootfs.diff_ids[layer_index].clone();
@@ -625,12 +633,11 @@ async fn get_users_from_layer(
     reference: &Reference,
     layer_digest: &str,
     diff_id: &str,
-    derive_verity: bool,
+    verity_mkfs_options: Option<&[String]>,
 ) -> Result<ImageLayer> {
-    let cached = if derive_verity {
-        layers_cache.get_verity_layer(diff_id, layer_digest)
-    } else {
-        layers_cache.get_layer(diff_id)
+    let cached = match verity_mkfs_options {
+        Some(options) => layers_cache.get_verity_layer(diff_id, layer_digest, options),
+        None => layers_cache.get_layer(diff_id),
     };
     if let Some(layer) = cached {
         info!("get_users_from_layer: using cache file");
@@ -660,7 +667,7 @@ async fn get_users_from_layer(
     };
 
     let (verity_hash, verity_hash_offset) =
-        match get_verity_hash(&decompressed_path, layer_digest, derive_verity) {
+        match get_verity_hash(&decompressed_path, layer_digest, verity_mkfs_options) {
             Ok(verity) => verity,
             Err(e) => {
                 temp_dir.close()?;
@@ -680,11 +687,12 @@ async fn get_users_from_layer(
                 group,
                 verity_hash,
                 verity_hash_offset,
-                verity_layer_digest: if derive_verity {
+                verity_layer_digest: if verity_mkfs_options.is_some() {
                     layer_digest.to_string()
                 } else {
                     String::new()
                 },
+                verity_mkfs_options: verity_mkfs_options.unwrap_or_default().to_vec(),
             };
             layers_cache.insert_layer(&layer);
             Ok(layer)
@@ -710,20 +718,28 @@ pub fn is_readable_layer(media_type: &str, digest: &str, derive_verity: bool) ->
     Ok(false)
 }
 
-pub fn derive_verity_hashes(config: &Config) -> bool {
-    config.settings.common.image_layer_verification
-        == crate::policy::ImageLayerVerification::HostErofsDmVerity
+/// The `mkfs.erofs` options to rebuild layer images with, when image layer verification is on.
+pub fn verity_mkfs_options(config: &Config) -> Option<Vec<String>> {
+    let common = &config.settings.common;
+    (common.image_layer_verification == crate::policy::ImageLayerVerification::HostErofsDmVerity)
+        .then(|| {
+            [
+                &common.erofs_mkfs_fixed_options[..],
+                &common.erofs_mkfs_options[..],
+            ]
+            .concat()
+        })
 }
 
 pub fn get_verity_hash(
     decompressed_path: &Path,
     layer_digest: &str,
-    derive_verity: bool,
+    verity_mkfs_options: Option<&[String]>,
 ) -> Result<(String, u64)> {
-    if !derive_verity {
+    let Some(options) = verity_mkfs_options else {
         return Ok((String::new(), 0));
-    }
-    crate::erofs::layer_root_hash(decompressed_path, layer_digest)
+    };
+    crate::erofs::layer_root_hash(decompressed_path, layer_digest, options)
         .map_err(|e| anyhow!("Failed to derive dm-verity root hash for layer {layer_digest}: {e}"))
 }
 

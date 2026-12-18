@@ -68,10 +68,14 @@ hash, so the system running `genpolicy` needs:
 
 The nodes' containerd must present image layers the way `genpolicy` models them:
 
-- EROFS differ: `mkfs_options = ["-T0", "--mkfs-time", "--sort=none"]`,
-  `enable_tar_index = false` and `enable_dmverity = true`. `genpolicy` reproduces
-  this exact `mkfs.erofs` command line, so other options produce different root
-  hashes.
+- EROFS differ: `enable_tar_index = false`, `enable_dmverity = true` and
+  `mkfs_options` equal to `common.erofs_mkfs_options`, which defaults to
+  kata-deploy's `["-T0", "--mkfs-time", "--sort=none"]`. `genpolicy` reproduces
+  containerd's exact `mkfs.erofs` command line: `common.erofs_mkfs_fixed_options`
+  (the options containerd always passes), `common.erofs_mkfs_options`, then the
+  layer's `-U`. Different options produce different root hashes, so update these
+  settings if the nodes' differ changes them. They must set the build time with
+  `-T` and must not set `-U`.
 - EROFS snapshotter: `dmverity_mode = "on"`, `default_size = "0"` (no block
   device for the writable layer), and `max_unmerged_layers` unset, so that each
   layer is its own EROFS image rather than part of one merged `fsmeta.erofs`.

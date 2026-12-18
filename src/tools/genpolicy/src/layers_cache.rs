@@ -90,14 +90,21 @@ impl ImageLayersCache {
             .cloned()
     }
 
-    /// A layer whose dm-verity data was derived for this compressed layer digest.
-    pub fn get_verity_layer(&self, diff_id: &str, layer_digest: &str) -> Option<ImageLayer> {
+    /// A layer whose dm-verity data was derived for this compressed layer digest and these
+    /// `mkfs.erofs` options.
+    pub fn get_verity_layer(
+        &self,
+        diff_id: &str,
+        layer_digest: &str,
+        mkfs_options: &[String],
+    ) -> Option<ImageLayer> {
         let layers = self.inner.lock().unwrap();
         layers
             .iter()
             .find(|layer| {
                 layer.diff_id == diff_id
                     && layer.verity_layer_digest == layer_digest
+                    && layer.verity_mkfs_options == mkfs_options
                     && !layer.verity_hash.is_empty()
             })
             .cloned()
@@ -141,12 +148,14 @@ mod tests {
     const DIFF_ID: &str = "sha256:0123456789abcdef";
 
     #[test]
-    fn verity_lookup_requires_the_same_compressed_digest() {
+    fn verity_lookup_requires_the_same_compressed_digest_and_mkfs_options() {
+        let options = vec!["-T0".to_string()];
         let cache = ImageLayersCache::new(&None);
-        for (layer_digest, verity_hash) in [
-            ("sha256:gzip-a", "aa"),
-            ("sha256:gzip-b", "bb"),
-            ("", "cc"), // cached before the compressed digest was recorded
+        for (layer_digest, verity_hash, mkfs_options) in [
+            ("sha256:gzip-a", "aa", options.clone()),
+            ("sha256:gzip-b", "bb", options.clone()),
+            ("", "cc", options.clone()), // cached before the compressed digest was recorded
+            ("sha256:gzip-d", "dd", vec![]), // cached before the mkfs options were recorded
         ] {
             cache.insert_layer(&ImageLayer {
                 diff_id: DIFF_ID.to_string(),
@@ -155,17 +164,20 @@ mod tests {
                 verity_hash: verity_hash.to_string(),
                 verity_hash_offset: 4096,
                 verity_layer_digest: layer_digest.to_string(),
+                verity_mkfs_options: mkfs_options,
             });
         }
 
-        let hash = |digest| {
+        let hash = |digest, options: &[String]| {
             cache
-                .get_verity_layer(DIFF_ID, digest)
+                .get_verity_layer(DIFF_ID, digest, options)
                 .map(|l| l.verity_hash)
         };
-        assert_eq!(hash("sha256:gzip-a").as_deref(), Some("aa"));
-        assert_eq!(hash("sha256:gzip-b").as_deref(), Some("bb"));
-        assert_eq!(hash("sha256:gzip-c"), None);
+        assert_eq!(hash("sha256:gzip-a", &options).as_deref(), Some("aa"));
+        assert_eq!(hash("sha256:gzip-b", &options).as_deref(), Some("bb"));
+        assert_eq!(hash("sha256:gzip-c", &options), None);
+        assert_eq!(hash("sha256:gzip-d", &options), None);
+        assert_eq!(hash("sha256:gzip-a", &["-T1".to_string()]), None);
     }
 
     #[test]
@@ -181,6 +193,7 @@ mod tests {
             verity_hash: String::new(),
             verity_hash_offset: 0,
             verity_layer_digest: String::new(),
+            verity_mkfs_options: Vec::new(),
         });
 
         cache.persist();
