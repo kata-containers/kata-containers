@@ -905,7 +905,7 @@ func (c *Container) createEphemeralDisks() error {
 			continue
 		}
 
-		diskPath, err := c.setupEphemeralDisk(c.mounts[i].Source, c.sandbox.config.EmptyDirMode)
+		diskPath, err := c.setupEphemeralDisk(c.mounts[i].Source, c.sandbox.config.EmptyDirMode, c.sandbox.config.EmptyDirNoInitItable)
 		if err != nil {
 			return err
 		}
@@ -919,11 +919,21 @@ func (c *Container) createEphemeralDisks() error {
 	return nil
 }
 
+// blockPlainEmptyDirMountOptions returns ext4 mount options for a block-plain emptyDir.
+func blockPlainEmptyDirMountOptions(noInitItable bool) []string {
+	options := []string{blockVolumeDiscardOption}
+	if noInitItable {
+		options = append(options, blockVolumeNoInitItableOption)
+	}
+	return options
+}
+
 // setupEphemeralDisk creates and configures an ephemeral disk image
-// inside the given emptyDir. It returns the path to the created disk
-// image. The fd is always closed and the disk image is removed if any
-// step after creation fails.
-func (c *Container) setupEphemeralDisk(emptyDirPath, emptyDirMode string) (diskPath string, err error) {
+// inside the given emptyDir. noInitItable adds the `noinit_itable` mount
+// option for a block-plain emptyDir and is ignored otherwise. It returns
+// the path to the created disk image. The fd is always closed and the
+// disk image is removed if any step after creation fails.
+func (c *Container) setupEphemeralDisk(emptyDirPath, emptyDirMode string, noInitItable bool) (diskPath string, err error) {
 	// Create the disk file in the same folder as the original
 	// emptyDir mount so that Kubelet can enforce the sizeLimit.
 	diskPath = filepath.Join(emptyDirPath, "disk.img")
@@ -967,7 +977,7 @@ func (c *Container) setupEphemeralDisk(emptyDirPath, emptyDirMode string) (diskP
 	if emptyDirMode == EmptyDirModeVirtioBlkEncrypted {
 		metadata[volume.EncryptionKeyMetadataKey] = "ephemeral"
 	} else if emptyDirMode == EmptyDirModeVirtioBlkPlain {
-		options = []string{blockVolumeDiscardOption}
+		options = blockPlainEmptyDirMountOptions(noInitItable)
 	}
 	if sourceStat.Gid != 0 {
 		metadata[volume.FSGroupMetadataKey] = strconv.FormatUint(uint64(sourceStat.Gid), 10)

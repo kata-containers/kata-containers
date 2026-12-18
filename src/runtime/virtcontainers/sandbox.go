@@ -188,6 +188,9 @@ type SandboxConfig struct {
 	// Valid values are "shared-fs" (default), "block-encrypted", or "block-plain".
 	EmptyDirMode string
 
+	// EmptyDirNoInitItable mounts block-plain emptyDir with ext4 noinit_itable (ignored for other modes).
+	EmptyDirNoInitItable bool
+
 	// EnableVCPUsPinning controls whether each vCPU thread should be scheduled to a fixed CPU
 	EnableVCPUsPinning bool
 
