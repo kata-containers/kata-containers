@@ -98,6 +98,8 @@ containerd, as shown by `containerd config dump | grep -E 'sandbox(_image)? ='`.
 
 Limitations:
 
+- Only host-pulled images are supported: `genpolicy` refuses settings that also
+  set `cluster_config.guest_pull` to true.
 - Only gzip-compressed layers are supported. The policy must declare every layer
   the host presents, so `genpolicy` fails on images with other layer types
   (uncompressed or zstd) instead of skipping them. This is a `genpolicy`
