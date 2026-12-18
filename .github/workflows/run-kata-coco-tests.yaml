@@ -362,17 +362,7 @@ jobs:
       # genpolicy rebuilds each layer's EROFS image with the mkfs.erofs kata-deploy installs on the node.
       - name: Install genpolicy layer verification tools
         if: matrix.auto-generate-policy == 'yes'
-        run: |
-          sudo apt-get -y install --no-install-recommends cryptsetup-bin
-          dir="${RUNNER_TEMP}/genpolicy-erofs-utils"
-          mkdir -p "${dir}"
-          # As root, like containerd: its output depends on the caller's uid/gid.
-          cat > "${dir}/mkfs.erofs" <<'EOF'
-          #!/bin/bash
-          exec sudo -n /usr/local/bin/mkfs.erofs "$@"
-          EOF
-          chmod +x "${dir}/mkfs.erofs"
-          echo "GENPOLICY_EROFS_UTILS_DIR=${dir}" >> "${GITHUB_ENV}"
+        run: sudo apt-get -y install --no-install-recommends cryptsetup-bin
 
       - name: Remove unnecessary directories to free up space
         run: |

@@ -659,9 +659,6 @@ auto_generate_policy_no_added_flags() {
 	auto_generate_policy_enabled || return 0
 	local genpolicy_command="RUST_LOG=info ${GENPOLICY_BINARY} -u -y ${yaml_file}"
 	local quoted_layers_cache_file_path
-	if [[ -n "${GENPOLICY_EROFS_UTILS_DIR:-}" ]]; then
-		genpolicy_command="PATH=${GENPOLICY_EROFS_UTILS_DIR}:\${PATH} ${genpolicy_command}"
-	fi
 	genpolicy_command+=" -p ${settings_dir}/rules.rego"
 	genpolicy_command+=" -j ${settings_dir}"
 
