@@ -67,8 +67,8 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/0000000000000000000000000000000000000000000000000000000000000000/rootfs/local/scratch",
-              "type_": "local"
+              "source": "/run/kata-containers/sandbox/ephemeral/scratch",
+              "type_": "bind"
             }
           ],
           "Process": {
@@ -152,15 +152,13 @@
         },
         "storages": [
           {
-            "driver": "local",
+            "driver": "ephemeral",
             "driver_options": [],
             "fs_group": null,
-            "fstype": "local",
-            "mount_point": "/run/kata-containers/shared/containers/0000000000000000000000000000000000000000000000000000000000000000/rootfs/local/scratch",
-            "options": [
-              "mode=0777"
-            ],
-            "source": "local",
+            "fstype": "tmpfs",
+            "mount_point": "/run/kata-containers/sandbox/ephemeral/scratch",
+            "options": [],
+            "source": "tmpfs",
             "shared": false
           },
           {

@@ -13,4 +13,5 @@ spec:
       mountPath: /data
   volumes:
   - name: scratch
-    emptyDir: {}
+    emptyDir:
+      medium: Memory
