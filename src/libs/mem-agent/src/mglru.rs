@@ -236,14 +236,14 @@ fn file_parse(
     lru_gen_file_parse(&mut reader, target_patchs, parse_line)
 }
 
-//result:
 // HashMap<path, (id, ino, HashMap<node_id, MGenLRU>)>
-#[allow(clippy::type_complexity)]
+pub type HostMemcgs = HashMap<String, (usize, usize, HashMap<usize, MGenLRU>)>;
+
 pub fn host_memcgs_get(
     target_patchs: &HashSet<String>,
     parse_line: bool,
     is_cg_v2: bool,
-) -> Result<HashMap<String, (usize, usize, HashMap<usize, MGenLRU>)>> {
+) -> Result<HostMemcgs> {
     let mgs = file_parse(target_patchs, parse_line)
         .map_err(|e| anyhow!("mglru file_parse failed: {e}"))?;
 
