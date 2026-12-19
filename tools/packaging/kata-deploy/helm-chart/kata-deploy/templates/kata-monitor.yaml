@@ -58,7 +58,8 @@ spec:
 {{- end }}
 {{- end }}
         ports:
-          - containerPort: {{ .Values.monitor.port }}
+          - name: metrics
+            containerPort: {{ .Values.monitor.port }}
         resources:
 {{- toYaml .Values.monitor.resources | nindent 10 }}
         volumeMounts:
