@@ -43,6 +43,8 @@ pub struct VhostUserConfig {
     pub device_type: VhostUserType,
     /// guest block driver
     pub driver_option: String,
+    /// whether the block device is read-only
+    pub is_readonly: bool,
     /// pci_path is the PCI Path used to identify the slot at which the device is attached.
     pub pci_path: Option<PciPath>,
 
