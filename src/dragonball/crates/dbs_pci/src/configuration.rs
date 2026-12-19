@@ -825,9 +825,10 @@ impl PciConfiguration {
         }
 
         let (_, mut old) = self.read_u32(offset & !0x3);
-        let mask = 0xffffu32 << ((offset as u32 & 0x2) << 3);
+        let shift = (offset as u32 & 0x2) << 3;
+        let mask = 0xffffu32 << shift;
         old &= !mask;
-        old |= u32::from(value) & mask;
+        old |= (u32::from(value) << shift) & mask;
         self.write_u32(offset & !0x3, old)
     }
 
@@ -845,9 +846,10 @@ impl PciConfiguration {
         }
 
         let (_, mut old) = self.read_u32(offset & !0x3);
-        let mask = 0xffu32 << ((offset as u32 & 0x3) << 3);
+        let shift = (offset as u32 & 0x3) << 3;
+        let mask = 0xffu32 << shift;
         old &= !mask;
-        old |= u32::from(value) & mask;
+        old |= (u32::from(value) << shift) & mask;
         self.write_u32(offset & !0x3, old)
     }
 }
@@ -1964,6 +1966,61 @@ pub(crate) mod tests {
         let mut data = [0xffu8; 4];
         config.read_config(0x3c, &mut data);
         assert_eq!(data, [0xa5u8, 0u8, 0u8, 0u8]);
+    }
+
+    #[test]
+    fn test_partial_bar_write_reproducer() {
+        let bus = Arc::new(PciBus::new(0));
+        let mut config = create_new_config(&bus);
+        config
+            .add_device_bar(&PciBarConfiguration {
+                bar_idx: 0,
+                bar_type: PciBarRegionType::Memory32BitRegion,
+                prefetchable: PciBarPrefetchable::NotPrefetchable,
+                addr: 0x1234_5000,
+                size: 0x10,
+            })
+            .unwrap();
+
+        // Writing the second byte of BAR0 must keep the other three bytes.
+        config.write_config(0x11, &[0x60]);
+        assert_eq!(config.read_u32(0x10), (true, 0x1234_6000));
+    }
+
+    #[test]
+    fn test_partial_writes_replace_the_addressed_bytes() {
+        // Each width/offset writes over a fresh BAR0 of 0x1234_5000 so a previous
+        // reprogram cannot mask a wrong mask: only the addressed bytes may change.
+        for (offset, width, value, expected, label) in [
+            (0x11usize, 1usize, 0x60u32, 0x1234_6000u32, "bar0 byte 1"),
+            (0x12, 1, 0x60, 0x1260_5000, "bar0 byte 2"),
+            (0x13, 1, 0x60, 0x6034_5000, "bar0 byte 3"),
+            (0x10, 2, 0x7000, 0x1234_7000, "bar0 word 0"),
+            (0x12, 2, 0x6000, 0x6000_5000, "bar0 word 1"),
+        ] {
+            let bus = Arc::new(PciBus::new(0));
+            let mut config = create_new_config(&bus);
+            config
+                .add_device_bar(&PciBarConfiguration {
+                    bar_idx: 0,
+                    bar_type: PciBarRegionType::Memory32BitRegion,
+                    prefetchable: PciBarPrefetchable::NotPrefetchable,
+                    addr: 0x1234_5000,
+                    size: 0x10,
+                })
+                .unwrap();
+
+            if width == 1 {
+                assert!(config.write_u8(offset, value as u8));
+            } else {
+                assert!(config.write_u16(offset, value as u16));
+            }
+            assert_eq!(
+                config.read_u32(0x10),
+                (true, expected),
+                "{label} at {offset:#x}"
+            );
+        }
     }
 
     #[test]
