@@ -213,12 +213,18 @@ pub struct DirectVolRemoveArgs {
 #[derive(Debug, Args)]
 pub struct DirectVolStatsArgs {
     pub volume_path: String,
+    /// Sandbox ID or unique prefix; overrides discovery from the volume directory.
+    #[arg(long)]
+    pub sandbox_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct DirectVolResizeArgs {
     pub volume_path: String,
     pub resize_size: u64,
+    /// Sandbox ID or unique prefix; overrides discovery from the volume directory.
+    #[arg(long)]
+    pub sandbox_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
