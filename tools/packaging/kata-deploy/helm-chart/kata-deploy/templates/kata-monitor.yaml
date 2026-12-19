@@ -18,9 +18,14 @@ spec:
         app.kubernetes.io/name: kata-monitor
         app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/scheme: {{ if .Values.monitor.tls.secretName }}"https"{{ else }}"http"{{ end }}
-        prometheus.io/port: {{ .Values.monitor.port | quote }}
+{{- $annotations := dict
+      "prometheus.io/scrape" "true"
+      "prometheus.io/scheme" (ternary "https" "http" (not (empty .Values.monitor.tls.secretName)))
+      "prometheus.io/port" (.Values.monitor.port | toString) }}
+{{- range $key, $value := .Values.monitor.podAnnotations }}
+{{- $_ := set $annotations $key (toString $value) }}
+{{- end }}
+{{- toYaml $annotations | nindent 8 }}
     spec:
 {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
