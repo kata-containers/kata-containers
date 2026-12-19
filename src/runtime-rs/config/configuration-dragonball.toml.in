@@ -411,6 +411,10 @@ memcg_eviction_psi_percent_limit = 1
 # Default to 3
 memcg_eviction_run_aging_count_min = 3
 
+# Control the number of pages requested by one eviction command.
+# Default to 4096
+memcg_eviction_batch_pages = 4096
+
 # Control the mem-agent compact function disable or enable
 # Default to false
 compact_disable = false
