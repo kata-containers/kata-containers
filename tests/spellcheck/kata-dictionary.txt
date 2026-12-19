@@ -79,6 +79,7 @@ nvlib
 pgpu
 PPCIE
 Quadro
+qcow
 RCAR
 NVLSM
 fabricmanager
