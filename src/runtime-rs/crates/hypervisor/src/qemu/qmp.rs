@@ -1793,7 +1793,7 @@ impl Qmp {
                 };
                 vfio_args.insert("addr".to_owned(), "0x0".into());
                 vfio_args.insert("host".to_owned(), bdf.into());
-                vfio_args.insert("multifunction".to_owned(), "off".into());
+                vfio_args.insert("multifunction".to_owned(), false.into());
                 let device_add = qmp::device_add {
                     driver: driver.to_string(),
                     bus: Some(bus.to_string()),
