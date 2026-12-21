@@ -17,7 +17,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/build-kata-static-tarball-amd64.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-amd64.yaml
     with:
       commit-hash: ${{ github.sha }}
       push-to-registry: yes
@@ -32,7 +32,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/build-kata-static-tarball-arm64.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-arm64.yaml
     with:
       commit-hash: ${{ github.sha }}
       push-to-registry: yes
@@ -47,7 +47,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/build-kata-static-tarball-s390x.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-s390x.yaml
     with:
       commit-hash: ${{ github.sha }}
       push-to-registry: yes
@@ -59,7 +59,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/build-kata-static-tarball-ppc64le.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-ppc64le.yaml
     with:
       commit-hash: ${{ github.sha }}
       push-to-registry: yes
@@ -72,7 +72,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -90,7 +90,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -108,7 +108,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -126,7 +126,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -144,7 +144,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -162,7 +162,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -180,7 +180,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io
@@ -198,7 +198,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       commit-hash: ${{ github.sha }}
       registry: quay.io

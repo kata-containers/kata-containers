@@ -13,6 +13,6 @@ permissions: {}
 
 jobs:
   build-checks:
-    uses: ./.github/workflows/build-checks.yaml
+    uses: $/.github/workflows/build-checks.yaml
     with:
       instance: "ubuntu-24.04-ppc64le"

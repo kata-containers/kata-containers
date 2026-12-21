@@ -56,7 +56,7 @@ jobs:
     if: ${{ inputs.skip-test != 'yes' }}
     permissions:
       contents: read
-    uses: ./.github/workflows/run-substrate-tests.yaml
+    uses: $/.github/workflows/run-substrate-tests.yaml
     with:
       commit-hash: ${{ inputs.commit-hash }}
       target-branch: ${{ inputs.target-branch }}
@@ -68,7 +68,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/build-kata-static-tarball-amd64.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-amd64.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -81,7 +81,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -99,7 +99,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -119,7 +119,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/build-kata-static-tarball-arm64.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-arm64.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -132,7 +132,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -150,7 +150,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -170,7 +170,7 @@ jobs:
       packages: write # needed to push build artifacts to ghcr.io
       id-token: write # needed to sign images and generate attestations
       attestations: write # needed to generate artifact attestations
-    uses: ./.github/workflows/build-kata-static-tarball-s390x.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-s390x.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -182,7 +182,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/build-kata-static-tarball-ppc64le.yaml
+    uses: $/.github/workflows/build-kata-static-tarball-ppc64le.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -195,7 +195,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -213,7 +213,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -232,7 +232,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -250,7 +250,7 @@ jobs:
     permissions:
       contents: read
       packages: write # needed to push build artifacts to ghcr.io
-    uses: ./.github/workflows/publish-kata-images.yaml
+    uses: $/.github/workflows/publish-kata-images.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -311,7 +311,7 @@ jobs:
   run-kata-monitor-tests:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: [build-kata-static-tarball-amd64, publish-kata-monitor-image-amd64]
-    uses: ./.github/workflows/run-kata-monitor-tests.yaml
+    uses: $/.github/workflows/run-kata-monitor-tests.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -321,7 +321,7 @@ jobs:
   run-kata-monitor-k8s-tests:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: [publish-kata-deploy-image-amd64, publish-kata-monitor-image-amd64]
-    uses: ./.github/workflows/run-kata-monitor-k8s-tests.yaml
+    uses: $/.github/workflows/run-kata-monitor-k8s-tests.yaml
     with:
       registry: ghcr.io
       repo: ${{ github.repository_owner }}/kata-deploy-ci
@@ -335,7 +335,7 @@ jobs:
   run-k8s-tests-on-aks:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: publish-kata-deploy-image-amd64
-    uses: ./.github/workflows/run-k8s-tests-on-aks.yaml
+    uses: $/.github/workflows/run-k8s-tests-on-aks.yaml
 
     permissions:
       contents: read
@@ -358,7 +358,7 @@ jobs:
     needs: publish-kata-deploy-image-amd64
     permissions:
       contents: read
-    uses: ./.github/workflows/run-k8s-tests-on-free-runner.yaml
+    uses: $/.github/workflows/run-k8s-tests-on-free-runner.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -373,7 +373,7 @@ jobs:
     needs: publish-kata-deploy-image-amd64
     permissions:
       contents: read
-    uses: ./.github/workflows/run-k8s-tests-crio.yaml
+    uses: $/.github/workflows/run-k8s-tests-crio.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -388,7 +388,7 @@ jobs:
     needs:
       - publish-kata-deploy-image-arm64
       - build-and-publish-tee-confidential-unencrypted-image
-    uses: ./.github/workflows/run-kata-coco-tests-arm64-k8s.yaml
+    uses: $/.github/workflows/run-kata-coco-tests-arm64-k8s.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -403,7 +403,7 @@ jobs:
   run-k8s-tests-on-nvidia-gpu:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: publish-kata-deploy-image-amd64
-    uses: ./.github/workflows/run-k8s-tests-on-nvidia-gpu.yaml
+    uses: $/.github/workflows/run-k8s-tests-on-nvidia-gpu.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -439,7 +439,7 @@ jobs:
     needs: publish-kata-deploy-image-arm64
     permissions:
       contents: read
-    uses: ./.github/workflows/run-k8s-tests-on-nvidia-cpu-arm64.yaml
+    uses: $/.github/workflows/run-k8s-tests-on-nvidia-cpu-arm64.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       registry: ghcr.io
@@ -455,7 +455,7 @@ jobs:
     needs:
      - publish-kata-deploy-image-amd64
      - build-and-publish-tee-confidential-unencrypted-image
-    uses: ./.github/workflows/run-kata-coco-tests.yaml
+    uses: $/.github/workflows/run-kata-coco-tests.yaml
     permissions:
       contents: read
       id-token: write # Used for OIDC access to log into Azure
@@ -478,7 +478,7 @@ jobs:
   run-k8s-tests-on-zvsi:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: [publish-kata-deploy-image-s390x, build-and-publish-tee-confidential-unencrypted-image]
-    uses: ./.github/workflows/run-k8s-tests-on-zvsi.yaml
+    uses: $/.github/workflows/run-k8s-tests-on-zvsi.yaml
     with:
       registry: ghcr.io
       repo: ${{ github.repository_owner }}/kata-deploy-ci
@@ -493,7 +493,7 @@ jobs:
   run-k8s-tests-on-ppc64le:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: publish-kata-deploy-image-ppc64le
-    uses: ./.github/workflows/run-k8s-tests-on-ppc64le.yaml
+    uses: $/.github/workflows/run-k8s-tests-on-ppc64le.yaml
     with:
       registry: ghcr.io
       repo: ${{ github.repository_owner }}/kata-deploy-ci
@@ -505,7 +505,7 @@ jobs:
   run-kata-deploy-tests:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: [publish-kata-deploy-image-amd64]
-    uses: ./.github/workflows/run-kata-deploy-tests.yaml
+    uses: $/.github/workflows/run-kata-deploy-tests.yaml
     with:
       registry: ghcr.io
       repo: ${{ github.repository_owner }}/kata-deploy-ci
@@ -517,7 +517,7 @@ jobs:
   run-basic-amd64-tests:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: build-kata-static-tarball-amd64
-    uses: ./.github/workflows/basic-ci-amd64.yaml
+    uses: $/.github/workflows/basic-ci-amd64.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -526,7 +526,7 @@ jobs:
   run-basic-s390x-tests:
     if: ${{ inputs.skip-test != 'yes' }}
     needs: build-kata-static-tarball-s390x
-    uses: ./.github/workflows/basic-ci-s390x.yaml
+    uses: $/.github/workflows/basic-ci-s390x.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -553,7 +553,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-cri-amd64-${{ toJSON(matrix) }}
       cancel-in-progress: true
-    uses: ./.github/workflows/run-cri-containerd-tests.yaml
+    uses: $/.github/workflows/run-cri-containerd-tests.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -576,7 +576,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-${{ toJSON(matrix) }}
       cancel-in-progress: true
-    uses: ./.github/workflows/run-cri-containerd-tests.yaml
+    uses: $/.github/workflows/run-cri-containerd-tests.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
@@ -599,7 +599,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-cri-ppc64le-${{ toJSON(matrix) }}
       cancel-in-progress: true
-    uses: ./.github/workflows/run-cri-containerd-tests.yaml
+    uses: $/.github/workflows/run-cri-containerd-tests.yaml
     with:
       tarball-suffix: -${{ inputs.tag }}
       commit-hash: ${{ inputs.commit-hash }}
