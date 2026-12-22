@@ -15,6 +15,7 @@ use tracing::instrument;
 
 // Size of I/O read buffer
 const BUF_SIZE: usize = 8192;
+const LOG_ACCEPT_RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_millis(100);
 
 // Interruptable I/O copy using readers and writers
 // (an interruptable version of "io::copy()").
@@ -91,7 +92,20 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut pending = Vec::new();
-    let mut incoming = incoming.fuse();
+    // Back off only the listener. An active stream can still forward logs.
+    let incoming = incoming
+        .filter_map(|accepted| async move {
+            match accepted {
+                Ok(stream) => Some(stream),
+                Err(err) => {
+                    eprintln!("WARN: agent log vsock accept failed: {err}");
+                    tokio::time::sleep(LOG_ACCEPT_RETRY_DELAY).await;
+                    None
+                }
+            }
+        })
+        .fuse();
+    tokio::pin!(incoming);
 
     loop {
         let accepted = tokio::select! {
@@ -102,7 +116,7 @@ where
             accepted = incoming.next() => accepted,
         };
 
-        let mut stream = accepted.ok_or_else(|| anyhow!("guest log vsock listener ended"))??;
+        let mut stream = accepted.ok_or_else(|| anyhow!("guest log vsock listener ended"))?;
 
         match forward_log_records(reader, &mut stream, &mut incoming, &mut shutdown, &mut pending).await {
             Ok(()) => return Ok(()),
@@ -121,7 +135,7 @@ where
 async fn forward_log_records<R, W>(
     reader: &mut R,
     writer: &mut W,
-    incoming: &mut (impl futures::Stream<Item = io::Result<W>> + Unpin),
+    incoming: &mut (impl futures::Stream<Item = W> + Unpin),
     shutdown: &mut Receiver<bool>,
     pending: &mut Vec<u8>,
 ) -> io::Result<()>
@@ -146,7 +160,7 @@ where
                         Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(err) => return Err(err),
                     },
-                    Some(stream) = incoming.next() => *writer = stream?,
+                    Some(stream) = incoming.next() => *writer = stream,
                 }
             }
         }
@@ -547,6 +561,22 @@ mod tests {
         let mut received = Vec::new();
         receiver.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, "é\nnext\n".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn forward_vsock_logs_retries_after_accept_error() {
+        let mut data = Vec::new();
+        let err = io::Error::from_raw_os_error(libc::EMFILE);
+        let mut reader = b"record\n".as_slice();
+        let (_shutdown, rx) = channel(false);
+        forward_vsock_logs(
+            &mut reader,
+            &mut futures::stream::iter([Err(err), Ok(&mut data)]),
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data, b"record\n");
     }
 
     #[tokio::test]
