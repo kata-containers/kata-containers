@@ -59,6 +59,13 @@ fn parse_vsock_address(addr: &str) -> Result<(u32, u32)> {
     Ok((cid, port))
 }
 
+pub(crate) fn is_host_vsock_peer(peer: &tokio_vsock::SockAddr) -> bool {
+    matches!(
+        peer,
+        tokio_vsock::SockAddr::Vsock(addr) if addr.cid() == libc::VMADDR_CID_HOST
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +91,16 @@ mod tests {
                 assert!(parse_vsock_address(input).is_err());
             }
         }
+    }
+
+    #[test]
+    fn guest_log_peer_must_be_host() {
+        let host =
+            tokio_vsock::SockAddr::Vsock(tokio_vsock::VsockAddr::new(libc::VMADDR_CID_HOST, 1));
+        let local =
+            tokio_vsock::SockAddr::Vsock(tokio_vsock::VsockAddr::new(libc::VMADDR_CID_LOCAL, 1));
+
+        assert!(is_host_vsock_peer(&host));
+        assert!(!is_host_vsock_peer(&local));
     }
 }

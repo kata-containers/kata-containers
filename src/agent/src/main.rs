@@ -70,7 +70,7 @@ use signal::setup_signal_handler;
 use slog::{debug, error, info, o, warn, Logger};
 use uevent::watch_uevents;
 
-use futures::future::join_all;
+use futures::{future::join_all, StreamExt};
 use rustjail::pipestream::PipeStream;
 use tokio::{
     io::{AsyncWrite, BufReader},
@@ -179,7 +179,20 @@ async fn create_logger_task(rfd: RawFd, vsock_port: u32, shutdown: Receiver<bool
         socket::bind(listenfd.as_raw_fd(), &addr)?;
         socket::listen(&listenfd, nix::sys::socket::Backlog::new(1).unwrap())?;
 
-        let mut incoming = util::get_vsock_incoming(listenfd.into_raw_fd());
+        let incoming = util::get_vsock_incoming(listenfd.into_raw_fd());
+        let mut incoming = incoming.filter_map(|result| {
+            futures::future::ready(match result {
+                Ok(stream) => match stream.peer_addr() {
+                    Ok(peer) if is_host_vsock_peer(&peer) => Some(Ok(stream)),
+                    Ok(peer) => {
+                        eprintln!("WARN: dropping unauthorized guest log connection from {peer:?}");
+                        None
+                    }
+                    Err(err) => Some(Err(err)),
+                },
+                Err(err) => Some(Err(err)),
+            })
+        });
         return util::forward_vsock_logs(&mut reader, &mut incoming, shutdown).await;
     }
 
@@ -893,6 +906,7 @@ fn reset_sigpipe() {
 }
 
 use crate::config::AgentConfig;
+use crate::vsock::is_host_vsock_peer;
 use std::os::unix::io::RawFd;
 
 #[cfg(feature = "agent-policy")]
