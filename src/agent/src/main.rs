@@ -73,7 +73,7 @@ use uevent::watch_uevents;
 use futures::future::join_all;
 use rustjail::pipestream::PipeStream;
 use tokio::{
-    io::AsyncWrite,
+    io::{AsyncWrite, BufReader},
     sync::{
         watch::{channel, Receiver},
         Mutex,
@@ -163,8 +163,9 @@ fn announce(logger: &Logger, config: &AgentConfig) {
 // Create a thread to handle reading from the logger pipe. The thread will
 // output to the vsock port specified, or stdout.
 async fn create_logger_task(rfd: RawFd, vsock_port: u32, shutdown: Receiver<bool>) -> Result<()> {
-    let mut reader = PipeStream::from_fd(rfd);
-    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = if vsock_port > 0 {
+    let reader = PipeStream::from_fd(rfd);
+    if vsock_port > 0 {
+        let mut reader = BufReader::new(reader);
         let listenfd = socket::socket(
             AddressFamily::Vsock,
             SockType::Stream,
@@ -176,11 +177,12 @@ async fn create_logger_task(rfd: RawFd, vsock_port: u32, shutdown: Receiver<bool
         socket::bind(listenfd.as_raw_fd(), &addr)?;
         socket::listen(&listenfd, nix::sys::socket::Backlog::new(1).unwrap())?;
 
-        Box::new(util::get_vsock_stream(listenfd.into_raw_fd()).await?)
-    } else {
-        Box::new(tokio::io::stdout())
-    };
+        let mut incoming = util::get_vsock_incoming(listenfd.into_raw_fd());
+        return util::forward_vsock_logs(&mut reader, &mut incoming, shutdown).await;
+    }
 
+    let mut reader = reader;
+    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(tokio::io::stdout());
     let _ = util::interruptable_io_copier(&mut reader, &mut writer, shutdown).await;
 
     Ok(())
@@ -244,6 +246,14 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
     let (logger, logger_async_guard) =
         logging::create_logger(NAME, "agent", config.log_level, writer);
 
+    // Wake the vsock logger before waiting for its pipe writer to stop. Keep
+    // the existing shutdown order for the stdout logger.
+    let log_shutdown = (log_vport > 0).then(|| {
+        scopeguard::guard(shutdown_tx.clone(), |shutdown| {
+            let _ = shutdown.send(true);
+        })
+    });
+
     announce(&logger, config);
 
     // This variable is required as it enables the global (and crucially static) logger,
@@ -287,6 +297,7 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         slog_scope::set_global_logger(slog::Logger::root(slog::Discard, o!()));
     global_logger_guard2.cancel_reset();
 
+    drop(log_shutdown);
     drop(logger_async_guard);
 
     drop(ttrpc_log_guard);
