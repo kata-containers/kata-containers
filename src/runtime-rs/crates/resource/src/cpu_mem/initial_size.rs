@@ -511,7 +511,7 @@ mod tests {
             ),
             (
                 cri_containerd::SANDBOX_CPU_QUOTA_KEY.to_string(),
-                "25700000".to_string(),
+                "25500000".to_string(),
             ),
             (
                 cri_containerd::SANDBOX_MEM_KEY.to_string(),
@@ -529,7 +529,7 @@ mod tests {
         let err = mgr.setup_config(&mut config).unwrap_err();
         let message = format!("{err:#}");
         assert!(
-            message.contains("dragonball hypervisor can not support 257 vCPUs"),
+            message.contains("dragonball hypervisor can not support 255 vCPUs"),
             "unexpected error: {}",
             message
         );
