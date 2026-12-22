@@ -976,22 +976,18 @@ impl Vm {
         )
         .map_err(StartMicroVmError::Vcpu)?;
 
-        // Device attachment order determines guest-visible MMIO and IRQ
-        // assignments. Load the saved block attachment phases before device
-        // creation instead of inferring them from root/read-only properties.
+        let state = crate::snapshot::MicrovmState::load_from_file(state_path)
+            .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
+
+        // Restore the attachment order before assigning guest-visible MMIO addresses and IRQs.
         #[cfg(feature = "virtio-blk")]
-        let snapshot = {
-            use crate::snapshot::MicrovmState;
-            let snapshot = MicrovmState::load_from_file(state_path)
+        if let Some(block_state) = &state.device_states.block {
+            self.device_manager
+                .block_manager
+                .prepare_restore_layout(block_state)
                 .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
-            if let Some(block_state) = &snapshot.device_states.block {
-                self.device_manager
-                    .block_manager
-                    .prepare_restore_layout(block_state)
-                    .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
-            }
-            snapshot
-        };
+        }
+
         // Recreate host-side devices and fresh vCPU objects without loading a
         // kernel or constructing throwaway cold-boot register state. Guest
         // memory and every vCPU register are replaced by the snapshot below.
@@ -1001,11 +997,8 @@ impl Vm {
         self.init_upcall()?;
 
         info!(self.logger, "VM: restoring snapshot state");
-        #[cfg(feature = "virtio-blk")]
-        let result = self.restore_microvm_from_state(&snapshot, mem_path, reset_vsock_pending);
-        #[cfg(not(feature = "virtio-blk"))]
-        let result = self.restore_microvm(state_path, mem_path, reset_vsock_pending);
-        result.map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
+        self.restore_microvm_from_state(&state, mem_path, reset_vsock_pending)
+            .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
 
         info!(self.logger, "VM: register events");
         self.register_events(event_mgr)?;
