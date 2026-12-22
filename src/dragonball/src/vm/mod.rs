@@ -953,7 +953,8 @@ impl Vm {
 
         self.init_dmesg_logger();
 
-        let state = crate::snapshot::MicrovmState::load_from_file(state_path)
+        let state = self
+            .load_snapshot_for_restore(state_path)
             .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
 
         // Use expect() to crash if the other thread poisoned this lock.
@@ -1302,6 +1303,15 @@ impl Vm {
         Ok(())
     }
 
+    fn load_snapshot_for_restore(
+        &self,
+        state_path: &std::path::Path,
+    ) -> std::result::Result<crate::snapshot::MicrovmState, crate::snapshot::SnapshotError> {
+        let state = crate::snapshot::MicrovmState::load_from_file(state_path)?;
+        state.validate_for_restore(self.vm_config.vcpu_count)?;
+        Ok(state)
+    }
+
     /// Restore the runtime state of a freshly built microVM from a snapshot.
     ///
     /// Expected calling sequence (mirroring the normal boot flow, driven by
@@ -1319,7 +1329,7 @@ impl Vm {
         mem_path: &std::path::Path,
         reset_vsock_pending: bool,
     ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
-        let state = crate::snapshot::MicrovmState::load_from_file(state_path)?;
+        let state = self.load_snapshot_for_restore(state_path)?;
         self.restore_microvm_from_state(&state, mem_path, reset_vsock_pending)
     }
 
@@ -1330,8 +1340,6 @@ impl Vm {
         #[allow(unused_variables)] reset_vsock_pending: bool,
     ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
         use dbs_snapshot::Persist;
-
-        state.validate_for_restore(self.vm_config.vcpu_count)?;
 
         // Restore the VM-scoped KVM state first: interrupt delivery for
         // everything below depends on the IOAPIC/PIC redirection tables the
