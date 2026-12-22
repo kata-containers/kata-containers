@@ -167,6 +167,14 @@ Dragonball is a Rust-based VMM integrated directly into the Kata Containers Rust
 - Async I/O via Tokio
 - Single binary deployment
 - Optimized startup latency
+- Cold-plug `virtio-pmem` devices for VM rootfs images and file-backed direct volumes
+
+`virtio-pmem` mappings are accessible to guest CPUs through KVM, but excluded
+from the memory view used by other devices. DMA buffers and virtqueue rings
+must reside in ordinary guest RAM rather than PMEM. PMEM devices do not support
+hotplug, unplug, or VM snapshots. File subranges must start on a backing-page
+boundary and end on one unless they reach EOF; hugetlbfs ranges require aligned
+ends even at EOF.
 
 **Use Cases:**
 
