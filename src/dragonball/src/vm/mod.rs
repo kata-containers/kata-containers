@@ -953,6 +953,9 @@ impl Vm {
 
         self.init_dmesg_logger();
 
+        let state = crate::snapshot::MicrovmState::load_from_file(state_path)
+            .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
+
         // Use expect() to crash if the other thread poisoned this lock.
         self.shared_info
             .write()
@@ -975,9 +978,6 @@ impl Vm {
                 .unwrap_or_default(),
         )
         .map_err(StartMicroVmError::Vcpu)?;
-
-        let state = crate::snapshot::MicrovmState::load_from_file(state_path)
-            .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
 
         // Restore the attachment order before assigning guest-visible MMIO addresses and IRQs.
         #[cfg(feature = "virtio-blk")]
