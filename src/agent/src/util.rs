@@ -96,6 +96,7 @@ where
     loop {
         let accepted = tokio::select! {
             _ = shutdown.changed() => {
+                drain_log_pipe(reader, &mut pending).await?;
                 return Ok(());
             }
             accepted = incoming.next() => accepted,
@@ -137,7 +138,7 @@ where
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => {
-                        return Ok(());
+                        return drain_log_pipe(reader, pending).await;
                     }
                     result = reader.read_until(b'\n', pending) => match result {
                         Ok(0) if pending.is_empty() => return Ok(()),
@@ -152,7 +153,7 @@ where
 
         tokio::select! {
             _ = shutdown.changed() => {
-                return Ok(());
+                return drain_log_pipe(reader, pending).await;
             }
             result = writer.write_all(pending.as_slice()) => match result {
                 Ok(()) if pending.capacity() > BUF_SIZE => *pending = Vec::new(),
@@ -160,6 +161,29 @@ where
                 Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
+        }
+    }
+}
+
+/// Discard queued logs while allowing the logger pipe writer to close.
+async fn drain_log_pipe<R>(reader: &mut R, pending: &mut Vec<u8>) -> io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+    if !pending.is_empty() {
+        eprintln!(
+            "WARN: discarding {} pending guest log bytes during shutdown",
+            pending.len()
+        );
+        pending.clear();
+    }
+
+    let mut sink = tokio::io::sink();
+    loop {
+        match tokio::io::copy(reader, &mut sink).await {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
 }
@@ -523,5 +547,31 @@ mod tests {
         let mut received = Vec::new();
         receiver.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, "é\nnext\n".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn drain_log_pipe_unblocks_a_full_writer() {
+        let (mut reader, mut writer) = tokio::io::duplex(1);
+        writer.write_all(b"x").await.unwrap();
+
+        let drain = tokio::spawn(async move {
+            let mut pending = b"pending".to_vec();
+            drain_log_pipe(&mut reader, &mut pending).await.unwrap();
+            pending
+        });
+        let write = tokio::spawn(async move {
+            writer.write_all(b"tail").await.unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .unwrap()
+            .unwrap();
+        let pending = tokio::time::timeout(Duration::from_secs(1), drain)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(pending.is_empty());
     }
 }

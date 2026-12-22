@@ -84,6 +84,8 @@ use tokio::{
 mod rpc;
 mod tracer;
 
+const LOG_SHUTDOWN_FLUSH_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
+
 #[cfg(feature = "agent-policy")]
 mod policy;
 
@@ -238,7 +240,12 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         shutdown_rx.clone(),
     ));
 
-    tasks.push(log_handle);
+    let mut log_handle = if log_vport > 0 {
+        Some(log_handle)
+    } else {
+        tasks.push(log_handle);
+        None
+    };
 
     let writer = unsafe { File::from_raw_fd(wfd.into_raw_fd()) };
 
@@ -297,8 +304,44 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         slog_scope::set_global_logger(slog::Logger::root(slog::Discard, o!()));
     global_logger_guard2.cancel_reset();
 
-    drop(log_shutdown);
-    drop(logger_async_guard);
+    let mut log_shutdown = log_shutdown;
+    let logger_error = if log_vport > 0 {
+        let mut flush_task = tokio::task::spawn_blocking(move || drop(logger_async_guard));
+        let flush_result =
+            match tokio::time::timeout(LOG_SHUTDOWN_FLUSH_TIMEOUT, &mut flush_task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    drop(log_shutdown.take());
+                    flush_task.await
+                }
+            };
+
+        let log_handle = log_handle.as_mut().expect("missing vsock logger task");
+        let log_result = if log_shutdown.is_some() {
+            match tokio::time::timeout(LOG_SHUTDOWN_FLUSH_TIMEOUT, &mut *log_handle).await {
+                Ok(result) => result,
+                Err(_) => {
+                    drop(log_shutdown.take());
+                    log_handle.await
+                }
+            }
+        } else {
+            log_handle.await
+        };
+
+        match (flush_result, log_result) {
+            (Err(err), _) => Some(anyhow!("logger flush task failed: {err}")),
+            (_, Err(err)) => Some(anyhow!("logger forwarding task failed: {err}")),
+            (_, Ok(Err(err))) => Some(err),
+            _ => None,
+        }
+    } else {
+        drop(logger_async_guard);
+        None
+    };
+
+    // Wake a vsock logger that may still be waiting for another client.
+    drop(log_shutdown.take());
 
     drop(ttrpc_log_guard);
 
@@ -328,7 +371,9 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         }
     }
 
-    if wait_errors.is_empty() {
+    if let Some(err) = logger_error {
+        Err(err.into())
+    } else if wait_errors.is_empty() {
         Ok(())
     } else {
         Err(anyhow!("wait all tasks failed: {:#?}", wait_errors).into())
