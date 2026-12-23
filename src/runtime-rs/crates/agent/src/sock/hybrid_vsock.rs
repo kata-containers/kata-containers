@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use std::time::Duration;
 use tokio::{
@@ -109,12 +109,15 @@ impl HybridVsock {
                 })?;
 
             match tokio::time::timeout(remaining, handshake(stream, self.port)).await {
-                Ok(Ok((stream, _))) => {
+                Ok(Ok((stream, local_port))) => {
                     info!(
                         sl!(),
                         "hybrid vsock: connected to {:?} after {} UDS attempt(s)", self, attempts
                     );
-                    return Ok(Stream::Unix(stream));
+                    return Ok(Stream::Unix {
+                        stream,
+                        hvsock_local_port: Some(local_port),
+                    });
                 }
                 Ok(Err(err)) if err.is_replayable(handshake_replay) => {
                     let err = anyhow!("peer closed before hybrid-vsock handshake response");
@@ -169,6 +172,33 @@ impl Sock for HybridVsock {
         )
         .await
     }
+
+    async fn wait_guest_rst(
+        &self,
+        local_port: u32,
+        peer_port: u32,
+        deadline: Instant,
+    ) -> Result<()> {
+        loop {
+            let status = tokio::time::timeout_at(
+                deadline,
+                query_guest_rst(&self.uds, local_port, peer_port),
+            )
+            .await
+            .context("guest RST acknowledgement deadline expired")??;
+
+            match status {
+                GuestRstStatus::Acknowledged => return Ok(()),
+                GuestRstStatus::Busy => {
+                    tokio::time::sleep_until(std::cmp::min(
+                        deadline,
+                        Instant::now() + Duration::from_millis(25),
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
 }
 
 async fn handshake(
@@ -209,11 +239,45 @@ fn parse_local_port(response: &str) -> Result<u32> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GuestRstStatus {
+    Acknowledged,
+    Busy,
+}
+
+async fn query_guest_rst(uds: &str, local_port: u32, peer_port: u32) -> Result<GuestRstStatus> {
+    let mut stream = UnixStream::connect(uds)
+        .await
+        .context("connect hvsock guest-RST query")?;
+    stream
+        .write_all(format!("query-rst {local_port} {peer_port}\n").as_bytes())
+        .await
+        .context("write hvsock guest-RST query")?;
+
+    let mut response = String::new();
+    let bytes = BufReader::new(&mut stream)
+        .read_line(&mut response)
+        .await
+        .context("read hvsock guest-RST query response")?;
+    if bytes == 0 {
+        return Err(anyhow!("hvsock guest-RST query closed without a response"));
+    }
+
+    match response.as_str() {
+        "OK\n" => Ok(GuestRstStatus::Acknowledged),
+        "BUSY\n" => Ok(GuestRstStatus::Busy),
+        _ => Err(anyhow!(
+            "malformed hvsock guest-RST query response: {:?}",
+            response
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
@@ -298,6 +362,70 @@ mod tests {
         let (_, local_port) = handshake(stream, 1024).await.unwrap();
         assert_eq!(local_port, 12345);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guest_rst_query_reuses_exact_tuple_until_deadline() {
+        let path = socket_path("guest-rst-query-deadline");
+        let listener = UnixListener::bind(&path).unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server_commands = commands.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut command = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut command)
+                    .await
+                    .unwrap();
+                server_commands.lock().unwrap().push(command);
+                stream.write_all(b"BUSY\n").await.unwrap();
+            }
+        });
+
+        let sock = HybridVsock::new(path.to_str().unwrap(), 1024);
+        assert!(sock
+            .wait_guest_rst(42, 1024, Instant::now() + Duration::from_millis(300))
+            .await
+            .is_err());
+        server.abort();
+        let commands = commands.lock().unwrap();
+        assert!(!commands.is_empty());
+        assert!(commands
+            .iter()
+            .all(|command| command == "query-rst 42 1024\n"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn guest_rst_query_reuses_exact_tuple_until_acknowledged() {
+        let path = socket_path("guest-rst-query-busy-ok");
+        let listener = UnixListener::bind(&path).unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server_commands = commands.clone();
+        let server = tokio::spawn(async move {
+            for response in [b"BUSY\n".as_slice(), b"OK\n".as_slice()] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut command = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut command)
+                    .await
+                    .unwrap();
+                server_commands.lock().unwrap().push(command);
+                stream.write_all(response).await.unwrap();
+            }
+        });
+
+        let sock = HybridVsock::new(path.to_str().unwrap(), 1024);
+        sock.wait_guest_rst(42, 1024, Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            ["query-rst 42 1024\n", "query-rst 42 1024\n"]
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

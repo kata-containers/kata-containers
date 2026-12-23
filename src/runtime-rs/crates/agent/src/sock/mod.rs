@@ -38,7 +38,10 @@ pub enum Stream {
     // hvsock://<path>:<port>. Firecracker/Dragonball implements the virtio-vsock device
     // model, and mediates communication between AF_UNIX sockets (on the host end)
     // and AF_VSOCK sockets (on the guest end).
-    Unix(UnixStream),
+    Unix {
+        stream: UnixStream,
+        hvsock_local_port: Option<u32>,
+    },
     // vsock://<cid>:<port>
     Vsock(UnixStream),
 }
@@ -51,18 +54,31 @@ impl Stream {
     ) -> Poll<std::io::Result<()>> {
         // Safety: `UnixStream::read` correctly handles reads into uninitialized memory
         match self {
-            Stream::Unix(stream) | Stream::Vsock(stream) => Pin::new(stream).poll_read(cx, buf),
+            Stream::Unix { stream, .. } | Stream::Vsock(stream) => {
+                Pin::new(stream).poll_read(cx, buf)
+            }
         }
     }
     pub(crate) fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
         match self {
-            Stream::Unix(stream) | Stream::Vsock(stream) => stream.as_fd().try_clone_to_owned(),
+            Stream::Unix { stream, .. } | Stream::Vsock(stream) => {
+                stream.as_fd().try_clone_to_owned()
+            }
+        }
+    }
+
+    pub(crate) fn hvsock_local_port(&self) -> Option<u32> {
+        match self {
+            Stream::Unix {
+                hvsock_local_port, ..
+            } => *hvsock_local_port,
+            Stream::Vsock(_) => None,
         }
     }
 
     pub(crate) fn into_ttrpc_socket(self) -> TtrpcSocket {
         match self {
-            Stream::Unix(stream) | Stream::Vsock(stream) => TtrpcSocket::from(stream),
+            Stream::Unix { stream, .. } | Stream::Vsock(stream) => TtrpcSocket::from(stream),
         }
     }
 }
@@ -109,7 +125,6 @@ impl ConnectConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HandshakeReplayPolicy {
     PeerClosedBeforeResponse,
-    #[cfg(test)]
     Never,
 }
 
@@ -123,6 +138,15 @@ enum SockType {
 #[async_trait]
 pub trait Sock: Send + Sync + std::fmt::Debug {
     async fn connect(&self, config: &ConnectConfig) -> Result<Stream>;
+
+    async fn wait_guest_rst(
+        &self,
+        _local_port: u32,
+        _peer_port: u32,
+        _deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        Err(anyhow!("guest RST acknowledgement is unsupported"))
+    }
 }
 
 // Supported sock address formats are:

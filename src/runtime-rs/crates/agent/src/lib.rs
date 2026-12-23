@@ -42,11 +42,15 @@ pub const AGENT_KATA: &str = "kata";
 /// Returns true only when the guest agent explicitly rejected an operation
 /// because its preconditions were not met.
 pub fn is_failed_precondition(err: &anyhow::Error) -> bool {
+    has_rpc_code(err, ttrpc::Code::FAILED_PRECONDITION)
+}
+
+fn has_rpc_code(err: &anyhow::Error, code: ttrpc::Code) -> bool {
     err.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<ttrpc::Error>(),
             Some(ttrpc::Error::RpcStatus(status))
-                if status.code() == ttrpc::Code::FAILED_PRECONDITION
+                if status.code() == code
         )
     })
 }

@@ -18,7 +18,10 @@ use std::{
 use anyhow::{Context, Result};
 use kata_types::config::Agent as AgentConfig;
 use nix::sys::socket::{shutdown, Shutdown};
-use protocols::{agent_ttrpc_async as agent_ttrpc, health_ttrpc_async as health_ttrpc};
+use protocols::{
+    agent::{Interfaces, ListInterfacesRequest},
+    agent_ttrpc_async as agent_ttrpc, health_ttrpc_async as health_ttrpc,
+};
 use tokio::sync::{Notify, RwLock};
 use ttrpc::asynchronous::Client;
 
@@ -276,6 +279,78 @@ impl KataAgent {
     }
 }
 
+/// Probe the guest sandbox lock and wait for the temporary hybrid-vsock connection to close before snapshot.
+/// Keep the probe private so background requests remain blocked until reconnect.
+/// The guest policy must allow ListInterfacesRequest for this barrier.
+pub async fn wait_snapshot_ready(address: &str, config: &AgentConfig) -> Result<()> {
+    let connect_config = sock::ConnectConfig::new(
+        config.dial_timeout_ms as u64,
+        config.reconnect_timeout_ms as u64,
+        sock::HandshakeReplayPolicy::Never,
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+    loop {
+        let result = tokio::time::timeout_at(deadline, async {
+            let sock =
+                sock::new(address, config.server_port).context("new snapshot readiness sock")?;
+            let stream = sock
+                .connect(&connect_config)
+                .await
+                .context("connect snapshot readiness client")?;
+
+            let hvsock_local_port = stream.hvsock_local_port();
+            let client_fd = stream
+                .try_clone_fd()
+                .context("duplicate snapshot readiness socket")?;
+            let client = Client::new(stream.into_ttrpc_socket());
+            let agent = agent_ttrpc::AgentServiceClient::new(client.clone());
+
+            let timeout =
+                ttrpc::context::with_timeout(config.request_timeout_ms as i64 * 1_000_000);
+            let probe_result: Result<Interfaces> = agent
+                .list_interfaces(timeout, &ListInterfacesRequest::new())
+                .await
+                .context("probe guest sandbox lock with ListInterfaces");
+
+            if let Err(err) = shutdown(client_fd.as_raw_fd(), Shutdown::Both) {
+                if !matches!(err, nix::errno::Errno::ENOTCONN | nix::errno::Errno::EBADF) {
+                    return Err(err).context("shutdown snapshot readiness client socket");
+                }
+            }
+            probe_result?;
+            Ok::<_, anyhow::Error>((sock, hvsock_local_port))
+        })
+        .await
+        .context("snapshot readiness deadline expired")?;
+
+        match result {
+            Ok((sock, hvsock_local_port)) => {
+                if let Some(local_port) = hvsock_local_port {
+                    sock.wait_guest_rst(local_port, config.server_port, deadline)
+                        .await
+                        .context("wait for snapshot readiness probe guest RST")?;
+                }
+
+                return Ok(());
+            }
+            // Reconnecting cannot change the guest policy.
+            Err(err) if crate::has_rpc_code(&err, ttrpc::Code::PERMISSION_DENIED) => {
+                return Err(err);
+            }
+            Err(err) if tokio::time::Instant::now() < deadline => {
+                debug!(sl!(), "snapshot readiness probe not ready: {err:#}");
+                tokio::time::sleep_until(std::cmp::min(
+                    deadline,
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(25),
+                ))
+                .await;
+            }
+            Err(err) => return Err(err).context("snapshot readiness deadline expired"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -307,6 +382,48 @@ mod tests {
             .await
             .unwrap()
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn readiness_stops_on_policy_denial() {
+        struct DenyProbe(AtomicU64);
+
+        #[async_trait::async_trait]
+        impl agent_ttrpc::AgentService for DenyProbe {
+            async fn list_interfaces(
+                &self,
+                _: &ttrpc::asynchronous::TtrpcContext,
+                _: ListInterfacesRequest,
+            ) -> ttrpc::Result<Interfaces> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                    ttrpc::Code::PERMISSION_DENIED,
+                    "denied",
+                )))
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("kata-probe-{}.sock", std::process::id()));
+        let probe = Arc::new(DenyProbe(AtomicU64::new(0)));
+        let mut server = ttrpc::asynchronous::Server::new()
+            .bind(&format!("unix://{}", path.display()))
+            .unwrap()
+            .register_service(agent_ttrpc::create_agent_service(probe.clone()));
+        server.start().await.unwrap();
+        let config = AgentConfig {
+            dial_timeout_ms: 10,
+            reconnect_timeout_ms: 1000,
+            request_timeout_ms: 1000,
+            ..Default::default()
+        };
+        let result = wait_snapshot_ready(&format!("remote://{}", path.display()), &config).await;
+        server.shutdown().await.unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(crate::has_rpc_code(
+            &result.unwrap_err(),
+            ttrpc::Code::PERMISSION_DENIED
+        ));
+        assert_eq!(probe.0.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
