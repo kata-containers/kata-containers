@@ -25,12 +25,10 @@ use crate::device::block_device_handler::{
 };
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::linux_abi::pcipath_from_dev_tree_path;
-use crate::mount::baremount;
 use crate::rpc::CONTAINER_BASE;
 use crate::sandbox::Sandbox;
-use crate::storage::{StorageContext, StorageHandler};
+use crate::storage::{MountGuard, StorageContext, StorageHandler};
 use anyhow::{anyhow, Context, Result};
-use kata_sys_util::mount::{create_mount_destination, Mounter};
 use kata_types::device::{DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_TYPE};
 #[cfg(feature = "devicemapper")]
 use kata_types::dmverity::{cleanup_dmverity_devices, create_dmverity_device, DmVerityInfo};
@@ -84,7 +82,8 @@ const OPT_DMVERITY_NO_SUPERBLOCK: &str = "X-kata.dmverity.no-superblock=";
 #[derive(Debug)]
 pub struct MultiLayerErofsHandler {}
 
-#[derive(Debug, Clone)]
+/// Owns rollback until the complete group is registered in the sandbox.
+#[derive(Debug)]
 pub struct MultiLayerErofsResult {
     pub mount_point: String,
     pub processed_mount_points: Vec<String>,
@@ -94,6 +93,7 @@ pub struct MultiLayerErofsResult {
     pub temp_mount_points: Vec<String>,
     /// dm-verity device paths that need to be destroyed during cleanup
     pub verity_devices: Vec<String>,
+    pub(super) cleanup: MultiLayerCleanup,
 }
 
 #[derive(Debug)]
@@ -104,7 +104,36 @@ struct MkdirDirective {
 /// Helper struct to track layer mount information including dm-verity devices
 #[derive(Debug)]
 struct LayerMountInfo {
-    verity_device: Option<String>,
+    // Drop the mount before releasing its backing mapper.
+    mount_guard: MountGuard,
+    verity_device: VerityGuard,
+}
+
+type VerityGuard = scopeguard::ScopeGuard<Option<String>, Box<dyn FnOnce(Option<String>) + Send>>;
+
+impl LayerMountInfo {
+    fn commit(self) {
+        scopeguard::ScopeGuard::into_inner(self.mount_guard);
+        scopeguard::ScopeGuard::into_inner(self.verity_device);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MultiLayerCleanup {
+    // Drop the overlay before its backing layers.
+    overlay: Option<MountGuard>,
+    layers: Vec<LayerMountInfo>,
+}
+
+impl MultiLayerCleanup {
+    pub(super) fn commit(self) {
+        if let Some(overlay) = self.overlay {
+            scopeguard::ScopeGuard::into_inner(overlay);
+        }
+        for layer in self.layers {
+            layer.commit();
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -266,8 +295,11 @@ pub async fn handle_multi_layer_erofs_group(
     };
     fs::create_dir_all(&upper_mount).context("failed to create upper mount dir")?;
 
+    let mut cleanup = MultiLayerCleanup::default();
     if let Some(upper) = upper_storage {
-        wait_and_mount_layer(upper, &upper_mount, sandbox, &logger, None).await?;
+        cleanup
+            .layers
+            .push(wait_and_mount_layer(upper, &upper_mount, sandbox, &logger, None).await?);
     } else {
         info!(
             logger,
@@ -355,8 +387,6 @@ pub async fn handle_multi_layer_erofs_group(
     );
 
     let mut results: Vec<(usize, PathBuf, LayerMountInfo)> = Vec::with_capacity(erofs_count);
-    let mut failed_verity_devices: Vec<String> = Vec::new();
-    let mut failed_mount_points: Vec<PathBuf> = Vec::new();
     let mut first_err: Option<anyhow::Error> = None;
 
     for result in futures::future::join_all(futures).await {
@@ -371,33 +401,6 @@ pub async fn handle_multi_layer_erofs_group(
     }
 
     if let Some(e) = first_err {
-        // Collect resources from successfully created layers
-        let mut sort_results: Vec<_> = results;
-        sort_results.sort_by_key(|(index, _, _)| *index);
-        for (_, lower_mount, mount_info) in sort_results {
-            if let Some(verity_dev) = mount_info.verity_device {
-                failed_verity_devices.push(verity_dev);
-            }
-            failed_mount_points.push(lower_mount);
-        }
-
-        // Unmount layers before destroying dm-verity devices.
-        for mp in failed_mount_points.iter().rev() {
-            if let Err(umount_err) = nix::mount::umount(mp) {
-                warn!(
-                    logger,
-                    "failed to unmount layer during concurrent-mount cleanup";
-                    "mount-point" => mp.display(),
-                    "error" => format!("{:#}", umount_err),
-                );
-            }
-        }
-
-        #[cfg(feature = "devicemapper")]
-        if !failed_verity_devices.is_empty() {
-            cleanup_dmverity_devices(&failed_verity_devices, &logger);
-        }
-
         return Err(e.context("failed to mount one or more EROFS layers concurrently"));
     }
 
@@ -407,8 +410,11 @@ pub async fn handle_multi_layer_erofs_group(
 
     for (_, lower_mount, mount_info) in results {
         lower_mounts.push(lower_mount);
-        if let Some(verity_dev) = mount_info.verity_device {
-            verity_devices.push(verity_dev);
+        cleanup.layers.push(mount_info);
+    }
+    for layer in &cleanup.layers {
+        if let Some(verity_dev) = layer.verity_device.as_ref() {
+            verity_devices.push(verity_dev.clone());
         }
     }
 
@@ -458,18 +464,10 @@ pub async fn handle_multi_layer_erofs_group(
         "target" => &target_mount_point,
     );
 
-    create_mount_destination(
-        Path::new(OVERLAY_TYPE),
-        Path::new(&target_mount_point),
-        "",
-        OVERLAY_TYPE,
-    )
-    .context("failed to create overlay mount destination")?;
-
-    let overlay_mount = kata_types::mount::Mount {
+    let overlay_storage = Storage {
         source: OVERLAY_TYPE.to_string(),
-        destination: PathBuf::from(&target_mount_point),
-        fs_type: OVERLAY_TYPE.to_string(),
+        mount_point: target_mount_point.clone(),
+        fstype: OVERLAY_TYPE.to_string(),
         options: vec![
             format!("upperdir={}", upperdir.display()),
             format!("lowerdir={}", lowerdir),
@@ -478,9 +476,8 @@ pub async fn handle_multi_layer_erofs_group(
         ..Default::default()
     };
 
-    overlay_mount
-        .mount(Path::new(&target_mount_point))
-        .context("failed to mount overlay")?;
+    cleanup.overlay =
+        Some(super::mount_storage(&logger, &overlay_storage).context("failed to mount overlay")?);
 
     info!(
         logger,
@@ -516,7 +513,6 @@ pub async fn handle_multi_layer_erofs_group(
         temp_mount_points.push(lm.display().to_string());
     }
     // Track the parent directory last so cleanup removes it only once empty.
-    track_temporary_mount_for_cleanup(sandbox, &temp_base, &logger).await?;
     temp_mount_points.push(temp_base.display().to_string());
 
     Ok(MultiLayerErofsResult {
@@ -524,31 +520,8 @@ pub async fn handle_multi_layer_erofs_group(
         processed_mount_points,
         temp_mount_points,
         verity_devices,
+        cleanup,
     })
-}
-
-async fn track_temporary_mount_for_cleanup(
-    sandbox: &Arc<tokio::sync::Mutex<Sandbox>>,
-    mount_point: &Path,
-    logger: &Logger,
-) -> Result<()> {
-    let mount_point_str = mount_point.display().to_string();
-    let mut sandbox = sandbox.lock().await;
-    if !sandbox.storages.contains_key(&mount_point_str) {
-        sandbox.add_sandbox_storage(&mount_point_str, false).await;
-
-        let device = crate::storage::StorageDeviceGeneric::new(mount_point_str.clone());
-        sandbox
-            .update_sandbox_storage(&mount_point_str, Arc::new(device))
-            .map_err(|_| anyhow!("failed to update sandbox storage for {}", mount_point_str))?;
-
-        info!(
-            logger,
-            "Tracking temporary mount point for cleanup";
-            "mount-point" => &mount_point_str
-        );
-    }
-    Ok(())
 }
 
 fn is_upper_storage(storage: &Storage) -> bool {
@@ -887,54 +860,51 @@ async fn wait_and_mount_layer(
         "dmverity-enabled" => dmverity_enabled,
     );
 
-    create_mount_destination(Path::new(&dev_path), layer_mount, "", &layer.fstype)
-        .context("failed to create layer mount destination")?;
+    let cleanup_logger = logger.clone();
+    let verity_device: VerityGuard = scopeguard::guard(
+        verity_device_path,
+        Box::new(move |path| {
+            #[cfg(feature = "devicemapper")]
+            if let Some(path) = path {
+                // Finish before a retry can reuse the same mapper name.
+                cleanup_dmverity_devices(&[path], &cleanup_logger);
+            }
+            #[cfg(not(feature = "devicemapper"))]
+            let _ = (path, cleanup_logger);
+        }),
+    );
+    mount_layer(layer, layer_mount, logger, &dev_path, verity_device)
+}
 
-    let (flags, options) = if layer.fstype == EROFS_TYPE {
-        info!(
-            logger,
-            "Mounting EROFS layer";
-            "device" => &layer.source,
-            "devname" => &dev_path,
-            "mount-point" => layer_mount.display(),
-        );
-        // EROFS layers must be mounted read-only
-        (nix::mount::MsFlags::MS_RDONLY, "ro".to_string())
+fn mount_layer(
+    layer: &Storage,
+    layer_mount: &Path,
+    logger: &Logger,
+    dev_path: &str,
+    verity_device: VerityGuard,
+) -> Result<LayerMountInfo> {
+    let options = if layer.fstype == EROFS_TYPE {
+        vec!["ro".to_string()]
     } else {
-        // For non-EROFS layers, we can apply any specified mount options.
-        // Filter out X-kata.* custom options before mount
-        let mount_options: Vec<String> = layer
+        layer
             .options
             .iter()
             .filter(|o| !o.starts_with("X-kata."))
             .cloned()
-            .collect();
-        info!(
-            logger,
-            "Mounting rwlayer";
-            "device" => &layer.source,
-            "devname" => &dev_path,
-            "original-options" => layer.options.join(","),
-            "mount-point" => layer_mount.display(),
-        );
-        kata_sys_util::mount::parse_mount_options(&mount_options)?
+            .collect()
     };
-
-    baremount(
-        Path::new(&dev_path),
-        layer_mount,
-        &layer.fstype,
-        flags,
-        options.as_str(),
-        logger,
-    )
-    .context("failed to mount layer")?;
-
-    // After successfully mounting the layer, we track the mount point for cleanup.
-    track_temporary_mount_for_cleanup(sandbox, layer_mount, logger).await?;
+    let storage = Storage {
+        source: dev_path.to_string(),
+        mount_point: layer_mount.display().to_string(),
+        fstype: layer.fstype.clone(),
+        options,
+        ..Default::default()
+    };
+    let mount_guard = super::mount_storage(logger, &storage).context("failed to mount layer")?;
 
     Ok(LayerMountInfo {
-        verity_device: verity_device_path,
+        mount_guard,
+        verity_device,
     })
 }
 
@@ -1046,6 +1016,255 @@ async fn wait_for_partition_device(device_path: &str, logger: &Logger) -> Result
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn test_layer_mapper_cleanup_on_mount_failure() {
+        let logger = Logger::root(slog::Discard, o!());
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("not-a-directory");
+        fs::write(&blocker, "").unwrap();
+        let layer = Storage {
+            fstype: "kata-invalid-filesystem".to_string(),
+            ..Default::default()
+        };
+        for mount_point in [blocker.join("mount"), root.path().join("mount")] {
+            let mapper = root.path().join("mapping");
+            fs::write(&mapper, "").unwrap();
+            let mapper_path = mapper.display().to_string();
+            let cleanup: VerityGuard = scopeguard::guard(
+                Some(mapper_path.clone()),
+                Box::new(|path| fs::remove_file(path.unwrap()).unwrap()),
+            );
+            let error =
+                mount_layer(&layer, &mount_point, &logger, &mapper_path, cleanup).unwrap_err();
+            assert!(
+                error.to_string().contains("failed to mount layer"),
+                "{:#}",
+                error
+            );
+            assert!(!mapper.exists());
+        }
+    }
+
+    #[rstest]
+    #[case::cancel(true, false)]
+    #[case::later_layer_error(false, true)]
+    #[case::overlay_error(false, false)]
+    #[tokio::test]
+    async fn test_multi_layer_group_rollback(#[case] cancel: bool, #[case] layer_error: bool) {
+        test_utils::skip_if_not_root!();
+
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        fs::create_dir_all(MULTI_LAYER_EROFS_BASE).unwrap();
+        let backing = tempfile::Builder::new()
+            .prefix("rollback-")
+            .tempdir_in(MULTI_LAYER_EROFS_BASE)
+            .unwrap();
+        let cid = backing
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bundle = Path::new(CONTAINER_BASE).join(&cid);
+        let lower_mount = backing.path().join("lower-0");
+        scopeguard::defer! {
+            for name in ["lower-0", "lower-1"] {
+                let path = backing.path().join(name);
+                if crate::mount::is_mounted(path.to_str().unwrap()).unwrap() {
+                    nix::mount::umount(&path).unwrap();
+                }
+            }
+            if bundle.exists() {
+                fs::remove_dir_all(&bundle).unwrap();
+            }
+        }
+        let source = backing.path().join("source");
+        fs::write(&source, "").unwrap();
+        let blocker = backing.path().join("not-a-directory");
+        fs::write(&blocker, "").unwrap();
+        let layer = Storage {
+            driver: DRIVER_BLK_MMIO_TYPE.to_string(),
+            source: source.display().to_string(),
+            fstype: "tmpfs".to_string(),
+            mount_point: blocker.join("overlay").display().to_string(),
+            options: vec![OPT_MULTI_LAYER.to_string(), OPT_OVERLAY_LOWER.to_string()],
+            ..Default::default()
+        };
+        let mut storages = vec![layer.clone()];
+        if cancel || layer_error {
+            storages.push(Storage {
+                source: if cancel {
+                    format!("/dev/kata-missing-{}", cid)
+                } else {
+                    layer.source.clone()
+                },
+                fstype: if layer_error {
+                    "kata-invalid-filesystem".to_string()
+                } else {
+                    layer.fstype.clone()
+                },
+                ..layer.clone()
+            });
+        }
+        let cid = Some(cid);
+        for _ in 0..2 {
+            let mut pending = Box::pin(handle_multi_layer_erofs_group(
+                &layer, &storages, &cid, &sandbox, &logger,
+            ));
+            if cancel {
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                assert!(crate::mount::is_mounted(lower_mount.to_str().unwrap()).unwrap());
+                drop(pending);
+            } else {
+                let error = pending.await.unwrap_err();
+                let expected = if layer_error {
+                    "failed to mount one or more EROFS layers concurrently"
+                } else {
+                    "failed to mount overlay"
+                };
+                assert!(error.to_string().contains(expected), "{:#}", error);
+            }
+            assert!(!crate::mount::is_mounted(lower_mount.to_str().unwrap()).unwrap());
+            assert!(sandbox.lock().await.storages.is_empty());
+        }
+    }
+
+    #[rstest]
+    #[case::cancel(false, true)]
+    #[case::cancel_adopted(true, true)]
+    #[case::commit(false, false)]
+    #[tokio::test]
+    async fn test_multi_layer_registration_handoff(#[case] adopted: bool, #[case] cancel: bool) {
+        test_utils::skip_if_not_root!();
+
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        fs::create_dir_all(MULTI_LAYER_EROFS_BASE).unwrap();
+        let backing = tempfile::Builder::new()
+            .prefix("handoff-")
+            .tempdir_in(MULTI_LAYER_EROFS_BASE)
+            .unwrap();
+        let cid = backing
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bundle = Path::new(CONTAINER_BASE).join(&cid);
+        let lower_mount = backing.path().join("lower-0");
+        let overlay = backing.path().join("overlay");
+        scopeguard::defer! {
+            for path in [&overlay, &lower_mount] {
+                if crate::mount::is_mounted(path.to_str().unwrap()).unwrap() {
+                    nix::mount::umount(path).unwrap();
+                }
+            }
+            if bundle.exists() {
+                fs::remove_dir_all(&bundle).unwrap();
+            }
+        }
+        if adopted {
+            fs::create_dir(&lower_mount).unwrap();
+            nix::mount::mount(
+                Some("tmpfs"),
+                &lower_mount,
+                Some("tmpfs"),
+                nix::mount::MsFlags::empty(),
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        let source = backing.path().join("source");
+        fs::write(&source, "").unwrap();
+        let layer = Storage {
+            driver: DRIVER_BLK_MMIO_TYPE.to_string(),
+            source: source.display().to_string(),
+            fstype: "tmpfs".to_string(),
+            mount_point: overlay.display().to_string(),
+            options: vec![OPT_MULTI_LAYER.to_string(), OPT_OVERLAY_LOWER.to_string()],
+            shared: true,
+            ..Default::default()
+        };
+        let cid = Some(cid);
+        let storages = vec![layer.clone()];
+        let mut result = super::super::handle_multi_layer_storage(
+            &logger,
+            &layer,
+            &storages,
+            &sandbox,
+            &cid,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mapper = backing.path().join("mapping");
+        fs::write(&mapper, "").unwrap();
+        let cleanup_mounts = [overlay.clone(), lower_mount.clone()];
+        // A fake mapper makes cleanup ordering observable without dm-verity.
+        result.cleanup.layers[0].verity_device = scopeguard::guard(
+            Some(mapper.display().to_string()),
+            Box::new(move |path| {
+                assert!(!crate::mount::is_mounted(cleanup_mounts[0].to_str().unwrap()).unwrap());
+                assert_eq!(
+                    crate::mount::is_mounted(cleanup_mounts[1].to_str().unwrap()).unwrap(),
+                    adopted,
+                );
+                fs::remove_file(path.unwrap()).unwrap();
+            }),
+        );
+        result.verity_devices.push(mapper.display().to_string());
+        let locked = sandbox.lock().await;
+        assert!(locked.storages.is_empty());
+        let mut pending = Box::pin(super::super::register_multi_layer_storage(
+            &logger, result, &storages, &sandbox, &cid,
+        ));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        assert!(mapper.exists());
+        if cancel {
+            drop(pending);
+            assert!(!mapper.exists());
+            assert!(!crate::mount::is_mounted(overlay.to_str().unwrap()).unwrap());
+            assert_eq!(
+                crate::mount::is_mounted(lower_mount.to_str().unwrap()).unwrap(),
+                adopted,
+            );
+            assert!(locked.storages.is_empty());
+            assert!(locked.container_verity_devices.is_empty());
+        } else {
+            drop(locked);
+            let mounts = pending.await.unwrap();
+            assert_eq!(
+                mounts,
+                vec![
+                    overlay.display().to_string(),
+                    lower_mount.display().to_string(),
+                    backing.path().display().to_string(),
+                    mapper.display().to_string(),
+                ],
+            );
+            assert!(mapper.exists());
+            let locked = sandbox.lock().await;
+            assert!(locked.storages[&overlay.display().to_string()].is_shared());
+            for path in [&lower_mount, backing.path()] {
+                assert_eq!(
+                    locked.storages[&path.display().to_string()]
+                        .ref_count()
+                        .await,
+                    1
+                );
+                assert!(!locked.storages[&path.display().to_string()].is_shared());
+            }
+            assert_eq!(
+                locked.container_verity_devices[cid.as_ref().unwrap()],
+                vec![mapper.display().to_string()],
+            );
+        }
+    }
 
     // --- validate_container_id ---
 

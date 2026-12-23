@@ -36,7 +36,9 @@ use self::ephemeral_handler::EphemeralHandler;
 use self::fs_handler::{OverlayfsHandler, VirtioFsHandler};
 use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
-use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
+use self::multi_layer_erofs::{
+    handle_multi_layer_erofs_group, is_multi_layer_storage, MultiLayerCleanup,
+};
 use crate::mount::{baremount_with_result, is_mounted, remove_mounts, MountResult};
 use crate::sandbox::{Sandbox, StorageState};
 
@@ -222,6 +224,7 @@ struct MultiLayerProcessResult {
     temp_mount_points: Vec<String>,
     /// dm-verity device paths that need to be destroyed during cleanup
     verity_devices: Vec<String>,
+    cleanup: MultiLayerCleanup,
 }
 
 /// Handle multi-layer storage by creating the overlay device.
@@ -264,29 +267,68 @@ async fn handle_multi_layer_storage(
         processed_mount_points: result.processed_mount_points,
         temp_mount_points: result.temp_mount_points,
         verity_devices: result.verity_devices,
+        cleanup: result.cleanup,
     }))
 }
 
-/// Update sandbox storage with the created device.
-/// Handles cleanup on failure.
-async fn update_storage_device(
+async fn register_multi_layer_storage(
+    logger: &Logger,
+    result: MultiLayerProcessResult,
+    storages: &[Storage],
     sandbox: &Arc<Mutex<Sandbox>>,
+    cid: &Option<String>,
+) -> Result<Vec<String>> {
+    // No registration is published until all mounts are ready. The remaining
+    // storage/refcount operations do not yield while this lock is held.
+    let mut sandbox = sandbox.lock().await;
+    for mp in &result.processed_mount_points {
+        let storage = storages
+            .iter()
+            .find(|storage| storage.mount_point == *mp)
+            .ok_or_else(|| anyhow!("missing multi-layer storage for {}", mp))?;
+        let state = sandbox.add_sandbox_storage(mp, storage.shared).await;
+        if state.ref_count().await == 1 {
+            update_storage_device(&mut sandbox, mp, result.device.clone(), logger).await?;
+        }
+    }
+    for mp in &result.temp_mount_points {
+        if !sandbox.storages.contains_key(mp) {
+            sandbox.add_sandbox_storage(mp, false).await;
+            update_storage_device(&mut sandbox, mp, new_device(mp.clone())?, logger).await?;
+        }
+    }
+
+    let mut mount_list = Vec::new();
+    if let Some(path) = result.device.path() {
+        if !path.is_empty() {
+            mount_list.push(path.to_string());
+        }
+    }
+    mount_list.extend(result.temp_mount_points);
+    mount_list.extend(result.verity_devices.clone());
+    if let Some(cid) = cid {
+        if !result.verity_devices.is_empty() {
+            sandbox
+                .container_verity_devices
+                .entry(cid.clone())
+                .or_insert_with(Vec::new)
+                .extend(result.verity_devices);
+        }
+    }
+    result.cleanup.commit();
+    Ok(mount_list)
+}
+
+/// Update sandbox storage while holding its lock.
+async fn update_storage_device(
+    sandbox: &mut Sandbox,
     mount_point: &str,
     device: Arc<dyn StorageDevice>,
     logger: &Logger,
 ) -> Result<()> {
-    if let Err(device) = sandbox
-        .lock()
-        .await
-        .update_sandbox_storage(mount_point, device)
-    {
+    if let Err(device) = sandbox.update_sandbox_storage(mount_point, device) {
         error!(logger, "failed to update device for storage"; "mount-point" => mount_point);
-        if let Err(e) = sandbox
-            .lock()
-            .await
-            .remove_sandbox_storage(mount_point)
-            .await
-        {
+        if let Err(e) = sandbox.remove_sandbox_storage(mount_point).await {
             warn!(logger, "failed to remove dummy sandbox storage"; "error" => ?e);
         }
         if let Err(e) = device.cleanup() {
@@ -332,46 +374,9 @@ pub async fn add_storages(
                 processed_mount_points.insert(mp.clone());
             }
 
-            // Add sandbox storage for each mount point in the group.
-            // Derive the shared flag from the matching storage in the
-            // group rather than assuming all members share the trigger's
-            // flag.
-            for mp in &result.processed_mount_points {
-                let shared = storages
-                    .iter()
-                    .find(|s| s.mount_point == *mp)
-                    .map_or(storage.shared, |s| s.shared);
-                let state = sandbox.lock().await.add_sandbox_storage(mp, shared).await;
-
-                // Only update device for the first occurrence
-                if state.ref_count().await == 1 {
-                    update_storage_device(sandbox, mp, result.device.clone(), &logger).await?;
-                }
-            }
-
-            // Add the primary mount point to the list first, followed by
-            // the temporary backing mounts (upper, lower-*).  Cleanup
-            // iterates in order, so the overlay target is unmounted before
-            // the mounts it depends on.
-            if let Some(path) = result.device.path() {
-                if !path.is_empty() {
-                    mount_list.push(path.to_string());
-                }
-            }
-            mount_list.extend(result.temp_mount_points);
-            mount_list.extend(result.verity_devices.clone());
-
-            // Record verity devices for cleanup
-            if let Some(ref cid) = cid {
-                if !result.verity_devices.is_empty() {
-                    let mut sandbox_guard = sandbox.lock().await;
-                    sandbox_guard
-                        .container_verity_devices
-                        .entry(cid.clone())
-                        .or_insert_with(Vec::new)
-                        .extend(result.verity_devices.clone());
-                }
-            }
+            mount_list.extend(
+                register_multi_layer_storage(&logger, result, &storages, sandbox, &cid).await?,
+            );
 
             continue;
         }
