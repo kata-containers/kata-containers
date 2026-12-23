@@ -39,6 +39,21 @@ pub fn containerd_default_salt_hex() -> String {
     hex(&CONTAINERD_DEFAULT_SALT)
 }
 
+/// Fail unless `veritysetup` can run.
+pub fn check_installed() -> Result<()> {
+    let output = Command::new("veritysetup")
+        .arg("--version")
+        .output()
+        .map_err(|e| anyhow!("failed to run veritysetup (is cryptsetup installed?): {e}"))?;
+    if !output.status.success() {
+        bail!(
+            "veritysetup --version failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Compute the dm-verity root hash of `path`, as lowercase hex.
 ///
 /// `path` must be a whole number of data blocks: `veritysetup` ignores a trailing
@@ -83,12 +98,7 @@ pub fn root_hash(
         .arg("--no-superblock")
         .arg(format!("--root-hash-file={}", root_hash_file.display()))
         .output()
-        .map_err(|e| {
-            anyhow!(
-                "failed to run veritysetup (is cryptsetup installed?): {e}. \
-                 Deriving EROFS layer root hashes requires veritysetup"
-            )
-        })?;
+        .map_err(|e| anyhow!("failed to run veritysetup: {e}"))?;
     if !output.status.success() {
         bail!(
             "veritysetup format failed for {}: {}",
@@ -119,10 +129,7 @@ mod tests {
 
     /// The tests that run `veritysetup` are skipped where cryptsetup is not installed.
     fn veritysetup_missing() -> bool {
-        let missing = Command::new("veritysetup")
-            .arg("--version")
-            .output()
-            .is_err();
+        let missing = check_installed().is_err();
         if missing {
             eprintln!("skipping: veritysetup not found");
         }
