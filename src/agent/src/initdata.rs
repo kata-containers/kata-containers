@@ -3,6 +3,8 @@
 //! This module will do the following things if a proper initdata device with initdata exists.
 //! 1. Parse the initdata block device and extract the config files to [`INITDATA_PATH`].
 //! 2. Return the initdata and the policy (if any).
+//!
+//! If no device is found, write an empty file at [`INITDATA_TOML_PATH`].
 
 // Copyright (c) 2025 Alibaba Cloud
 //
@@ -127,17 +129,21 @@ pub struct InitdataReturnValue {
 
 pub async fn initialize_initdata(logger: &Logger) -> Result<Option<InitdataReturnValue>> {
     let logger = logger.new(o!("subsystem" => "initdata"));
-    let Some(initdata_device) = detect_initdata_device(&logger).await? else {
-        info!(
-            logger,
-            "Initdata device not found, skip initdata initialization"
-        );
-        return Ok(None);
-    };
-
+    let initdata_device = detect_initdata_device(&logger).await?;
     tokio::fs::create_dir_all(INITDATA_PATH)
         .await
         .inspect_err(|e| error!(logger, "Failed to create initdata dir: {e:?}"))?;
+
+    let Some(initdata_device) = initdata_device else {
+        tokio::fs::write(INITDATA_TOML_PATH, b"")
+            .await
+            .context("write empty initdata toml failed")?;
+        info!(
+            logger,
+            "Initdata device not found, wrote empty file at {INITDATA_TOML_PATH}"
+        );
+        return Ok(None);
+    };
 
     let initdata_content = read_initdata(&initdata_device)
         .await
