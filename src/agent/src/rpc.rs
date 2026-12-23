@@ -671,6 +671,17 @@ impl AgentService {
         let (exit_send, mut exit_recv) = tokio::sync::mpsc::channel(100);
         let exit_rx = {
             let mut sandbox = self.sandbox.lock().await;
+            if eid.is_empty() {
+                if let Some(status) = sandbox
+                    .containers
+                    .get(&cid)
+                    .and_then(|c| c.init_exit_status)
+                {
+                    resp.status = status;
+                    return Ok(resp);
+                }
+            }
+
             let p = sandbox
                 .find_container_process(cid.as_str(), eid.as_str())
                 .map_err(sandbox_err_to_ttrpc)?;
@@ -718,6 +729,9 @@ impl AgentService {
             let _ = s.send(p.exit_code).await;
         }
 
+        if p.init {
+            ctr.init_exit_status = Some(resp.status);
+        }
         ctr.processes.remove(&eid);
 
         Ok(resp)
@@ -2899,6 +2913,56 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn wait_process_replays_only_the_current_containers_init_status() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (mut ctr, _dir) = create_linuxcontainer();
+        let cid = ctr.id.clone();
+        let mut init =
+            Process::new(&logger, &oci::Process::default(), &cid, true, 4096, None).unwrap();
+        init.exit_code = 17;
+        ctr.init_process_pid = init.pid;
+        let exit = init.exit_tx.take();
+        ctr.processes.insert(cid.clone(), init);
+        sandbox.add_container(ctr);
+        let service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+        let req = protocols::agent::WaitProcessRequest {
+            container_id: cid.clone(),
+            ..Default::default()
+        };
+        let (first, second, _) = tokio::join!(
+            biased;
+            service.do_wait_process(req.clone()),
+            service.do_wait_process(req.clone()),
+            async { drop(exit) },
+        );
+        assert_eq!(first.unwrap().status, 17);
+        assert_eq!(second.unwrap().status, 17);
+        assert!(service.sandbox.lock().await.containers[&cid]
+            .processes
+            .is_empty());
+        assert_eq!(
+            service.do_wait_process(req.clone()).await.unwrap().status,
+            17
+        );
+        let exec = protocols::agent::WaitProcessRequest {
+            exec_id: "other".into(),
+            ..req.clone()
+        };
+        assert!(service.do_wait_process(exec).await.is_err());
+        service.sandbox.lock().await.containers.remove(&cid);
+        assert!(service.do_wait_process(req.clone()).await.is_err());
+        let (replacement, _dir2) = create_linuxcontainer();
+        service.sandbox.lock().await.add_container(replacement);
+        assert!(service.do_wait_process(req).await.is_err());
     }
 
     #[tokio::test]

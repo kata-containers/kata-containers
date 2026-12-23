@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     task::{Context as TaskContext, Poll},
     {
-        os::unix::io::{AsRawFd, RawFd},
+        os::fd::{AsFd, OwnedFd},
         sync::Arc,
     },
 };
@@ -54,9 +54,9 @@ impl Stream {
             Stream::Unix(stream) | Stream::Vsock(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
-    pub(crate) fn raw_fd(&self) -> RawFd {
+    pub(crate) fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
         match self {
-            Stream::Unix(stream) | Stream::Vsock(stream) => stream.as_raw_fd(),
+            Stream::Unix(stream) | Stream::Vsock(stream) => stream.as_fd().try_clone_to_owned(),
         }
     }
 
