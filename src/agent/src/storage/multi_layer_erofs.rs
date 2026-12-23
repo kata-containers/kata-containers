@@ -37,7 +37,7 @@ use kata_types::mount::StorageDevice;
 use protocols::agent::Storage;
 use safe_path::scoped_join;
 use slog::Logger;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// EROFS Type
 const EROFS_TYPE: &str = "erofs";
@@ -119,11 +119,13 @@ impl LayerMountInfo {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct MultiLayerCleanup {
     // Drop the overlay before its backing layers.
     overlay: Option<MountGuard>,
     layers: Vec<LayerMountInfo>,
+    // Drop last so retries cannot adopt mounts still owned by rollback.
+    _setup_lock: OwnedMutexGuard<()>,
 }
 
 impl MultiLayerCleanup {
@@ -281,6 +283,11 @@ pub async fn handle_multi_layer_erofs_group(
     fs::create_dir_all(MULTI_LAYER_EROFS_BASE).context("failed to create EROFS mount base")?;
     let temp_base =
         scoped_join(MULTI_LAYER_EROFS_BASE, cid_str).context("failed to build multi-layer path")?;
+    let mut cleanup = MultiLayerCleanup {
+        overlay: None,
+        layers: Vec::new(),
+        _setup_lock: super::lock_storage_target(&temp_base.display().to_string()).await?,
+    };
     fs::create_dir_all(&temp_base).context("failed to create temp mount base")?;
 
     let upper_mount = if upper_storage.is_some() {
@@ -296,7 +303,6 @@ pub async fn handle_multi_layer_erofs_group(
     };
     fs::create_dir_all(&upper_mount).context("failed to create upper mount dir")?;
 
-    let mut cleanup = MultiLayerCleanup::default();
     if let Some(upper) = upper_storage {
         cleanup
             .layers
@@ -1148,6 +1154,123 @@ mod tests {
     }
 
     #[rstest]
+    #[case::same_target(false)]
+    #[case::different_target(true)]
+    #[tokio::test]
+    async fn test_multi_layer_overlapping_setup(#[case] different_target: bool) {
+        test_utils::skip_if_not_root!();
+
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        fs::create_dir_all(MULTI_LAYER_EROFS_BASE).unwrap();
+        let backing = tempfile::Builder::new()
+            .prefix("overlap-")
+            .tempdir_in(MULTI_LAYER_EROFS_BASE)
+            .unwrap();
+        let cid = backing
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bundle = Path::new(CONTAINER_BASE).join(&cid);
+        let first_overlay = backing.path().join("overlay-a");
+        let second_overlay = if different_target {
+            backing.path().join("overlay-b")
+        } else {
+            first_overlay.clone()
+        };
+        let lower_mount = backing.path().join("lower-0");
+        scopeguard::defer! {
+            for path in [
+                second_overlay.clone(),
+                first_overlay.clone(),
+                backing.path().join("lower-1"),
+                lower_mount.clone(),
+            ] {
+                if crate::mount::is_mounted(path.to_str().unwrap()).unwrap() {
+                    nix::mount::umount(&path).unwrap();
+                }
+            }
+            if bundle.exists() {
+                fs::remove_dir_all(&bundle).unwrap();
+            }
+        }
+        let source = backing.path().join("source");
+        fs::write(&source, "").unwrap();
+        let layer = Storage {
+            driver: DRIVER_BLK_MMIO_TYPE.to_string(),
+            source: source.display().to_string(),
+            fstype: "tmpfs".to_string(),
+            mount_point: first_overlay.display().to_string(),
+            options: vec![OPT_MULTI_LAYER.to_string(), OPT_OVERLAY_LOWER.to_string()],
+            ..Default::default()
+        };
+        let missing_device = format!("kata-missing-{}", cid);
+        let storages = vec![
+            layer.clone(),
+            Storage {
+                source: format!("/dev/{}", missing_device),
+                ..layer
+            },
+        ];
+        let mut first = Box::pin(super::super::add_storages(
+            logger.clone(),
+            storages.clone(),
+            &sandbox,
+            Some(cid.clone()),
+            false,
+        ));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(crate::mount::is_mounted(lower_mount.to_str().unwrap()).unwrap());
+
+        let second_storages = storages
+            .into_iter()
+            .map(|storage| Storage {
+                mount_point: second_overlay.display().to_string(),
+                ..storage
+            })
+            .collect();
+        let mut second = Box::pin(super::super::add_storages(
+            logger,
+            second_storages,
+            &sandbox,
+            Some(cid),
+            false,
+        ));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(first);
+        assert!(!crate::mount::is_mounted(lower_mount.to_str().unwrap()).unwrap());
+
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert!(
+            crate::mount::is_mounted(lower_mount.to_str().unwrap()).unwrap(),
+            "the retry adopted a layer that the cancelled setup unmounted",
+        );
+        fs::write(lower_mount.join("layer-content"), "expected contents").unwrap();
+
+        let mut event = crate::uevent::Uevent::default();
+        event.subsystem = "block".to_string();
+        event.devpath = format!("/devices/test/block/{}", missing_device);
+        event.devname = missing_device;
+        {
+            let mut sb = sandbox.lock().await;
+            let (matcher, sender) = sb.uevent_watchers.last_mut().unwrap().take().unwrap();
+            assert!(matcher.is_match(&event));
+            sender.send(event).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("overlapping setup remained blocked after cancellation")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(second_overlay.join("layer-content")).unwrap(),
+            "expected contents",
+        );
+    }
+
+    #[rstest]
     #[case::cancel(false, true)]
     #[case::cancel_adopted(true, true)]
     #[case::commit(false, false)]
@@ -1220,6 +1343,8 @@ mod tests {
         let mapper = backing.path().join("mapping");
         fs::write(&mapper, "").unwrap();
         let cleanup_mounts = [overlay.clone(), lower_mount.clone()];
+        let lock_path = backing.path().display().to_string();
+        let cleanup_lock_path = lock_path.clone();
         // A fake mapper makes cleanup ordering observable without dm-verity.
         result.cleanup.layers[0].verity_device = scopeguard::guard(
             Some(mapper.display().to_string()),
@@ -1228,6 +1353,13 @@ mod tests {
                 assert_eq!(
                     crate::mount::is_mounted(cleanup_mounts[1].to_str().unwrap()).unwrap(),
                     adopted,
+                );
+                assert!(
+                    futures::FutureExt::now_or_never(super::super::lock_storage_target(
+                        &cleanup_lock_path,
+                    ))
+                    .is_none(),
+                    "group setup lock was released before mapper rollback",
                 );
                 fs::remove_file(path.unwrap()).unwrap();
             }),
@@ -1240,6 +1372,11 @@ mod tests {
         ));
         assert!(futures::poll!(pending.as_mut()).is_pending());
         assert!(mapper.exists());
+        let mut setup_lock = Box::pin(super::super::lock_storage_target(&lock_path));
+        assert!(
+            futures::poll!(setup_lock.as_mut()).is_pending(),
+            "group setup lock was released before registration",
+        );
         if cancel {
             drop(pending);
             assert!(!mapper.exists());
@@ -1279,6 +1416,10 @@ mod tests {
                 vec![mapper.display().to_string()],
             );
         }
+        let _setup_lock = tokio::time::timeout(Duration::from_secs(1), setup_lock)
+            .await
+            .expect("group setup lock was not released after handoff or rollback")
+            .unwrap();
     }
 
     // --- validate_container_id ---
