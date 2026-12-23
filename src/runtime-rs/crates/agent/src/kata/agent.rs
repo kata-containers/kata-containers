@@ -32,10 +32,7 @@ impl AgentManager for KataAgent {
         self.connect_agent_server()
             .await
             .context("connect agent server")?;
-        self.start_log_forwarder()
-            .await
-            .context("connect log forwarder")?;
-        Ok(())
+        self.start_log_forwarder().await
     }
 
     async fn stop(&self) {
