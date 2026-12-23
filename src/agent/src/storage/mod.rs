@@ -66,21 +66,21 @@ pub struct StorageContext<'a> {
     is_pod_sandbox: bool,
     logger: &'a Logger,
     sandbox: &'a Arc<Mutex<Sandbox>>,
-    mount: &'a mut Option<MountGuard>,
+    mount_guard: &'a mut Option<MountGuard>,
 }
 
-struct PendingStorage {
+struct PendingStorageSetup {
     sandbox: Arc<Mutex<Sandbox>>,
     path: String,
     state: StorageState,
-    mount: Option<MountGuard>,
+    mount_guard: Option<MountGuard>,
     device: Option<Arc<dyn StorageDevice>>,
     logger: Logger,
     // Keep retries serialized until even deferred rollback has finished.
     _setup_lock: OwnedMutexGuard<()>,
 }
 
-impl PendingStorage {
+impl PendingStorageSetup {
     fn rollback(self) {
         let sandbox = self.sandbox.clone();
         if let Ok(mut sandbox) = sandbox.try_lock() {
@@ -95,8 +95,8 @@ impl PendingStorage {
 
     fn cleanup(mut self, sandbox: &mut Sandbox) {
         sandbox.remove_pending_storage(&self.path, &self.state);
-        if let Some(mount) = self.mount.take() {
-            drop(mount);
+        if let Some(mount_guard) = self.mount_guard.take() {
+            drop(mount_guard);
         } else if let Some(device) = self.device {
             if let Err(e) = device.cleanup() {
                 error!(self.logger, "failed to clean state for storage device";
@@ -410,16 +410,16 @@ pub async fn add_storages(
         }
 
         let mut registration = scopeguard::guard(
-            PendingStorage {
+            PendingStorageSetup {
                 sandbox: sandbox.clone(),
                 path: path.clone(),
                 state,
-                mount: None,
+                mount_guard: None,
                 device: None,
                 logger: logger.clone(),
                 _setup_lock: setup_lock,
             },
-            PendingStorage::rollback,
+            PendingStorageSetup::rollback,
         );
         drop(sb);
 
@@ -432,7 +432,7 @@ pub async fn add_storages(
                 is_pod_sandbox,
                 logger: &logger,
                 sandbox,
-                mount: &mut registration.mount,
+                mount_guard: &mut registration.mount_guard,
             };
             handler.create_device(storage.clone(), &mut ctx).await
         } else {
@@ -448,8 +448,8 @@ pub async fn add_storages(
                 let mut sb = sandbox.lock().await;
                 sb.update_sandbox_storage(&path, device.clone())
                     .map_err(|_| anyhow!("failed to update device for storage: {}", path))?;
-                if let Some(mount) = registration.mount.take() {
-                    scopeguard::ScopeGuard::into_inner(mount);
+                if let Some(mount_guard) = registration.mount_guard.take() {
+                    scopeguard::ScopeGuard::into_inner(mount_guard);
                 }
                 scopeguard::ScopeGuard::into_inner(registration);
                 drop(sb);
@@ -476,9 +476,9 @@ pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
 
 #[instrument]
 fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGuard> {
-    let mount = mount_storage(logger, storage)?;
+    let mount_guard = mount_storage(logger, storage)?;
     set_ownership(logger, storage)?;
-    Ok(mount)
+    Ok(mount_guard)
 }
 
 #[derive(Debug)]

@@ -86,9 +86,9 @@ impl StorageHandler for OverlayfsHandler {
                 ensure_directory_exists(Path::new(dir))?;
             }
         }
-        let mount = common_storage_handler(ctx.logger, &storage)?;
+        let mount_guard = common_storage_handler(ctx.logger, &storage)?;
         let device = new_device(storage.mount_point.clone())?;
-        *ctx.mount = Some(mount);
+        *ctx.mount_guard = Some(mount_guard);
         Ok(device)
     }
 }
@@ -109,9 +109,9 @@ impl StorageHandler for VirtioFsHandler {
         storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
-        let mount = common_storage_handler(ctx.logger, &storage)?;
+        let mount_guard = common_storage_handler(ctx.logger, &storage)?;
         let device = new_device(storage.mount_point.clone())?;
-        *ctx.mount = Some(mount);
+        *ctx.mount_guard = Some(mount_guard);
         Ok(device)
     }
 }

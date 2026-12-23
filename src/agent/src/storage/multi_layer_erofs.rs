@@ -29,6 +29,7 @@ use crate::rpc::CONTAINER_BASE;
 use crate::sandbox::Sandbox;
 use crate::storage::{MountGuard, StorageContext, StorageHandler};
 use anyhow::{anyhow, Context, Result};
+use kata_sys_util::mount::{create_mount_destination, Mounter};
 use kata_types::device::{DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_TYPE};
 #[cfg(feature = "devicemapper")]
 use kata_types::dmverity::{cleanup_dmverity_devices, create_dmverity_device, DmVerityInfo};
@@ -158,9 +159,9 @@ impl StorageHandler for MultiLayerErofsHandler {
             "mount-point" => &storage.mount_point,
         );
 
-        let mount = crate::storage::common_storage_handler(ctx.logger, &storage)?;
+        let mount_guard = crate::storage::common_storage_handler(ctx.logger, &storage)?;
         let device = crate::storage::new_device(storage.mount_point.clone())?;
-        *ctx.mount = Some(mount);
+        *ctx.mount_guard = Some(mount_guard);
         Ok(device)
     }
 }
@@ -464,10 +465,18 @@ pub async fn handle_multi_layer_erofs_group(
         "target" => &target_mount_point,
     );
 
-    let overlay_storage = Storage {
+    create_mount_destination(
+        Path::new(OVERLAY_TYPE),
+        Path::new(&target_mount_point),
+        "",
+        OVERLAY_TYPE,
+    )
+    .context("failed to create overlay mount destination")?;
+
+    let overlay_mount = kata_types::mount::Mount {
         source: OVERLAY_TYPE.to_string(),
-        mount_point: target_mount_point.clone(),
-        fstype: OVERLAY_TYPE.to_string(),
+        destination: PathBuf::from(&target_mount_point),
+        fs_type: OVERLAY_TYPE.to_string(),
         options: vec![
             format!("upperdir={}", upperdir.display()),
             format!("lowerdir={}", lowerdir),
@@ -476,8 +485,14 @@ pub async fn handle_multi_layer_erofs_group(
         ..Default::default()
     };
 
-    cleanup.overlay =
-        Some(super::mount_storage(&logger, &overlay_storage).context("failed to mount overlay")?);
+    overlay_mount
+        .mount(Path::new(&target_mount_point))
+        .context("failed to mount overlay")?;
+    cleanup.overlay = Some(super::mount_rollback_guard(
+        &logger,
+        Some(target_mount_point.clone()),
+        nix::mount::MsFlags::empty(),
+    ));
 
     info!(
         logger,
@@ -1123,7 +1138,7 @@ mod tests {
                 let expected = if layer_error {
                     "failed to mount one or more EROFS layers concurrently"
                 } else {
-                    "failed to mount overlay"
+                    "failed to create overlay mount destination"
                 };
                 assert!(error.to_string().contains(expected), "{:#}", error);
             }
