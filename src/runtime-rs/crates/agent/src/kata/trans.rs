@@ -595,6 +595,8 @@ impl From<ReadStreamRequest> for agent::ReadStreamRequest {
             container_id: from.process_id.container_id(),
             exec_id: from.process_id.exec_id(),
             len: from.len,
+            read_session_id: from.read_session_id,
+            read_request_id: from.read_request_id,
             ..Default::default()
         }
     }

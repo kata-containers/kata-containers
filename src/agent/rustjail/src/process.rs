@@ -23,7 +23,7 @@ use crate::pipestream::PipeStream;
 use awaitgroup::WaitGroup;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::io::{split, ReadHalf, WriteHalf};
+use tokio::io::{split, AsyncReadExt, ReadHalf, WriteHalf};
 use tokio::sync::Notify;
 use tokio::sync::{watch, Mutex};
 
@@ -47,7 +47,72 @@ pub enum StreamType {
     ParentStderr,
 }
 
-type Reader = Arc<Mutex<ReadHalf<PipeStream>>>;
+// Runtime issues one read at a time per stream. A new request supersedes
+// the previous reply, so a retry only needs the last completed read.
+#[derive(Default)]
+struct OutputReplay {
+    session_id: u64,
+    request_id: u64,
+    data: Vec<u8>,
+}
+
+pub struct ProcessOutputReader {
+    reader: ReadHalf<PipeStream>,
+    replay: OutputReplay,
+}
+
+// Keep cached process output out of debug logs.
+impl std::fmt::Debug for ProcessOutputReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.reader.fmt(f)
+    }
+}
+
+impl ProcessOutputReader {
+    fn new(reader: ReadHalf<PipeStream>) -> Self {
+        Self {
+            reader,
+            replay: OutputReplay::default(),
+        }
+    }
+
+    pub fn record_output(&mut self, session_id: u64, request_id: u64, data: &[u8]) {
+        self.replay.session_id = session_id;
+        self.replay.request_id = request_id;
+        self.replay.data.clear();
+        if session_id != 0 {
+            self.replay.data.extend_from_slice(data);
+        }
+    }
+
+    pub async fn read_replayable(
+        &mut self,
+        len: usize,
+        session_id: u64,
+        request_id: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        let last = &self.replay;
+        if session_id != 0 && last.session_id == session_id && last.request_id == request_id {
+            if last.data.len() > len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "retry buffer too small",
+                ));
+            }
+            return Ok(last.data.clone());
+        }
+
+        let mut data = vec![0; len];
+        let count = self.reader.read(&mut data).await?;
+        data.truncate(count);
+
+        // Record the consumed bytes before yielding or returning the reply.
+        self.record_output(session_id, request_id, &data);
+        Ok(data)
+    }
+}
+
+type Reader = Arc<Mutex<ProcessOutputReader>>;
 type Writer = Arc<Mutex<WriteHalf<PipeStream>>>;
 
 #[derive(Debug)]
@@ -251,7 +316,7 @@ impl Process {
         let stream = PipeStream::from_fd(fd);
 
         let (reader, writer) = split(stream);
-        let reader = Arc::new(Mutex::new(reader));
+        let reader = Arc::new(Mutex::new(ProcessOutputReader::new(reader)));
         let writer = Arc::new(Mutex::new(writer));
 
         self.readers.insert(stream_type.clone(), reader.clone());

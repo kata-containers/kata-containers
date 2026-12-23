@@ -390,6 +390,11 @@ pub struct WaitProcessResponse {
 pub struct ReadStreamRequest {
     pub process_id: ContainerProcessID,
     pub len: u32,
+    /// One nonzero ID per reader. Older agents ignore both IDs and
+    /// cannot replay output consumed before a disconnect.
+    pub read_session_id: u64,
+    /// Retry with the same ID before starting the next read on this stream.
+    pub read_request_id: u64,
 }
 
 #[derive(PartialEq, Clone, Default)]

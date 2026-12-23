@@ -276,6 +276,9 @@ message ReadStreamRequest {
 	string container_id = 1;
 	string exec_id = 2;
 	uint32 len = 3;
+	// Reuse both IDs on retry. A zero session keeps legacy pipe reads.
+	fixed64 read_session_id = 4;
+	uint64 read_request_id = 5;
 }
 
 message ReadStreamResponse {

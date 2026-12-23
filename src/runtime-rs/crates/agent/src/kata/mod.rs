@@ -46,6 +46,7 @@ pub(crate) struct KataAgentInner {
 
     /// Unix domain socket address
     pub socket_address: String,
+    supports_output_replay: bool,
 
     /// Agent config
     config: AgentConfig,
@@ -96,6 +97,7 @@ impl KataAgent {
                 client_fd: None,
                 disconnect_refused: false,
                 socket_address: "".to_string(),
+                supports_output_replay: false,
                 config,
                 log_forwarder: LogForwarder::new(),
             })),
@@ -140,7 +142,7 @@ impl KataAgent {
         }
     }
 
-    async fn reconnecting_client(&self) -> Result<(agent_ttrpc::AgentServiceClient, u64)> {
+    async fn reconnecting_client(&self) -> Result<(agent_ttrpc::AgentServiceClient, u64, bool)> {
         loop {
             let notified = self.reconnected.notified();
             let inner = self.inner.read().await;
@@ -150,6 +152,7 @@ impl KataAgent {
                 return Ok((
                     agent_ttrpc::AgentServiceClient::new(client.clone()),
                     self.reconnect_generation.load(Ordering::Acquire),
+                    inner.supports_output_replay,
                 ));
             }
 
@@ -169,6 +172,10 @@ impl KataAgent {
             return Ok(false);
         }
         attempt.generation = self.pending_reconnect.load(Ordering::Acquire);
+        // Only a planned reconnect to the same guest preserves its capabilities.
+        if attempt.generation == 0 || inner.socket_address != address {
+            inner.supports_output_replay = false;
+        }
         inner.socket_address = address.to_string();
 
         let config = sock::ConnectConfig::new(
@@ -503,12 +510,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_stdout_read_retries_after_reconnect() {
+    async fn pending_stdout_read_requires_replay_support_and_a_session() {
+        for (supported, session_id) in [(true, 17), (false, 17), (true, 0)] {
+            check_stdout_reconnect(supported, session_id).await;
+        }
+    }
+
+    async fn check_stdout_reconnect(supported: bool, session_id: u64) {
         use crate::Agent;
         use protocols::agent::{ReadStreamRequest, ReadStreamResponse};
 
         #[derive(Default)]
         struct Output {
+            supported: bool,
+            session_id: u64,
             calls: AtomicU64,
             started: Notify,
             disconnected: Notify,
@@ -516,12 +531,31 @@ mod tests {
 
         #[async_trait::async_trait]
         impl agent_ttrpc::AgentService for Output {
+            async fn get_guest_details(
+                &self,
+                _: &ttrpc::asynchronous::TtrpcContext,
+                _: protocols::agent::GuestDetailsRequest,
+            ) -> ttrpc::Result<protocols::agent::GuestDetailsResponse> {
+                let mut details = protocols::agent::AgentDetails::default();
+                if self.supported {
+                    details.extra_features.push("output-replay".into());
+                }
+                Ok(protocols::agent::GuestDetailsResponse {
+                    agent_details: Some(details).into(),
+                    ..Default::default()
+                })
+            }
+
             async fn read_stdout(
                 &self,
                 _: &ttrpc::asynchronous::TtrpcContext,
                 req: ReadStreamRequest,
             ) -> ttrpc::Result<ReadStreamResponse> {
                 assert_eq!(req.len, 4);
+                assert_eq!(
+                    (req.read_session_id, req.read_request_id),
+                    (self.session_id, 42)
+                );
                 if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                     self.started.notify_one();
                     self.disconnected.notified().await;
@@ -534,7 +568,11 @@ mod tests {
         }
 
         let path = std::env::temp_dir().join(format!("kata-stdout-{}.sock", std::process::id()));
-        let output = Arc::new(Output::default());
+        let output = Arc::new(Output {
+            supported,
+            session_id,
+            ..Default::default()
+        });
         let mut server = ttrpc::asynchronous::Server::new()
             .bind(&format!("unix://{}", path.display()))
             .unwrap()
@@ -548,8 +586,11 @@ mod tests {
         let address = format!("remote://{}", path.display());
         agent.connect_agent_server(&address).await.unwrap();
 
+        agent.get_guest_details(Default::default()).await.unwrap();
         let read = agent.read_stdout(crate::ReadStreamRequest {
             len: 4,
+            read_session_id: session_id,
+            read_request_id: 42,
             ..Default::default()
         });
         let reconnect = async {
@@ -564,8 +605,13 @@ mod tests {
         .await;
         server.shutdown().await.unwrap();
         let _ = std::fs::remove_file(path);
-        assert_eq!(result.unwrap().unwrap().data, b"next");
-        assert_eq!(output.calls.load(Ordering::Relaxed), 2);
+        if supported && session_id != 0 {
+            assert_eq!(result.unwrap().unwrap().data, b"next");
+            assert_eq!(output.calls.load(Ordering::Relaxed), 2);
+        } else {
+            assert!(result.unwrap().is_err());
+            assert_eq!(output.calls.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[tokio::test]

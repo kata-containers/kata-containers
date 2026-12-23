@@ -76,7 +76,7 @@ impl_health_service!(
 );
 
 macro_rules! impl_agent {
-    ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*; $($retry:ident | $retry_req:ty | $retry_resp:ty | $request:ident => $replay:expr),*) => {
+    ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*; $($retry:ident | $retry_req:ty | $retry_resp:ty | $request:ident, $supported:ident => $replay:expr),*) => {
         #[async_trait]
         impl Agent for KataAgent {
             $(async fn $name(&self, req: $req) -> Result<$resp> {
@@ -109,20 +109,41 @@ macro_rules! impl_agent {
                 Ok(resp.into())
             }
 
+            async fn get_guest_details(&self, req: crate::GetGuestDetailsRequest) -> Result<crate::GuestDetailsResponse> {
+                let generation = self.reconnect_generation.load(Ordering::Acquire);
+                let (client, timeout, _) = self.get_agent_client().await.context("get client")?;
+                let request = req.into();
+                let rpc = client.get_guest_details(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &request);
+                let resp = if tracing::Span::current().is_none() {
+                    rpc.await?
+                } else {
+                    tracing::Instrument::instrument(rpc, tracing::info_span!("agent.get_guest_details")).await?
+                };
+                let mut inner = self.inner.write().await;
+                if self.reconnect_generation.load(Ordering::Acquire) == generation {
+                    inner.supports_output_replay = resp.agent_details.as_ref()
+                        .is_some_and(|d| d.extra_features.iter().any(|f| f == "output-replay"));
+                }
+                Ok(resp.into())
+            }
+
             $(async fn $retry(&self, $request: $retry_req) -> Result<$retry_resp> {
-                let replay = $replay;
-                let req = $request.into();
+                let $request = $request.into();
+                let mut connection = self.reconnecting_client().await?;
                 loop {
-                    let (client, generation) = self.reconnecting_client().await?;
-                    match client.$retry(new_ttrpc_ctx(0), &req).await {
+                    let (client, generation, $supported) = connection;
+                    let err = match client.$retry(new_ttrpc_ctx(0), &$request).await {
                         Ok(resp) => return Ok(resp.into()),
-                        Err(err) => {
-                            if !replay || self.reconnect_generation.load(Ordering::Acquire) == generation {
-                                return Err(err.into());
-                            }
-                            // Only retry across an intentional transport reset.
-                            // In particular, WriteStdin must never be replayed.
-                        }
+                        Err(err) => err,
+                    };
+                    // Retry only across a planned reset, with replay support on both sides.
+                    if !($replay) || self.reconnect_generation.load(Ordering::Acquire) == generation {
+                        return Err(err.into());
+                    }
+                    connection = self.reconnecting_client().await?;
+                    let $supported = connection.2;
+                    if !($replay) {
+                        return Err(err.into());
                     }
                 }
             })*
@@ -160,15 +181,14 @@ impl_agent!(
     resize_volume | crate::ResizeVolumeRequest | crate::Empty | None,
     online_cpu_mem | crate::OnlineCPUMemRequest | crate::Empty | None,
     get_metrics | crate::Empty | crate::MetricsResponse | None,
-    get_guest_details | crate::GetGuestDetailsRequest | crate::GuestDetailsResponse | None,
     add_swap | crate::AddSwapRequest | crate::Empty | None,
     add_swap_path | crate::AddSwapPathRequest | crate::Empty | None,
     set_policy | crate::SetPolicyRequest | crate::Empty | None,
     get_diagnostic_data | crate::GetDiagnosticDataRequest | crate::GetDiagnosticDataResponse | None;
     // Exec IDs can be reused. Only the init exit status survives cleanup.
-    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | req => req.process_id.exec_id.is_empty(),
-    read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | req => true,
-    read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | req => true
+    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | req, _supported => req.exec_id.is_empty(),
+    read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | req, supported => supported && req.read_session_id != 0,
+    read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | req, supported => supported && req.read_session_id != 0
 );
 
 #[cfg(test)]
