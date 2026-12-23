@@ -44,12 +44,22 @@ run in the workload's context without a bind mount.
 The container init forks a child to run envd from that descriptor. The parent
 keeps its PID and executes the workload without waiting for envd.
 
+That child is a child subreaper. It forks envd and reaps every descendant envd
+leaves orphaned, which the workload's entrypoint never waits for, so those
+processes no longer stay zombies until the container is destroyed. It parks
+once the whole envd tree is gone instead of exiting, so it does not become a
+zombie of the workload either. It holds neither the workload's standard
+streams nor any inherited descriptor, so it cannot keep a passfd pipe or socket
+from reaching EOF. If the container's seccomp policy rejects
+`prctl(PR_SET_CHILD_SUBREAPER)` with an error, envd starts directly as before
+and its orphans stay unreaped.
+
 ## Lifecycle
 
 Recreating an opted-in container starts a new envd instance. In a private PID
-namespace, the kernel terminates envd when PID 1 exits. In a shared PID
-namespace, container teardown cleans up remaining processes through the
-existing cgroup cleanup.
+namespace, the kernel terminates envd and its subreaper when PID 1 exits. In a
+shared PID namespace, container teardown cleans up remaining processes through
+the existing cgroup cleanup.
 
 The caller configures connectivity, checks readiness, and handles recovery if
 envd exits. Kata starts envd with the container and leaves independent restarts
