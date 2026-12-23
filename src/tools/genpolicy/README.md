@@ -67,6 +67,8 @@ hash, so the system running `genpolicy` needs:
   the installed `mkfs.erofs` is not that version.
 - `veritysetup` from `cryptsetup`.
 
+`genpolicy` checks for both when it starts, before it pulls any image.
+
 The nodes' containerd must present image layers the way `genpolicy` models them:
 
 - EROFS differ: `enable_tar_index = false`, `enable_dmverity = true` and

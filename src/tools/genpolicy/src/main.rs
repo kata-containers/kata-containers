@@ -49,6 +49,11 @@ async fn main() {
         return;
     }
 
+    if let Some(mkfs) = registry::verity_mkfs(&config) {
+        erofs::check_version(&mkfs.version).unwrap();
+        verity::check_installed().unwrap();
+    }
+
     debug!("Creating policy from yaml, settings, and rules.rego files...");
     let mut policy = policy::AgentPolicy::from_files(&config).await.unwrap();
 
