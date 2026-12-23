@@ -112,15 +112,41 @@ func newCheckFastAgent(t *testing.T, agent *checkFastAgent) (*kataAgent, context
 
 func restoreCheckFastTiming(t *testing.T) {
 	originalProbe, originalTotal := checkFastProbeTimeout, checkFastTotalTimeout
+	originalConnect := checkFastConnectTimeout
 	originalInitial, originalMax := checkFastInitialBackoff, checkFastMaxBackoff
 	t.Cleanup(func() {
 		checkFastProbeTimeout, checkFastTotalTimeout = originalProbe, originalTotal
+		checkFastConnectTimeout = originalConnect
 		checkFastInitialBackoff, checkFastMaxBackoff = originalInitial, originalMax
 	})
 	checkFastProbeTimeout = 5 * time.Millisecond
 	checkFastTotalTimeout = 150 * time.Millisecond
 	checkFastInitialBackoff = time.Millisecond
 	checkFastMaxBackoff = 4 * time.Millisecond
+}
+
+func TestCheckFastTimingDefaults(t *testing.T) {
+	require.Equal(t, 25*time.Second, checkFastTotalTimeout)
+	require.Equal(t, 2*time.Second, checkFastConnectTimeout)
+}
+
+func TestCheckFastConnectTimeoutAllowsRetryWithinBudget(t *testing.T) {
+	restoreCheckFastTiming(t)
+	checkFastTotalTimeout = 30 * time.Millisecond
+	checkFastConnectTimeout = 2 * time.Millisecond
+	checkFastInitialBackoff = time.Millisecond
+	checkFastMaxBackoff = time.Millisecond
+
+	k := &kataAgent{
+		ctx:   context.Background(),
+		state: KataAgentState{URL: "invalid://agent"},
+	}
+
+	start := time.Now()
+	err := k.checkFast(context.Background())
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "after 1 attempts")
+	require.Less(t, time.Since(start), 500*time.Millisecond)
 }
 
 func TestCheckFastRetriesTimeoutAndReset(t *testing.T) {

@@ -2740,7 +2740,8 @@ func (k *kataAgent) check(ctx context.Context) error {
 
 var (
 	checkFastProbeTimeout   = 500 * time.Millisecond
-	checkFastTotalTimeout   = 10 * time.Second
+	checkFastTotalTimeout   = 25 * time.Second
+	checkFastConnectTimeout = 2 * time.Second
 	checkFastInitialBackoff = 50 * time.Millisecond
 	checkFastMaxBackoff     = 500 * time.Millisecond
 )
@@ -2757,7 +2758,10 @@ func (k *kataAgent) checkFast(ctx context.Context) error {
 		attempts++
 		gen := k.clientGen.Load()
 		if !needReconnect {
-			if err := k.connect(totalCtx); err != nil {
+			connectCtx, connectCancel := context.WithTimeout(totalCtx, checkFastConnectTimeout)
+			err := k.connect(connectCtx)
+			connectCancel()
+			if err != nil {
 				lastErr = err
 				needReconnect = true
 			} else {
@@ -2792,7 +2796,10 @@ func (k *kataAgent) checkFast(ctx context.Context) error {
 		if totalCtx.Err() != nil {
 			break
 		}
-		if err := k.reconnectAtGen(totalCtx, gen); err != nil {
+		reconnCtx, reconnCancel := context.WithTimeout(totalCtx, checkFastConnectTimeout)
+		err := k.reconnectAtGen(reconnCtx, gen)
+		reconnCancel()
+		if err != nil {
 			lastErr = err
 			needReconnect = true
 			k.Logger().WithFields(logrus.Fields{
