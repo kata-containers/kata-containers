@@ -147,7 +147,7 @@ fn has_root_entry(tar_path: &Path) -> Result<bool> {
 
 /// Fail unless `mkfs.erofs` is from erofs-utils `expected`: other versions can build different
 /// images for some layers.
-fn check_version(expected: &str) -> Result<()> {
+pub fn check_version(expected: &str) -> Result<()> {
     let output = Command::new("mkfs.erofs")
         .arg("-V")
         .output()
@@ -182,7 +182,6 @@ pub fn build_layer_image(
     mkfs: &Mkfs,
     output_dir: &Path,
 ) -> Result<PathBuf> {
-    check_version(&mkfs.version)?;
     let image_path = output_dir.join("layer.erofs");
     let args = mkfs_args(&mkfs.options, &image_path, layer_digest)?;
     debug!("build_layer_image: mkfs.erofs {}", args.join(" "));
@@ -201,7 +200,7 @@ pub fn build_layer_image(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow!("failed to run mkfs.erofs (is erofs-utils installed?): {e}"))?;
+        .map_err(|e| anyhow!("failed to run mkfs.erofs: {e}"))?;
 
     let mut stdin = child.stdin.take().expect("mkfs.erofs stdin is piped");
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
