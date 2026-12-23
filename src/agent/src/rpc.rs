@@ -17,6 +17,7 @@ use std::convert::TryFrom;
 use std::convert::TryInto as _;
 use std::ffi::{CString, OsStr};
 use std::fmt::Debug;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -852,6 +853,7 @@ impl AgentService {
         let eid = &req.exec_id;
 
         let term_exit_notifier;
+        let mut output_generation;
         let reader = {
             let mut sandbox = self.sandbox.lock().await;
             let p = sandbox
@@ -859,6 +861,7 @@ impl AgentService {
                 .map_err(sandbox_err_to_ttrpc)?;
 
             term_exit_notifier = p.term_exit_notifier.clone();
+            output_generation = p.subscribe_output_generation();
 
             if p.term_master.is_some() {
                 p.get_reader(StreamType::TermMaster)
@@ -877,6 +880,7 @@ impl AgentService {
 
         // Create one in-flight read future and reuse it in both branches.
         let read_fut = read_stream(&reader, req.len as usize);
+        let read_fut = read_current_output(output_generation.clone(), read_fut);
         tokio::pin!(read_fut);
 
         // Cancellation and polling model: Rust async is polled, not preempted.
@@ -905,6 +909,10 @@ impl AgentService {
             // https://docs.rs/tokio/latest/src/tokio/macros/select.rs.html#67
             biased;
 
+            Ok(()) = output_generation.changed() => {
+                return Err(anyhow!("stale process output request invalidated by sandbox restore (phase=read)"));
+            }
+
             v = &mut read_fut => v?,
             _ = term_exit_notifier.notified() => {
                 // Drain-after-exit rationale:
@@ -921,11 +929,17 @@ impl AgentService {
 
                 // Attempt to drain remaining buffered output after process exit
                 // Try reading with timeout
-                match timeout(deadline, &mut read_fut).await {
-                    Ok(v) => v?, // got data or EOF (empty)
-                    _ => {
-                        warn!(sl(), "exit-drain timeout, return EOF"; "container-id" => cid, "exec-id" => eid);
-                        Vec::new() // Return empty as EOF
+                tokio::select! {
+                    biased;
+                    Ok(()) = output_generation.changed() => {
+                        return Err(anyhow!("stale process output request invalidated by sandbox restore (phase=exit-drain)"));
+                    }
+                    result = timeout(deadline, &mut read_fut) => match result {
+                        Ok(v) => v?,
+                        Err(_) => {
+                            warn!(sl(), "exit-drain timeout, return EOF"; "container-id" => cid, "exec-id" => eid);
+                            Vec::new()
+                        }
                     }
                 }
             }
@@ -2129,6 +2143,25 @@ fn get_agent_details() -> AgentDetails {
     detail
 }
 
+// A restore can run between the two polls of a biased select. Hold the
+// generation read lock only for this poll, never while waiting for I/O.
+async fn read_current_output(
+    generation: tokio::sync::watch::Receiver<u64>,
+    read: impl Future<Output = Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    tokio::pin!(read);
+    poll_fn(|cx| {
+        let current = generation.borrow();
+        if current.has_changed() {
+            return std::task::Poll::Ready(Err(anyhow!(
+                "stale process output request invalidated by sandbox restore (phase=poll)"
+            )));
+        }
+        read.as_mut().poll(cx)
+    })
+    .await
+}
+
 async fn read_stream(reader: &Mutex<ReadHalf<PipeStream>>, l: usize) -> Result<Vec<u8>> {
     let mut content = vec![0u8; l];
 
@@ -3000,6 +3033,68 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn invalidation_between_select_branches_prevents_the_read() {
+        let (tx, mut generation) = tokio::sync::watch::channel(0);
+        let read = read_current_output(generation.clone(), async {
+            panic!("a stale request must not poll the pipe");
+        });
+        assert!(futures::poll!(Box::pin(generation.changed())).is_pending());
+        tx.send_modify(|value| *value += 1);
+        assert!(read
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stale process output"));
+    }
+
+    #[tokio::test]
+    async fn invalidating_pending_stdout_preserves_output_for_the_next_reader() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (mut ctr, _dir) = create_linuxcontainer();
+        let cid = ctr.id.clone();
+        let mut init =
+            Process::new(&logger, &oci::Process::default(), &cid, true, 4096, None).unwrap();
+        let stdout = init.get_writer(StreamType::Stdout).unwrap();
+        ctr.init_process_pid = init.pid;
+        ctr.processes.insert(cid.clone(), init);
+        sandbox.add_container(ctr);
+        let service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+        let req = protocols::agent::ReadStreamRequest {
+            container_id: cid.clone(),
+            len: 4,
+            ..Default::default()
+        };
+
+        // Poll the old request on an empty pipe before invalidating it.
+        let (old, ()) = tokio::join!(
+            biased;
+            timeout(Duration::from_secs(2), service.do_read_stream(&req, true)),
+            async {
+                let sandbox = service.sandbox.lock().await;
+                sandbox.containers[&cid].processes[&cid].invalidate_output_readers();
+            },
+        );
+        assert!(old
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("stale process output"));
+
+        stdout.lock().await.write_all(b"next").await.unwrap();
+        let next = timeout(Duration::from_secs(2), service.do_read_stream(&req, true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.data, b"next");
     }
 
     #[tokio::test]

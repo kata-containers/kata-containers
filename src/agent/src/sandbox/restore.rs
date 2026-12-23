@@ -61,7 +61,7 @@ impl Sandbox {
         }
 
         // Validate and reassert the Guest freezer state before changing IDs,
-        // files, or any container-indexed maps.
+        // files, output-reader generations, or container-indexed maps.
         for mapping in mappings {
             self.containers
                 .get(&mapping.old_id)
@@ -76,6 +76,15 @@ impl Sandbox {
 
         // Acquire the watcher lock before moving any IDs. No await after this.
         self.bind_watcher.rebind_containers(mappings).await?;
+
+        // A whole-VM restore also restores agent RPC tasks that were blocked while reading this process's output.
+        // Advancing this generation makes those stale readers stop before the restored process is resumed.
+        // The new shim subscribes to the new generation when it reconnects output.
+        for container in self.containers.values() {
+            for process in container.processes.values() {
+                process.invalidate_output_readers();
+            }
+        }
 
         for mapping in mappings {
             let old_id = &mapping.old_id;

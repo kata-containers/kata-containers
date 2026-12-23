@@ -24,8 +24,8 @@ use awaitgroup::WaitGroup;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{split, ReadHalf, WriteHalf};
-use tokio::sync::Mutex;
 use tokio::sync::Notify;
+use tokio::sync::{watch, Mutex};
 
 macro_rules! close_process_stream {
     ($self: ident, $stream:ident, $stream_type: ident) => {
@@ -104,6 +104,9 @@ pub struct Process {
     writers: HashMap<StreamType, Writer>,
 
     pub proc_io: Option<ProcessIo>,
+
+    // The VM snapshot contains the source shim's in-flight output RPC handlers.
+    output_generation_tx: watch::Sender<u64>,
 }
 
 pub trait ProcessOperations {
@@ -139,6 +142,7 @@ impl Process {
     ) -> Result<Self> {
         let logger = logger.new(o!("subsystem" => "process"));
         let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
+        let (output_generation_tx, _) = watch::channel(0);
 
         let mut p = Process {
             exec_id: String::from(id),
@@ -160,6 +164,7 @@ impl Process {
             oci: ocip.clone(),
             logger: logger.clone(),
             term_exit_notifier: Arc::new(Notify::new()),
+            output_generation_tx,
             readers: HashMap::new(),
             writers: HashMap::new(),
             proc_io,
@@ -197,6 +202,15 @@ impl Process {
     pub fn notify_term_close(&mut self) {
         let notify = self.term_exit_notifier.clone();
         notify.notify_waiters();
+    }
+
+    pub fn subscribe_output_generation(&self) -> watch::Receiver<u64> {
+        self.output_generation_tx.subscribe()
+    }
+
+    pub fn invalidate_output_readers(&self) {
+        self.output_generation_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub async fn close_stdin(&mut self) {
