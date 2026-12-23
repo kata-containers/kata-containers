@@ -27,10 +27,6 @@ import (
 
 func checkpointService(t *testing.T, sandbox *vcmock.Sandbox) (*service, error) {
 	t.Helper()
-	criRoot := t.TempDir()
-	previous := checkpointCRIPath
-	checkpointCRIPath = func(id string) string { return filepath.Join(criRoot, id) }
-	t.Cleanup(func() { checkpointCRIPath = previous })
 	s := &service{
 		id:         testSandboxID,
 		sandbox:    sandbox,
@@ -365,7 +361,7 @@ func TestCheckpointFallsBackToRequestPath(t *testing.T) {
 	assert.FileExists(t, filepath.Join(checkpointDir, checkpointStatsDumpFile))
 }
 
-func TestCheckpointWritesCRIContainerMetadata(t *testing.T) {
+func TestCheckpointWritesArtifactsToRequestedPath(t *testing.T) {
 	sandbox := &vcmock.Sandbox{
 		MockID:     testSandboxID,
 		PauseFunc:  func() error { return nil },
@@ -386,23 +382,14 @@ func TestCheckpointWritesCRIContainerMetadata(t *testing.T) {
 	assert.NoError(t, err)
 	prepareCheckpointVMSnapshot(t, s)
 
-	criRoot := t.TempDir()
-	oldCRIPath := checkpointCRIPath
-	checkpointCRIPath = func(containerID string) string {
-		return filepath.Join(criRoot, containerID)
-	}
-	defer func() {
-		checkpointCRIPath = oldCRIPath
-	}()
-
 	checkpointDir := t.TempDir()
 	_, err = s.Checkpoint(context.Background(), &taskAPI.CheckpointTaskRequest{ID: testContainerID, Path: checkpointDir})
 	assert.NoError(t, err)
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, checkpointConfigDumpFile))
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, checkpointSpecDumpFile))
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, checkpointStatusDumpFile))
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, checkpointStatusFile))
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, "memory"))
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, "state"))
-	assert.FileExists(t, filepath.Join(criRoot, testContainerID, checkpointStatsDumpFile))
+	assert.FileExists(t, filepath.Join(checkpointDir, checkpointConfigDumpFile))
+	assert.FileExists(t, filepath.Join(checkpointDir, checkpointSpecDumpFile))
+	assert.FileExists(t, filepath.Join(checkpointDir, checkpointStatusDumpFile))
+	assert.FileExists(t, filepath.Join(checkpointDir, checkpointStatusFile))
+	assert.FileExists(t, filepath.Join(checkpointDir, "memory"))
+	assert.FileExists(t, filepath.Join(checkpointDir, "state"))
+	assert.FileExists(t, filepath.Join(checkpointDir, checkpointStatsDumpFile))
 }

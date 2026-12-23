@@ -1503,52 +1503,35 @@ func checkpointPathsFromRequest(r *taskAPI.CheckpointTaskRequest) (checkpointPat
 }
 
 func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, paths checkpointPaths, blockDrives []checkpointBlockDrive, source *vc.RestoreSource) error {
-	criPath := checkpointCRIPath(c.id)
-	for _, dir := range []string{paths.ImagePath, paths.WorkPath, criPath} {
+	for _, dir := range []string{paths.ImagePath, paths.WorkPath} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}
 
-	// rootfs diffs were exported inside the pause window by the caller;
-	// fan them out to the CRI copy here.
-	for _, dir := range []string{criPath} {
-		for _, bd := range blockDrives {
-			if err := copyCheckpointFile(filepath.Join(paths.ImagePath, bd.File), filepath.Join(dir, bd.File)); err != nil {
-				return fmt.Errorf("copy rootfs diff %s to %s: %w", bd.File, dir, err)
-			}
-		}
+	if err := s.writeCheckpointVMSnapshot(paths.ImagePath); err != nil {
+		return err
 	}
 
-	for _, dir := range []string{paths.ImagePath, criPath} {
-		if err := s.writeCheckpointVMSnapshot(dir); err != nil {
-			return err
-		}
+	if err := writeCheckpointConfigDump(paths.ImagePath, c.id, blockDrives, source); err != nil {
+		return err
 	}
-
-	for _, dir := range []string{paths.ImagePath, criPath} {
-		if err := writeCheckpointConfigDump(dir, c.id, blockDrives, source); err != nil {
-			return err
-		}
-		if err := writeCheckpointSpecDump(dir, c.spec); err != nil {
-			return err
-		}
-		if err := s.writeCheckpointStatusDump(dir, c.id); err != nil {
-			return err
-		}
-		if err := s.writeContainerdStatusFile(dir, c.id); err != nil {
-			return err
-		}
+	if err := writeCheckpointSpecDump(paths.ImagePath, c.spec); err != nil {
+		return err
 	}
-	for _, dir := range []string{paths.WorkPath, criPath} {
-		if err := s.writeCheckpointStatsDump(ctx, dir, c.id); err != nil {
-			// Stats are telemetry only. The VM snapshot and restore metadata are
-			// already durable, and the agent may be reconnecting after SaveVM.
-			shimLog.WithFields(logrus.Fields{
-				"container": c.id,
-				"path":      dir,
-			}).WithError(err).Warn("checkpoint stats dump unavailable; continuing")
-		}
+	if err := s.writeCheckpointStatusDump(paths.ImagePath, c.id); err != nil {
+		return err
+	}
+	if err := s.writeContainerdStatusFile(paths.ImagePath, c.id); err != nil {
+		return err
+	}
+	if err := s.writeCheckpointStatsDump(ctx, paths.WorkPath, c.id); err != nil {
+		// Stats are telemetry only. The VM snapshot and restore metadata are
+		// already durable, and the agent may be reconnecting after SaveVM.
+		shimLog.WithFields(logrus.Fields{
+			"container": c.id,
+			"path":      paths.WorkPath,
+		}).WithError(err).Warn("checkpoint stats dump unavailable; continuing")
 	}
 	return nil
 }
@@ -1703,10 +1686,6 @@ func copyCheckpointFile(sourcePath, destinationPath string) (retErr error) {
 		return fmt.Errorf("publish checkpoint destination %s: %w", destinationPath, err)
 	}
 	return nil
-}
-
-var checkpointCRIPath = func(containerID string) string {
-	return filepath.Join("/var/lib/containerd/io.containerd.grpc.v1.cri/containers", containerID)
 }
 
 func writeCheckpointConfigDump(checkpointPath, containerID string, blockDrives []checkpointBlockDrive, source *vc.RestoreSource) error {
