@@ -480,7 +480,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[tokio::test]
-    async fn test_permissive_policies_allow_volume_stats() {
+    async fn test_permissive_policy_requests() {
         for (rego, allow_exec) in [
             (include_str!("../../../kata-opa/allow-all.rego"), true),
             (
@@ -490,13 +490,13 @@ mod tests {
         ] {
             let mut policy = AgentPolicy::new();
             policy.set_policy(rego).await.unwrap();
-            assert!(
-                policy
-                    .allow_request("VolumeStatsRequest", "{}")
-                    .await
-                    .unwrap()
-                    .0
-            );
+            for request in [
+                "VolumeStatsRequest",
+                "RebindSandboxRequest",
+                "ListInterfacesRequest",
+            ] {
+                assert!(policy.allow_request(request, "{}").await.unwrap().0);
+            }
             assert_eq!(
                 policy
                     .allow_request("ExecProcessRequest", "{}")
