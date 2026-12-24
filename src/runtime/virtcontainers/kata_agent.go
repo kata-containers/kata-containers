@@ -333,6 +333,7 @@ type kataAgent struct {
 
 	keepConn bool
 	dead     bool
+	stopped  atomic.Bool
 
 	// clientGen numbers the client builds: the initial connect is
 	// generation 0 and every successful reconnect bumps it. RPC callers
@@ -1184,6 +1185,8 @@ func setupStorages(ctx context.Context, sandbox *Sandbox) []*grpc.Storage {
 }
 
 func (k *kataAgent) stopSandbox(ctx context.Context, sandbox *Sandbox) error {
+	defer k.stopped.Store(true)
+
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "stopSandbox", kataAgentTracingTags)
 	defer span.End()
 
@@ -2606,7 +2609,10 @@ func (k *kataAgent) statsContainer(ctx context.Context, sandbox *Sandbox, c Cont
 }
 
 func (k *kataAgent) connect(ctx context.Context) error {
-	if k.dead.Load() {
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
+	}
+	if k.dead {
 		return errors.New("Dead agent")
 	}
 	// lockless quick pass
@@ -2620,8 +2626,8 @@ func (k *kataAgent) connect(ctx context.Context) error {
 	// This is for the first connection only, to prevent race
 	k.Lock()
 	defer k.Unlock()
-	if k.dead.Load() {
-		return errors.New("Dead agent")
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
 	}
 	if k.client != nil {
 		return nil
@@ -2652,11 +2658,18 @@ func (k *kataAgent) connect(ctx context.Context) error {
 // connection via the generation check - the abort is the signal that drives
 // them off the dead transport, not a verdict on their request.
 func (k *kataAgent) reconnectAtGen(ctx context.Context, failedGen uint64) error {
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
+	}
+
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "reconnect", kataAgentTracingTags)
 	defer span.End()
 
 	k.reconnectMu.Lock()
 	defer k.reconnectMu.Unlock()
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
+	}
 
 	if k.clientGen.Load() > failedGen {
 		// Already rebuilt past the caller's reset: ride the fresh client.

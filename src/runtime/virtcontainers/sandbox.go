@@ -1217,12 +1217,6 @@ func (s *Sandbox) Delete(ctx context.Context) error {
 		}
 	}
 
-	if !rootless.IsRootless() {
-		if err := s.resourceControllerDelete(); err != nil {
-			s.Logger().WithError(err).Errorf("failed to cleanup the %s resource controllers", s.sandboxController)
-		}
-	}
-
 	if s.monitor != nil {
 		s.monitor.stop()
 	}
@@ -1237,6 +1231,12 @@ func (s *Sandbox) Delete(ctx context.Context) error {
 
 	if err := s.cleanupEphemeralDisks(); err != nil {
 		s.Logger().WithError(err).Error("failed to cleanup ephemeral disks")
+	}
+
+	if !rootless.IsRootless() {
+		if err := s.resourceControllerDelete(); err != nil {
+			s.Logger().WithError(err).Errorf("failed to cleanup the %s resource controllers", s.sandboxController)
+		}
 	}
 
 	if rootless.IsRootless() {
