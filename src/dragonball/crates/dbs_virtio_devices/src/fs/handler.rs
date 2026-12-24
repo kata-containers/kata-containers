@@ -175,7 +175,7 @@ pub(crate) struct VirtioFsEpollHandler<
     pub(crate) config: Arc<Mutex<VirtioDeviceConfig<AS, Q, R>>>,
     server: Arc<Server<Arc<Vfs>>>,
     cache_handler: Option<CacheHandler>,
-    thread_pool: Option<ThreadPool>,
+    thread_pool: Option<Arc<ThreadPool>>,
     id: String,
     rate_limiter: RateLimiter,
     patch_rate_limiter_fd: EventFd,
@@ -195,20 +195,12 @@ where
         config: VirtioDeviceConfig<AS, Q, R>,
         fs: Arc<Vfs>,
         cache_handler: Option<CacheHandler>,
-        thread_pool_size: u16,
+        thread_pool: Option<Arc<ThreadPool>>,
         id: String,
         rate_limiter: RateLimiter,
         patch_rate_limiter_fd: EventFd,
         receiver: Option<mpsc::Receiver<(BucketUpdate, BucketUpdate)>>,
     ) -> Self {
-        let thread_pool = if thread_pool_size > 0 {
-            Some(ThreadPool::with_name(
-                "virtiofs-thread".to_string(),
-                thread_pool_size as usize,
-            ))
-        } else {
-            None
-        };
         Self {
             config: Arc::new(Mutex::new(config)),
             server: Arc::new(Server::new(fs)),

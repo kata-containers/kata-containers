@@ -27,4 +27,9 @@ pub const SECTOR_SIZE: u64 = (0x01u64) << (SECTOR_SHIFT as u64);
 pub(crate) enum KillEvent {
     Kill,
     BucketUpdate(BucketUpdate, BucketUpdate),
+    /// Stop submitting new requests and drain in-flight I/O; ack on the
+    /// contained sender once `pending_req_map` is empty (guest memory static).
+    Quiesce(std::sync::mpsc::Sender<()>),
+    /// Re-enable request processing after a `Quiesce`.
+    Resume,
 }
