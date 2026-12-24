@@ -40,6 +40,7 @@ vm-memory = { workspace = true }
 dbs-arch = { workspace = true }
 kvm-ioctls = { workspace = true }
 nix = { workspace = true }
+serde_json = { workspace = true }
 test-utils = { workspace = true }
 
 [lints.rust]

@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, Weak};
 use byteorder::{ByteOrder, LittleEndian};
 use dbs_device::resources::{DeviceResources, Resource, ResourceConstraint};
 use log::{debug, warn};
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, PciBus, Result};
 
@@ -329,7 +330,7 @@ impl PciInterruptPin {
 }
 
 /// Type of PCI Bars defined by the PCI specification.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum PciBarRegionType {
     /// 32-bit MMIO Bar.
     Memory32BitRegion = 0,
@@ -1120,6 +1121,62 @@ impl PciConfiguration {
     pub fn get_bar_programming_params(&mut self) -> Option<BarProgrammingParams> {
         self.bar_programming_params.take()
     }
+
+    /// Capture the guest-programmed configuration-space state for a snapshot.
+    ///
+    /// The full register file is saved (capabilities live outside `registers`
+    /// and are restored separately), plus each BAR's address and allocation
+    /// flag. Static fields (BAR size/type, identity registers) are saved too so
+    /// restore can refuse a mismatched device layout.
+    pub fn save_state(&self) -> crate::persist::PciConfigurationState {
+        crate::persist::PciConfigurationState {
+            registers: self.registers.to_vec(),
+            bars: self
+                .bars
+                .iter()
+                .map(|bar| crate::persist::PciBarSnapshot {
+                    addr: bar.addr,
+                    size: bar.size,
+                    type_: bar.type_,
+                    allocated: bar.allocated,
+                })
+                .collect(),
+        }
+    }
+
+    /// Restore guest-programmed configuration-space state onto a freshly
+    /// created configuration with the same BAR layout.
+    ///
+    /// Guest-writable register bits are merged back through `writable_bits` so
+    /// host-owned read-only bits (identity, class, BAR type) always come from
+    /// the fresh device. BAR addresses are assigned directly, deliberately
+    /// bypassing `write_device_bar_reg`/`detect_bar_programming` so no bus
+    /// resource reallocation is triggered: the bus resources were already
+    /// (re)allocated when the device was re-created for restore.
+    pub fn restore_state(&mut self, state: &crate::persist::PciConfigurationState) -> Result<()> {
+        if state.registers.len() != NUM_CONFIGURATION_REGISTERS {
+            return Err(Error::InvalidSnapshotState(
+                "configuration register count mismatch",
+            ));
+        }
+        if state.bars.len() != NUM_BAR_REGS + 1 {
+            return Err(Error::InvalidSnapshotState("BAR count mismatch"));
+        }
+        for (i, bar) in state.bars.iter().enumerate() {
+            if self.bars[i].size != bar.size || self.bars[i].type_ != bar.type_ {
+                return Err(Error::InvalidSnapshotState("BAR layout mismatch"));
+            }
+        }
+        for (i, reg) in state.registers.iter().enumerate() {
+            self.registers[i] =
+                (self.registers[i] & !self.writable_bits[i]) | (reg & self.writable_bits[i]);
+        }
+        for (i, bar) in state.bars.iter().enumerate() {
+            self.bars[i].addr = bar.addr;
+            self.bars[i].allocated = bar.allocated;
+        }
+        Ok(())
+    }
 }
 
 // Implement PCI Bus resource allocation/free.
@@ -1448,6 +1505,46 @@ pub(crate) mod tests {
         fn pci_capability_type(&self) -> PciCapabilityId {
             PciCapabilityId::Test
         }
+    }
+
+    #[test]
+    fn test_pci_configuration_save_restore() {
+        let bar = PciBarConfiguration::new(
+            0,
+            0x1000,
+            PciBarRegionType::Memory32BitRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        );
+        let mut src = create_new_config(&Arc::new(PciBus::new(0)));
+        src.add_device_bar(&bar).unwrap();
+        // Guest writes the command register (writable, no bus side effects).
+        src.write_config(0x04, &0x0000_0007u32.to_le_bytes());
+        let saved = src.save_state();
+
+        // Fresh config with the same BAR layout; restore merges guest bits.
+        let mut dst = create_new_config(&Arc::new(PciBus::new(0)));
+        dst.add_device_bar(&bar).unwrap();
+        dst.restore_state(&saved).unwrap();
+        assert_eq!(dst.save_state(), saved);
+        assert_eq!(dst.registers[1] & 0xffff, 0x0007); // command restored
+        assert_eq!(dst.registers[0], src.registers[0]); // identity preserved
+
+        // A mismatched BAR layout is refused.
+        let mut other = create_new_config(&Arc::new(PciBus::new(0)));
+        other
+            .add_device_bar(&PciBarConfiguration::new(
+                0,
+                0x2000,
+                PciBarRegionType::Memory32BitRegion,
+                PciBarPrefetchable::NotPrefetchable,
+            ))
+            .unwrap();
+        assert!(other.restore_state(&saved).is_err());
+
+        // A wrong register-vector length is refused.
+        let mut bad = saved.clone();
+        bad.registers.pop();
+        assert!(dst.restore_state(&bad).is_err());
     }
 
     #[test]
