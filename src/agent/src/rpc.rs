@@ -973,6 +973,23 @@ fn mem_agent_compactconfig_to_compact_optionconfig(
 
 #[async_trait]
 impl agent_ttrpc::AgentService for AgentService {
+    async fn rebind_sandbox(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::RebindSandboxRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "rebind_sandbox", req);
+        let policy_state = is_allowed_stateful(&req).await?;
+        self.sandbox
+            .lock()
+            .await
+            .rebind_sandbox(&req.sandbox_id, &req.containers, &req.hostname, req.dns)
+            .await
+            .map_err(|err| ttrpc_error(ttrpc::Code::FAILED_PRECONDITION, err))?;
+        policy_state.commit().await?;
+        Ok(Empty::new())
+    }
+
     async fn create_container(
         &self,
         ctx: &TtrpcContext,
@@ -1819,6 +1836,10 @@ impl agent_ttrpc::AgentService for AgentService {
             .await
             .map_ttrpc_err(ttrpc::Code::INTERNAL, "")?;
 
+        let container_id = container_id
+            .read()
+            .map_err(|_| ttrpc_error(ttrpc::Code::INTERNAL, "OOM identity lock poisoned"))?
+            .clone();
         info!(sl(), "get_oom_event return {}", &container_id);
 
         let mut resp = OOMEvent::new();
@@ -2247,6 +2268,7 @@ async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<
     }
 
     sandbox.container_mounts.remove(cid);
+    sandbox.oom_ids.remove(cid);
     sandbox.containers.remove(cid);
     // Remove any host -> guest mappings for this container
     sandbox.pcimap.remove(cid);
@@ -2935,6 +2957,33 @@ mod tests {
 
         sandbox.containers.remove("target");
         check_container_id(&sandbox, "source").unwrap();
+    }
+
+    #[tokio::test]
+    async fn rebind_rejects_a_pending_create_until_cancelled() {
+        skip_if_not_root!();
+        let mut sandbox = Sandbox::new(&slog_scope::logger()).unwrap();
+        let (ctr, _dir) = create_linuxcontainer();
+        let mapping = protocols::agent::ContainerIDMapping {
+            old_id: ctr.id.clone(),
+            new_id: "target".into(),
+            ..Default::default()
+        };
+        sandbox.add_container(ctr);
+        let token = sandbox.reserve_create("target").unwrap();
+        let mut pending = Box::pin(async move {
+            let _token = token;
+            std::future::pending::<()>().await;
+        });
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        assert!(sandbox.reserve_create("target").is_err());
+        let err = sandbox
+            .rebind_sandbox("sandbox", &[mapping], "", vec![])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("being created"));
+        drop(pending);
+        sandbox.reserve_create("target").unwrap();
     }
 
     fn create_linuxcontainer() -> (LinuxContainer, TempDir) {
@@ -4177,8 +4226,12 @@ COMMIT
             let s = agent_service.sandbox.lock().await;
             s.event_tx.as_ref().unwrap().clone()
         };
-        tx.send("container-1".to_string()).await.unwrap();
-        tx.send("container-2".to_string()).await.unwrap();
+        tx.send(Arc::new(std::sync::RwLock::new("container-1".to_string())))
+            .await
+            .unwrap();
+        tx.send(Arc::new(std::sync::RwLock::new("container-2".to_string())))
+            .await
+            .unwrap();
 
         let result1 = tokio::time::timeout(std::time::Duration::from_secs(5), handle1).await;
         let result2 = tokio::time::timeout(std::time::Duration::from_secs(5), handle2).await;
