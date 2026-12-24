@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 use std::{thread, time};
 
@@ -123,6 +123,7 @@ pub struct Sandbox {
     pub id: String,
     pub hostname: String,
     pub containers: HashMap<String, LinuxContainer>,
+    creating: HashMap<String, Weak<()>>,
     pub network: Network,
     pub mounts: Vec<String>,
     pub container_mounts: HashMap<String, Vec<String>>,
@@ -161,6 +162,7 @@ impl Sandbox {
             hostname: String::new(),
             network: Network::new(),
             containers: HashMap::new(),
+            creating: HashMap::new(),
             mounts: Vec::new(),
             container_mounts: HashMap::new(),
             container_verity_devices: HashMap::new(),
@@ -326,6 +328,18 @@ impl Sandbox {
         }
 
         Ok(())
+    }
+
+    // Only the create future owns the reservation. Cancellation releases it
+    // without needing to take the sandbox lock in Drop.
+    pub(crate) fn reserve_create(&mut self, cid: &str) -> Result<Arc<()>> {
+        self.creating.retain(|_, token| token.strong_count() != 0);
+        if self.creating.contains_key(cid) {
+            return Err(anyhow!("container {cid} is being created"));
+        }
+        let token = Arc::new(());
+        self.creating.insert(cid.to_owned(), Arc::downgrade(&token));
+        Ok(token)
     }
 
     pub fn add_container(&mut self, c: LinuxContainer) {

@@ -277,6 +277,11 @@ impl AgentService {
         let cid = req.container_id.clone();
 
         kata_sys_util::validate::verify_id(&cid)?;
+        let _reservation = {
+            let mut sandbox = self.sandbox.lock().await;
+            check_container_id(&sandbox, &cid)?;
+            sandbox.reserve_create(&cid)?
+        };
 
         let use_sandbox_pidns = req.sandbox_pidns();
 
@@ -2548,6 +2553,20 @@ async fn do_add_swap_path(req: &AddSwapPathRequest) -> Result<()> {
     Ok(())
 }
 
+// Rebinding changes the public ID but keeps the original bundle mounted.
+fn check_container_id(sandbox: &Sandbox, cid: &str) -> Result<()> {
+    let bundle = Path::new(CONTAINER_BASE).join(cid);
+    if sandbox.containers.contains_key(cid)
+        || sandbox
+            .containers
+            .values()
+            .any(|c| Path::new(&c.root) == bundle)
+    {
+        bail!("container ID or bundle {cid} is already in use");
+    }
+    Ok(())
+}
+
 // Setup container bundle under CONTAINER_BASE, which is cleaned up
 // before removing a container.
 // - bundle path is /<CONTAINER_BASE>/<cid>/
@@ -2899,6 +2918,23 @@ mod tests {
             rootless_cgroup: false,
             container_name: "".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn rebound_container_keeps_its_bundle_until_removal() {
+        skip_if_not_root!();
+        let mut sandbox = Sandbox::new(&slog_scope::logger()).unwrap();
+        let (mut ctr, _dir) = create_linuxcontainer();
+        ctr.root = format!("{CONTAINER_BASE}/source");
+        ctr.id = "target".into();
+        sandbox.add_container(ctr);
+
+        assert!(check_container_id(&sandbox, "source").is_err());
+        assert!(check_container_id(&sandbox, "target").is_err());
+        check_container_id(&sandbox, "other").unwrap();
+
+        sandbox.containers.remove("target");
+        check_container_id(&sandbox, "source").unwrap();
     }
 
     fn create_linuxcontainer() -> (LinuxContainer, TempDir) {
