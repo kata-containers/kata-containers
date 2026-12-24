@@ -118,8 +118,9 @@ pod_sandboxer() {
 	local tampered_yaml_file="${BATS_TEST_TMPDIR}/pod-erofs-dmverity-probe-tampered.yaml"
 	zero_hash=$(printf '0%.0s' {1..64})
 	initdata=$(get_cc_init_data_annotation_from_yaml "${yaml_file}" | base64 -d | gzip -d)
-	tampered_initdata=$(sed -E \
-		"0,/(X-kata\.dmverity\.roothash=)[0-9a-f]{64}/s//\1${zero_hash}/" <<< "${initdata}")
+	# The last root hash is a workload layer's; the first can be the pause image's.
+	tampered_initdata=$(sed -Ez \
+		"s/(.*X-kata\.dmverity\.roothash=)[0-9a-f]{64}/\1${zero_hash}/" <<< "${initdata}")
 	[[ "${tampered_initdata}" != "${initdata}" ]] || \
 		die "no layer root hash found in the generated policy"
 
