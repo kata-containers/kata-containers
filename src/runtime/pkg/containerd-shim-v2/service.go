@@ -1590,19 +1590,25 @@ func exportRootfsDiff(checkpointPath string, d vc.ContainerBlockDrive) (result r
 	}
 	name := fmt.Sprintf("rootfs-diff.%s", d.BlockDriveID)
 	dst := filepath.Join(checkpointPath, name)
-	// bs=4M keeps the dd runtime bounded on multi-GB devices while
-	// conv=sparse preserves hole structure of the thin device.
+	if result, ok := exportRootfsDiffWithThin(d, stat, dst, name); ok {
+		return result
+	}
+	started := time.Now()
+	// Keep the existing dd path as the compatibility fallback for non-thin
+	// sources and for any unavailable or failed dm-thin tooling.
 	cmd := sysexec.Command("dd", fmt.Sprintf("if=%s", d.DriveFile), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse,noerror")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.Remove(dst)
 		return rootfsDiffExport{err: fmt.Errorf("%w: %s", err, string(out))}
 	}
 	shimLog.WithFields(logrus.Fields{
-		"container":    d.ContainerID,
-		"block_drive":  d.BlockDriveID,
-		"drive_file":   d.DriveFile,
-		"export":       dst,
-		"device_bytes": stat.Size(),
+		"container":     d.ContainerID,
+		"block_drive":   d.BlockDriveID,
+		"drive_file":    d.DriveFile,
+		"export":        dst,
+		"export_method": "dd",
+		"device_bytes":  stat.Size(),
+		"elapsed_ms":    time.Since(started).Milliseconds(),
 	}).Info("checkpoint rootfs diff exported")
 	return rootfsDiffExport{drive: checkpointBlockDrive{
 		ContainerID:  d.ContainerID,
