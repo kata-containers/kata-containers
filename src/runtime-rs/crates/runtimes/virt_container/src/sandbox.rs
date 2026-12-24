@@ -924,8 +924,16 @@ impl VirtSandbox {
     /// save the state so everything construction made is recorded, then
     /// attach, which acts on the host and primes the cold-plugged devices.
     async fn setup_network_before_start_vm(&self, sandbox_config: &SandboxConfig) -> Result<()> {
+        if self.is_factory_enabled() {
+            let hv = self.hypervisor.hypervisor_config().await;
+            if hv.vm_template.boot_to_be_template && hv.network_info.preplug_network {
+                let device_manager = self.resource_manager.get_device_manager().await;
+                return resource::network::attach_template_network(&device_manager).await;
+            }
+        }
+
         let network_env = sandbox_config.network_env.clone();
-        if network_env.network_created || self.should_defer_network().await? {
+        if network_env.created_netns().is_some() || self.should_defer_network().await? {
             return Ok(());
         }
         let Some(ResourceConfig::Network(network_resource)) =
@@ -1380,6 +1388,11 @@ impl VirtSandbox {
 
     async fn should_defer_network(&self) -> Result<bool> {
         if !self.is_factory_enabled() {
+            return Ok(false);
+        }
+        // A snapshotted NIC needs its TAP before device activation is replayed.
+        let hv = self.hypervisor.hypervisor_config().await;
+        if hv.restores_preplugged_network() {
             return Ok(false);
         }
 

@@ -68,7 +68,7 @@ acpi = []
 atomic-guest-memory = ["vm-memory/backend-atomic"]
 hotplug = ["virtio-vsock"]
 virtio-blk = ["dbs-virtio-devices/virtio-blk", "virtio-queue"]
-virtio-net = ["dbs-virtio-devices/virtio-net", "virtio-queue"]
+virtio-net = ["dbs-virtio-devices/virtio-net", "nix/net", "virtio-queue"]
 virtio-vsock = ["dbs-virtio-devices/virtio-vsock", "virtio-queue"]
 # virtio-fs only work on atomic-guest-memory
 host-device = ["dep:dbs-pci", "dep:vfio-bindings", "dep:vfio-ioctls"]

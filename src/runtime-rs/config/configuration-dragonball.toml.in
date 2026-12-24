@@ -170,6 +170,11 @@ disable_nesting_checks = false
 # Default false
 disable_vhost_net = false
 
+# Include one eth0 in the VM template. Requires disable_vhost_net = true.
+# Each restored sandbox must supply one eth0 with its own TAP and guest MAC
+# and the default virtio-net queue size (256). Recreate the template after changes.
+preplug_network = false
+
 #
 # Default entropy source.
 # The path to a host source of entropy (including a real hardware RNG)

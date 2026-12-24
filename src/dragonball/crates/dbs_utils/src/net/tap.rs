@@ -100,6 +100,17 @@ fn build_terminated_if_name(if_name: &str) -> Result<[u8; IFACE_NAME_MAX_LEN]> {
 }
 
 impl Tap {
+    /// Open one queue, matching the mode of a pre-existing TAP.
+    pub fn open_single_queue(if_name: &str) -> Result<Tap> {
+        match Self::open_named(if_name, false) {
+            // TUNSETIFF requires IFF_MULTI_QUEUE even when using only one queue.
+            Err(Error::CreateTap(err)) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Self::open_named(if_name, true)
+            }
+            result => result,
+        }
+    }
+
     /// Create a TUN/TAP device given the interface name.
     /// # Arguments
     ///

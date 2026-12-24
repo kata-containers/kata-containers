@@ -150,6 +150,12 @@ configuration-file option** in the Go runtime.
     the `runtime-rs` QEMU templates (they remain relevant for hypervisors
     that do support guest swap).
 
+### `[hypervisor.dragonball]`
+
+| Option | Purpose in `runtime-rs` |
+| --- | --- |
+| `preplug_network` | Include one `eth0` in the VM template to skip network hotplug on restore. Defaults to `false`. Set `disable_vhost_net = true` and recreate the template. Each sandbox must supply its own TAP and guest MAC for `eth0` with the default queue size (256). |
+
 ### `[hypervisor.clh]`
 
 | Option | Purpose in `runtime-rs` |
