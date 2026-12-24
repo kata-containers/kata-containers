@@ -1150,22 +1150,6 @@ impl ResourceManagerInner {
             }
         }
 
-        if !steps.cgroup {
-            info!(sl!(), "begin cgroup cleanup");
-            match self
-                .cgroups_resource
-                .delete()
-                .await
-                .context("delete cgroup")
-            {
-                Ok(()) => {
-                    steps.cgroup = true;
-                    info!(sl!(), "cgroup cleanup finished");
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-
         // cleanup sandbox bind mounts: setup = false
         if !steps.bind_mounts {
             match self
@@ -1235,6 +1219,24 @@ impl ResourceManagerInner {
                 .context("cleanup ephemeral disks")
             {
                 Ok(()) => steps.ephemeral_disks = true,
+                Err(e) => errors.push(e),
+            }
+        }
+
+        // Stop share-fs daemons (virtiofsd, nydusd) before removing the
+        // sandbox and overhead cgroups they inherited from the runtime.
+        if steps.share_fs_daemon && !steps.cgroup {
+            info!(sl!(), "begin cgroup cleanup");
+            match self
+                .cgroups_resource
+                .delete()
+                .await
+                .context("delete cgroup")
+            {
+                Ok(()) => {
+                    steps.cgroup = true;
+                    info!(sl!(), "cgroup cleanup finished");
+                }
                 Err(e) => errors.push(e),
             }
         }
@@ -1707,5 +1709,214 @@ mod tests {
             MAJOR,
             MINOR
         ));
+    }
+
+    mod cleanup_order_tests {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use agent::{kata::KataAgent, Storage};
+        use anyhow::{anyhow, Result};
+        use async_trait::async_trait;
+        use hypervisor::{device::device_manager::DeviceManager, qemu::Qemu, Hypervisor};
+        use kata_types::config::TomlConfig;
+        use persist::sandbox_persist::Persist;
+        use tokio::sync::{Mutex, RwLock};
+
+        use crate::cgroups::{cgroup_persist::CgroupState, CgroupArgs, CgroupsResource};
+        use crate::cpu_mem::{cpu::CpuResource, mem::MemResource};
+        use crate::rootfs::RootFsResource;
+        use crate::share_fs::{
+            MountedInfo, ShareFs, ShareFsMount, ShareFsMountResult, ShareFsRootfsConfig,
+            ShareFsVolumeConfig,
+        };
+        use crate::volume::VolumeResource;
+
+        use super::super::{ResourceCleanupSteps, ResourceManagerInner};
+
+        struct RecordingShareFsMount {
+            events: std::sync::Mutex<Vec<&'static str>>,
+            cleanup_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ShareFsMount for RecordingShareFsMount {
+            async fn share_rootfs(
+                &self,
+                _config: &ShareFsRootfsConfig,
+            ) -> Result<ShareFsMountResult> {
+                unreachable!()
+            }
+
+            async fn share_volume(
+                &self,
+                _config: &ShareFsVolumeConfig,
+            ) -> Result<ShareFsMountResult> {
+                unreachable!()
+            }
+
+            async fn upgrade_to_rw(&self, _file_name: &str) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn downgrade_to_ro(&self, _file_name: &str) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn umount_volume(&self, _file_name: &str) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn umount_rootfs(&self, _config: &ShareFsRootfsConfig) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn cleanup(&self, _sid: &str) -> Result<()> {
+                self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+                self.events.lock().unwrap().push("share_fs_mount_cleanup");
+                Ok(())
+            }
+        }
+
+        struct RecordingShareFs {
+            fail_stop: AtomicBool,
+            stop_calls: AtomicUsize,
+            mount: Arc<RecordingShareFsMount>,
+            mounted_info: Arc<Mutex<HashMap<String, MountedInfo>>>,
+        }
+
+        #[async_trait]
+        impl ShareFs for RecordingShareFs {
+            fn get_share_fs_mount(&self) -> Arc<dyn ShareFsMount> {
+                self.mount.clone()
+            }
+
+            async fn setup_device_before_start_vm(
+                &self,
+                _h: &dyn Hypervisor,
+                _d: &RwLock<DeviceManager>,
+            ) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn setup_device_after_start_vm(
+                &self,
+                _h: &dyn Hypervisor,
+                _d: &RwLock<DeviceManager>,
+            ) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn get_storages(&self) -> Result<Vec<Storage>> {
+                unreachable!()
+            }
+
+            fn mounted_info_set(&self) -> Arc<Mutex<HashMap<String, MountedInfo>>> {
+                self.mounted_info.clone()
+            }
+
+            async fn stop(&self) -> Result<()> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_stop.load(Ordering::SeqCst) {
+                    self.mount.events.lock().unwrap().push("share_fs_stop_err");
+                    return Err(anyhow!("nydusd still stopping"));
+                }
+                self.mount.events.lock().unwrap().push("share_fs_stop_ok");
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn cleanup_waits_for_share_fs_daemon_before_deleting_cgroup() {
+            let sid = format!("test-cleanup-order-{}", std::process::id());
+            let hypervisor: Arc<dyn Hypervisor> = Arc::new(Qemu::new());
+            let agent = Arc::new(KataAgent::new(Default::default()));
+            let device_manager = Arc::new(RwLock::new(
+                DeviceManager::new(hypervisor.clone(), None).await.unwrap(),
+            ));
+            let cgroups_resource = CgroupsResource::restore(
+                CgroupArgs {
+                    sid: sid.clone(),
+                    config: TomlConfig::default(),
+                },
+                CgroupState {
+                    path: Some(format!("kata_nonexistent_test_sb/{sid}")),
+                    overhead_path: Some(format!("kata_nonexistent_test_ov/{sid}")),
+                    sandbox_cgroup_only: true,
+                },
+            )
+            .await
+            .unwrap();
+
+            let mount = Arc::new(RecordingShareFsMount {
+                events: std::sync::Mutex::new(Vec::new()),
+                cleanup_calls: AtomicUsize::new(0),
+            });
+            let share_fs = Arc::new(RecordingShareFs {
+                fail_stop: AtomicBool::new(true),
+                stop_calls: AtomicUsize::new(0),
+                mount: mount.clone(),
+                mounted_info: Arc::new(Mutex::new(HashMap::new())),
+            });
+
+            let manager = ResourceManagerInner {
+                sid,
+                toml_config: Arc::new(TomlConfig::default()),
+                agent,
+                hypervisor,
+                device_manager,
+                network: None,
+                network_applied: false,
+                share_fs: Some(share_fs.clone()),
+                nydus_share_fs: None,
+                rootfs_resource: RootFsResource::new(),
+                volume_resource: VolumeResource::new(),
+                cgroups_resource,
+                cpu_resource: CpuResource::default(),
+                mem_resource: MemResource::default(),
+                swap_resource: None,
+                cleanup_steps: Mutex::new(ResourceCleanupSteps::default()),
+                cleaned: AtomicBool::new(false),
+            };
+
+            // Pass 1: share_fs.stop() fails -> neither share_fs_mount nor cgroup deletion runs.
+            let err = manager.cleanup().await.unwrap_err();
+            assert!(format!("{err:#}").contains("1 resource cleanup step(s) failed"));
+            {
+                let steps = manager.cleanup_steps.lock().await;
+                assert!(!steps.share_fs_daemon);
+                assert!(!steps.share_fs_mount);
+                assert!(
+                    !steps.cgroup,
+                    "cgroup must not be deleted while share_fs daemon is still running"
+                );
+            }
+
+            // Pass 2: share_fs.stop() succeeds -> mount cleanup and cgroup deletion complete.
+            share_fs.fail_stop.store(false, Ordering::SeqCst);
+            manager.cleanup().await.unwrap();
+            {
+                let steps = manager.cleanup_steps.lock().await;
+                assert!(steps.share_fs_daemon);
+                assert!(steps.share_fs_mount);
+                assert!(steps.cgroup);
+            }
+            assert_eq!(share_fs.stop_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(mount.cleanup_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *mount.events.lock().unwrap(),
+                vec![
+                    "share_fs_stop_err",
+                    "share_fs_stop_ok",
+                    "share_fs_mount_cleanup"
+                ]
+            );
+
+            // Pass 3: idempotent retry does not repeat completed steps.
+            manager.cleanup().await.unwrap();
+            assert_eq!(share_fs.stop_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(mount.cleanup_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

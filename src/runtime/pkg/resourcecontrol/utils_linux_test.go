@@ -171,3 +171,167 @@ func TestDeviceToLinuxDevice(t *testing.T) {
 	assert.NotEmpty(dev.Access)
 	assert.True(dev.Allow)
 }
+
+func TestParseCgroupV2MountRoot(t *testing.T) {
+	assert := assert.New(t)
+
+	tests := []struct {
+		name      string
+		mountinfo string
+		expected  string
+	}{
+		{
+			name:      "standard root",
+			mountinfo: "29 24 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+			expected:  "/",
+		},
+		{
+			name:      "bind mounted subtree",
+			mountinfo: "42 30 0:25 /kubepods/pod1 /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+			expected:  "/kubepods/pod1",
+		},
+		{
+			name: "stacked mounts pick topmost",
+			mountinfo: "29 24 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n" +
+				"42 30 0:25 /kubepods/pod1 /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+			expected: "/kubepods/pod1",
+		},
+		{
+			name:      "v1 only",
+			mountinfo: "29 24 0:25 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+			expected:  "",
+		},
+		{
+			name:      "malformed line",
+			mountinfo: "malformed line without separator\n",
+			expected:  "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(tt.expected, parseCgroupV2MountRoot(tt.mountinfo))
+		})
+	}
+}
+
+func TestResolveCgroupV2Path(t *testing.T) {
+	assert := assert.New(t)
+
+	tests := []struct {
+		name       string
+		procCgroup string
+		mountRoot  string
+		expected   string
+	}{
+		{
+			name:       "systemd service",
+			procCgroup: "0::/system.slice/containerd.service\n",
+			mountRoot:  "/",
+			expected:   "/system.slice/containerd.service",
+		},
+		{
+			name:       "root cgroup",
+			procCgroup: "0::/\n",
+			mountRoot:  "/",
+			expected:   "/",
+		},
+		{
+			name:       "dind init",
+			procCgroup: "0::/init\n",
+			mountRoot:  "/",
+			expected:   "/init",
+		},
+		{
+			name:       "bind mount subpath",
+			procCgroup: "0::/kubepods/pod1/init\n",
+			mountRoot:  "/kubepods/pod1",
+			expected:   "/init",
+		},
+		{
+			name:       "bind mount exact root",
+			procCgroup: "0::/kubepods/pod1\n",
+			mountRoot:  "/kubepods/pod1",
+			expected:   "/",
+		},
+		{
+			name:       "bind mount prefix not boundary",
+			procCgroup: "0::/kubepods/pod10/init\n",
+			mountRoot:  "/kubepods/pod1",
+			expected:   "/kubepods/pod10/init",
+		},
+		{
+			name:       "outside cgroupns rejected",
+			procCgroup: "0::/../../host.slice\n",
+			mountRoot:  "/",
+			expected:   "",
+		},
+		{
+			name:       "v1 only",
+			procCgroup: "12:memory:/kubepods\n",
+			mountRoot:  "/",
+			expected:   "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(tt.expected, resolveCgroupV2Path(tt.procCgroup, tt.mountRoot))
+		})
+	}
+}
+
+func TestEvacuationCandidatesV2(t *testing.T) {
+	assert := assert.New(t)
+
+	// Origin leaf comes first, followed by ancestors up to "/", then PID 1 leaf.
+	// Excluded sandbox and overhead paths (and their subtrees) are filtered out.
+	candidates := EvacuationCandidatesV2(
+		"/pod/kata_sb",
+		"/system.slice/containerd.service",
+		"/init",
+		[]string{"/pod/kata_sb", "/kata_overhead/sb"},
+	)
+	assert.Equal([]string{
+		"/system.slice/containerd.service",
+		"/pod",
+		"/",
+		"/init",
+	}, candidates)
+
+	// Origin inside excluded overhead cgroup is skipped.
+	candidates = EvacuationCandidatesV2(
+		"/pod/kata_sb",
+		"/kata_overhead/sb/sub",
+		"/init",
+		[]string{"/pod/kata_sb", "/kata_overhead/sb"},
+	)
+	assert.Equal([]string{
+		"/pod",
+		"/",
+		"/init",
+	}, candidates)
+
+	// Duplicate origin == pid1 is deduplicated while preserving priority.
+	candidates = EvacuationCandidatesV2(
+		"/pod/kata_sb",
+		"/init",
+		"/init",
+		[]string{"/pod/kata_sb"},
+	)
+	assert.Equal([]string{
+		"/init",
+		"/pod",
+		"/",
+	}, candidates)
+
+	// Root "/" in excluded must not wipe out valid targets, and evacuating "/" yields nil.
+	candidates = EvacuationCandidatesV2(
+		"/kata_overhead/sb",
+		"/system.slice/containerd.service",
+		"/init",
+		[]string{"/", "/pod/kata_sb"},
+	)
+	assert.Contains(candidates, "/system.slice/containerd.service")
+	assert.Empty(EvacuationCandidatesV2("/", "/system.slice/containerd.service", "/init", nil))
+}

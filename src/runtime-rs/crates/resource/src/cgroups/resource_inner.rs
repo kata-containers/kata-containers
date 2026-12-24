@@ -32,7 +32,10 @@ use crate::ResourceUpdateOp;
 
 pub type CgroupManager = Box<dyn Manager>;
 
+const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
 const KILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const UNPOPULATED_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const POPULATED_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn procs_dir(cgroup: &dyn Manager) -> Option<PathBuf> {
     // The unified hierarchy ignores the subsystem, while every v1 hierarchy
@@ -63,6 +66,191 @@ fn read_procs(dir: &Path) -> Result<Vec<i32>> {
         .collect()
 }
 
+fn parse_cgroup2_mount_root(mountinfo: &str) -> Option<&str> {
+    // Iterate in reverse so stacked mounts resolve to the active top mount.
+    for line in mountinfo.lines().rev() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        if right.split_whitespace().next() != Some("cgroup2") {
+            continue;
+        }
+        let mut left_fields = left.split_whitespace();
+        let Some(mount_root) = left_fields.nth(3) else {
+            continue;
+        };
+        let Some(mount_point) = left_fields.next() else {
+            continue;
+        };
+        if mount_point == CGROUP_V2_ROOT {
+            return Some(mount_root);
+        }
+    }
+    None
+}
+
+fn resolve_cgroup_v2_dir(
+    cgroup_root: &Path,
+    proc_cgroup: &str,
+    mount_root: Option<&str>,
+) -> Option<PathBuf> {
+    let raw_rel = proc_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+
+    let mount_root = mount_root.unwrap_or("/");
+    let rel = if mount_root != "/" {
+        raw_rel
+            .strip_prefix(mount_root.trim_end_matches('/'))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .unwrap_or(raw_rel)
+    } else {
+        raw_rel
+    };
+
+    let rel_path = Path::new(rel.trim_start_matches('/'));
+    if rel_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    Some(cgroup_root.join(rel_path))
+}
+
+fn proc_cgroup_v2_dir(pid: i32) -> Option<PathBuf> {
+    let proc_cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok();
+    let mount_root = mountinfo.as_deref().and_then(parse_cgroup2_mount_root);
+    resolve_cgroup_v2_dir(Path::new(CGROUP_V2_ROOT), &proc_cgroup, mount_root)
+}
+
+fn pid_in_cgroup_v2(dir: &Path, pid: i32) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    if let Some(pid_dir) = proc_cgroup_v2_dir(pid) {
+        return Ok(pid_dir.starts_with(dir));
+    }
+    Ok(read_procs(dir)?.contains(&pid))
+}
+
+/// Ordered existing cgroups to move the runtime process into before removing `dir`.
+///
+/// Creating a synthetic sibling leaf (such as `kata-cgroupv2-cleanup`) leaks an
+/// untracked child cgroup inside `kata_overhead` or the pod cgroup (preventing
+/// parent `rmdir` with EBUSY) and violates systemd's single-writer rule inside
+/// `.slice` units. Instead, prefer returning the runtime to the exact leaf
+/// cgroup it started in before `CgroupsResourceInner::new()` moved it (for
+/// example `containerd.service` or `/init`), falling back to writable ancestors
+/// up to `/sys/fs/cgroup` and finally PID 1's leaf cgroup inside a cgroup
+/// namespace if the original caller scope was removed.
+fn evacuation_candidates_v2(
+    cgroup_root: &Path,
+    dir: &Path,
+    origin_cgroup: Option<&Path>,
+    pid1_cgroup: Option<&Path>,
+    excluded: &[PathBuf],
+) -> Vec<PathBuf> {
+    if dir == cgroup_root {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+    let mut push = |candidate: &Path| {
+        if !candidate.starts_with(cgroup_root) {
+            return;
+        }
+        if candidate.starts_with(dir)
+            || excluded
+                .iter()
+                .any(|ex| ex.as_path() != cgroup_root && candidate.starts_with(ex))
+        {
+            return;
+        }
+        let owned = candidate.to_path_buf();
+        if !candidates.contains(&owned) {
+            candidates.push(owned);
+        }
+    };
+
+    if let Some(origin) = origin_cgroup {
+        push(origin);
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        if !ancestor.starts_with(cgroup_root) {
+            break;
+        }
+        push(ancestor);
+    }
+    if let Some(pid1) = pid1_cgroup {
+        push(pid1);
+    }
+
+    candidates
+}
+
+fn write_cgroup_procs(procs_path: &Path, pid: i32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().write(true).open(procs_path)?;
+    file.write_all(format!("{pid}\n").as_bytes())
+}
+
+fn move_pid_to_first_writable(dir: &Path, pid: i32, candidates: &[PathBuf]) -> Result<PathBuf> {
+    let mut attempt_errors = Vec::new();
+    for target in candidates {
+        let procs = target.join("cgroup.procs");
+        match write_cgroup_procs(&procs, pid) {
+            Ok(()) => return Ok(target.clone()),
+            Err(err) => attempt_errors.push(format!("{}: {err}", procs.display())),
+        }
+    }
+
+    Err(anyhow!(
+        "failed to move runtime pid {} out of {} (tried [{}])",
+        pid,
+        dir.display(),
+        attempt_errors.join(", ")
+    ))
+}
+
+fn evacuate_pid_from_cgroup_v2(
+    cgroup: &dyn Manager,
+    pid: i32,
+    origin_cgroup: Option<&Path>,
+    excluded: &[PathBuf],
+) -> Result<()> {
+    if !cgroup.v2() {
+        return Ok(());
+    }
+
+    let dir = procs_dir(cgroup).context("no cgroup.procs for the runtime cgroup")?;
+    let cgroup_root = Path::new(CGROUP_V2_ROOT);
+    if dir == cgroup_root || !pid_in_cgroup_v2(&dir, pid)? {
+        return Ok(());
+    }
+
+    let pid1_cgroup = proc_cgroup_v2_dir(1);
+    let candidates = evacuation_candidates_v2(
+        cgroup_root,
+        &dir,
+        origin_cgroup,
+        pid1_cgroup.as_deref(),
+        excluded,
+    );
+    let target = move_pid_to_first_writable(&dir, pid, &candidates)?;
+    info!(
+        sl!(),
+        "moved runtime (pid {}) out of {} to {}",
+        pid,
+        dir.display(),
+        target.display()
+    );
+    Ok(())
+}
+
 /// An empty cgroup.procs does not imply populated 0: exiting threads can still
 /// hold memory and keep the cgroup busy. Cgroup v1 has no cgroup.events.
 fn is_populated(dir: &Path) -> Result<bool> {
@@ -76,9 +264,27 @@ fn is_populated(dir: &Path) -> Result<bool> {
         .any(|line| line.split_whitespace().eq(["populated", "1"])))
 }
 
+async fn wait_unpopulated_if_procs_empty(dir: &Path, timeout: Duration) -> Result<()> {
+    if !read_procs(dir)?.is_empty() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    while is_populated(dir)? && tokio::time::Instant::now() < deadline {
+        sleep(UNPOPULATED_POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
 async fn empty_cgroup(cgroup: &dyn Manager, deadline: tokio::time::Instant) -> Result<()> {
     let dir = procs_dir(cgroup).context("no cgroup.procs for the sandbox cgroup")?;
+    let self_pid = process::id() as i32;
     loop {
+        if cgroup.v2() && pid_in_cgroup_v2(&dir, self_pid)? {
+            return Err(anyhow!(
+                "refusing to kill {}, the runtime runs in it",
+                dir.display()
+            ));
+        }
         let procs = read_procs(&dir)?;
         if procs.is_empty() {
             if !is_populated(&dir)? {
@@ -90,7 +296,7 @@ async fn empty_cgroup(cgroup: &dyn Manager, deadline: tokio::time::Instant) -> R
             sleep(KILL_POLL_INTERVAL).await;
             continue;
         }
-        if procs.contains(&(process::id() as i32)) {
+        if procs.contains(&self_pid) {
             return Err(anyhow!(
                 "refusing to kill {}, the runtime runs in it",
                 dir.display()
@@ -149,6 +355,9 @@ pub(crate) struct CgroupsResourceInner {
     resources: HashMap<String, LinuxResources>,
     sandbox_cgroup: CgroupManager,
     overhead_cgroup: Option<CgroupManager>,
+    /// The cgroup v2 directory the runtime belonged to before joining the
+    /// overhead or sandbox cgroup (`None` on cgroup v1 or after `restore`).
+    runtime_cgroup: Option<PathBuf>,
     /// User-facing config knob: whether vCPU pinning is allowed at all.
     /// Comes from TOML `enable_vcpus_pinning` or the per-pod annotation.
     enable_vcpus_pinning: bool,
@@ -231,11 +440,7 @@ impl CgroupsResourceInner {
             .context("resolve sandbox cgroup path for runtime placement")?;
         let procs_path = format!("{}/cgroup.procs", dir.trim_end_matches('/'));
         let pid = process::id();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&procs_path)
-            .with_context(|| format!("open sandbox cgroup.procs {procs_path}"))?;
-        std::io::Write::write_all(&mut file, format!("{pid}\n").as_bytes())
+        write_cgroup_procs(Path::new(&procs_path), pid as i32)
             .with_context(|| format!("move runtime pid {pid} into sandbox cgroup {procs_path}"))?;
         info!(
             sl!(),
@@ -306,6 +511,10 @@ impl CgroupsResourceInner {
             Self::ensure_cgroup_subsystem(cgroup.subsystems())?;
         }
 
+        let runtime_cgroup = ((overhead_cgroup.is_some() || attach_runtime) && sandbox_cgroup.v2())
+            .then(|| proc_cgroup_v2_dir(process::id() as i32))
+            .flatten();
+
         // The runtime is prioritized to be added to the overhead cgroup.
         let pid = CgroupPid::from(process::id() as u64);
         if let Some(overhead_cgroup) = overhead_cgroup.as_mut() {
@@ -330,6 +539,7 @@ impl CgroupsResourceInner {
             resources: HashMap::new(),
             sandbox_cgroup,
             overhead_cgroup,
+            runtime_cgroup,
             enable_vcpus_pinning: config.enable_vcpus_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -345,6 +555,7 @@ impl CgroupsResourceInner {
             resources: HashMap::new(),
             sandbox_cgroup,
             overhead_cgroup,
+            runtime_cgroup: None,
             enable_vcpus_pinning: config.enable_vcpus_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -612,12 +823,43 @@ impl CgroupsResourceInner {
         Ok(())
     }
 
+    async fn destroy_cgroup(
+        cgroup: &mut CgroupManager,
+        pid: i32,
+        origin_cgroup: Option<&Path>,
+        excluded: &[PathBuf],
+    ) -> Result<()> {
+        evacuate_pid_from_cgroup_v2(cgroup.as_ref(), pid, origin_cgroup, excluded)?;
+
+        if cgroup.v2() && !cgroup.systemd() {
+            if let Some(dir) = procs_dir(cgroup.as_ref()) {
+                let init_dir = dir.join("init");
+                if init_dir.exists() && read_procs(&init_dir)?.is_empty() {
+                    wait_unpopulated_if_procs_empty(&init_dir, POPULATED_WAIT_TIMEOUT).await?;
+                    let _ = fs::remove_dir(&init_dir);
+                }
+                wait_unpopulated_if_procs_empty(&dir, POPULATED_WAIT_TIMEOUT).await?;
+            }
+        }
+
+        cgroup.destroy().map_err(Into::into)
+    }
+
     pub(crate) async fn delete(&mut self) -> Result<()> {
         let mut errors = Vec::new();
+        let pid = process::id() as i32;
+        let cgroup_root = Path::new(CGROUP_V2_ROOT);
+        let excluded: Vec<PathBuf> = std::iter::once(self.sandbox_cgroup.as_ref())
+            .chain(self.overhead_cgroup.as_deref())
+            .filter(|cg| cg.v2())
+            .filter_map(procs_dir)
+            .filter(|dir| dir.as_path() != cgroup_root)
+            .collect();
+        let origin_cgroup = self.runtime_cgroup.as_deref();
+
         if !self.sandbox_cgroup_deleted {
-            match self
-                .sandbox_cgroup
-                .destroy()
+            match Self::destroy_cgroup(&mut self.sandbox_cgroup, pid, origin_cgroup, &excluded)
+                .await
                 .context("destroy sandbox cgroup")
             {
                 Ok(()) => self.sandbox_cgroup_deleted = true,
@@ -627,7 +869,10 @@ impl CgroupsResourceInner {
 
         if !self.overhead_cgroup_deleted {
             if let Some(overhead_cgroup) = self.overhead_cgroup.as_mut() {
-                match overhead_cgroup.destroy().context("destroy overhead cgroup") {
+                match Self::destroy_cgroup(overhead_cgroup, pid, origin_cgroup, &excluded)
+                    .await
+                    .context("destroy overhead cgroup")
+                {
                     Ok(()) => self.overhead_cgroup_deleted = true,
                     Err(e) => errors.push(e),
                 }
@@ -796,6 +1041,7 @@ mod tests {
             resources: HashMap::new(),
             sandbox_cgroup: Box::new(FsManager::new("test_sandbox_cgroup_pinning").unwrap()),
             overhead_cgroup: None,
+            runtime_cgroup: None,
             enable_vcpus_pinning: enable_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -1010,5 +1256,534 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("the runtime runs in it"));
+    }
+
+    #[rstest]
+    #[case::standard_root(
+        "34 21 0:28 / /sys/fs/cgroup rw,relatime shared:8 - cgroup2 none rw\n",
+        Some("/")
+    )]
+    #[case::bind_mounted_subtree(
+        "99 80 0:28 /docker/abc123 /sys/fs/cgroup rw,relatime - cgroup2 cgroup2 rw\n",
+        Some("/docker/abc123")
+    )]
+    #[case::stacked_mounts_pick_topmost(
+        "34 21 0:28 / /sys/fs/cgroup rw,relatime - cgroup2 none rw\n\
+         99 80 0:28 /kubepods/pod1 /sys/fs/cgroup rw,relatime - cgroup2 cgroup2 rw\n",
+        Some("/kubepods/pod1")
+    )]
+    #[case::v1_only(
+        "29 26 0:26 / /sys/fs/cgroup/memory rw,relatime - cgroup cgroup rw,memory\n",
+        None
+    )]
+    #[case::malformed_ignored(
+        "corrupt line without separator\n34 21 0:28 / /sys/fs/cgroup rw - cgroup2 none rw\n",
+        Some("/")
+    )]
+    fn test_parse_cgroup2_mount_root(#[case] mountinfo: &str, #[case] expected: Option<&str>) {
+        assert_eq!(parse_cgroup2_mount_root(mountinfo), expected);
+    }
+
+    #[rstest]
+    #[case::systemd_service(
+        "0::/system.slice/containerd.service\n",
+        Some("/"),
+        Some("/sys/fs/cgroup/system.slice/containerd.service")
+    )]
+    #[case::root_cgroup("0::/\n", Some("/"), Some("/sys/fs/cgroup"))]
+    #[case::dind_init("0::/init\n", Some("/"), Some("/sys/fs/cgroup/init"))]
+    #[case::bind_mount_subpath(
+        "0::/docker/abc/init\n",
+        Some("/docker/abc"),
+        Some("/sys/fs/cgroup/init")
+    )]
+    #[case::bind_mount_exact_root("0::/docker/abc\n", Some("/docker/abc"), Some("/sys/fs/cgroup"))]
+    #[case::bind_mount_prefix_not_boundary(
+        "0::/docker/abcdef/init\n",
+        Some("/docker/abc"),
+        Some("/sys/fs/cgroup/docker/abcdef/init")
+    )]
+    #[case::outside_cgroupns("0::/../../init.scope\n", Some("/"), None)]
+    #[case::v1_only("10:memory:/kubepods\n5:cpu:/kubepods\n", None, None)]
+    fn test_resolve_cgroup_v2_dir(
+        #[case] proc_cgroup: &str,
+        #[case] mount_root: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let actual = resolve_cgroup_v2_dir(Path::new(CGROUP_V2_ROOT), proc_cgroup, mount_root);
+        assert_eq!(actual, expected.map(PathBuf::from));
+    }
+
+    #[test]
+    fn test_evacuation_candidates_v2_ordering_and_exclusions() {
+        let root = Path::new("/sys/fs/cgroup");
+        let sandbox = PathBuf::from("/sys/fs/cgroup/kubepods/pod1/sb1");
+        let overhead = PathBuf::from("/sys/fs/cgroup/kata_overhead/sb1");
+        let origin = PathBuf::from("/sys/fs/cgroup/system.slice/containerd.service");
+        let pid1 = PathBuf::from("/sys/fs/cgroup/init.scope");
+        let excluded = vec![sandbox.clone(), overhead.clone()];
+
+        let candidates =
+            evacuation_candidates_v2(root, &sandbox, Some(&origin), Some(&pid1), &excluded);
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/sys/fs/cgroup/system.slice/containerd.service"),
+                PathBuf::from("/sys/fs/cgroup/kubepods/pod1"),
+                PathBuf::from("/sys/fs/cgroup/kubepods"),
+                PathBuf::from("/sys/fs/cgroup"),
+                PathBuf::from("/sys/fs/cgroup/init.scope"),
+            ]
+        );
+
+        // An origin inside an excluded cgroup (or its DinD `init` child) is skipped.
+        let bad_origin = overhead.join("init");
+        let filtered =
+            evacuation_candidates_v2(root, &sandbox, Some(&bad_origin), Some(&sandbox), &excluded);
+        assert!(!filtered.contains(&bad_origin));
+        assert!(!filtered.contains(&sandbox));
+
+        // Passing the cgroup root itself in `excluded` must not wipe out valid targets,
+        // and trying to evacuate the cgroup root itself yields no candidates.
+        let with_root_excluded = vec![root.to_path_buf(), sandbox.clone()];
+        let kept = evacuation_candidates_v2(
+            root,
+            &overhead,
+            Some(&origin),
+            Some(&pid1),
+            &with_root_excluded,
+        );
+        assert!(kept.contains(&origin));
+        assert!(evacuation_candidates_v2(root, root, Some(&origin), Some(&pid1), &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn never_kills_ancestor_cgroup_containing_runtime() {
+        if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            eprintln!("skipping: needs cgroup v2");
+            return;
+        }
+        let Some(own_dir) = proc_cgroup_v2_dir(process::id() as i32) else {
+            eprintln!("skipping: cannot resolve own cgroup v2 dir");
+            return;
+        };
+        let Some(parent_dir) = own_dir.parent() else {
+            return;
+        };
+        let Ok(rel) = parent_dir.strip_prefix(CGROUP_V2_ROOT) else {
+            return;
+        };
+        let cgroup = FsManager::new(&rel.to_string_lossy()).unwrap();
+
+        let err = empty_cgroup(&cgroup, tokio::time::Instant::now())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("the runtime runs in it"));
+    }
+
+    #[test]
+    fn test_move_pid_to_first_writable_fallback_and_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox_dir = tmp.path().join("kubepods/pod1/sb1");
+        let missing_origin = tmp.path().join("deleted.scope");
+        let readonly_parent = tmp.path().join("kubepods/pod1");
+        let writable_leaf = tmp.path().join("init.scope");
+
+        fs::create_dir_all(&sandbox_dir).unwrap();
+        fs::create_dir_all(&writable_leaf).unwrap();
+
+        let readonly_procs = readonly_parent.join("cgroup.procs");
+        fs::write(&readonly_procs, "").unwrap();
+        let mut perms = fs::metadata(&readonly_procs).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&readonly_procs, perms).unwrap();
+
+        let writable_procs = writable_leaf.join("cgroup.procs");
+        fs::write(&writable_procs, "").unwrap();
+
+        // If running as non-root, readonly_procs fails with EACCES and falls back to writable_leaf.
+        // If running as root (DAC_OVERRIDE), omit readonly_parent to test NotFound fallback cleanly.
+        let candidates = if nix::unistd::Uid::effective().is_root() {
+            vec![missing_origin.clone(), writable_leaf.clone()]
+        } else {
+            vec![
+                missing_origin.clone(),
+                readonly_parent,
+                writable_leaf.clone(),
+            ]
+        };
+
+        let chosen = move_pid_to_first_writable(&sandbox_dir, 4242, &candidates).unwrap();
+        assert_eq!(chosen, writable_leaf);
+        assert_eq!(fs::read_to_string(&writable_procs).unwrap(), "4242\n");
+        assert!(!missing_origin.join("cgroup.procs").exists());
+
+        let err = move_pid_to_first_writable(&sandbox_dir, 4242, &[missing_origin]).unwrap_err();
+        assert!(err.to_string().contains("failed to move runtime pid 4242"));
+    }
+
+    fn enable_first_subtree_controller(dir: &Path) {
+        if let Ok(controllers) = fs::read_to_string(dir.join("cgroup.controllers")) {
+            if let Some(ctrl) = controllers
+                .split_whitespace()
+                .find(|c| matches!(*c, "pids" | "memory" | "cpu"))
+            {
+                let _ = fs::write(dir.join("cgroup.subtree_control"), format!("+{ctrl}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_returns_runtime_to_origin_without_leaking_sibling_cgroups() {
+        let name = format!("kata-leave-test-{}", process::id());
+        let Some(relative) = sibling_cgroup(&name) else {
+            eprintln!("skipping: cannot create a cgroup v2 sibling");
+            return;
+        };
+        let test_root = Path::new(CGROUP_V2_ROOT).join(&relative);
+        let caller_dir = test_root.join("caller");
+        let pod_dir = test_root.join("pod");
+        let sandbox_rel = format!("{relative}/pod/sandbox");
+        let sandbox_dir = Path::new(CGROUP_V2_ROOT).join(&sandbox_rel);
+
+        fs::create_dir_all(&caller_dir).unwrap();
+        fs::create_dir_all(&sandbox_dir).unwrap();
+
+        // Enable a subtree controller on `test_root` and `pod_dir` so `pod_dir`
+        // enforces the cgroup v2 no-internal-process rule (writing to
+        // `pod_dir/cgroup.procs` fails with EBUSY).
+        enable_first_subtree_controller(&test_root);
+        enable_first_subtree_controller(&pod_dir);
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        write_cgroup_procs(&caller_dir.join("cgroup.procs"), pid).unwrap();
+        write_cgroup_procs(&sandbox_dir.join("cgroup.procs"), pid).unwrap();
+
+        let mut sandbox_cgroup: CgroupManager = Box::new(FsManager::new(&sandbox_rel).unwrap());
+        let excluded = vec![sandbox_dir.clone()];
+
+        let destroy_res = CgroupsResourceInner::destroy_cgroup(
+            &mut sandbox_cgroup,
+            pid,
+            Some(&caller_dir),
+            &excluded,
+        )
+        .await;
+
+        let caller_procs = read_procs(&caller_dir).unwrap();
+        // Removing `pod_dir` immediately proves no sibling cleanup cgroup was leaked inside it.
+        let remove_pod = fs::remove_dir(&pod_dir);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = fs::remove_dir(&caller_dir);
+        let _ = fs::remove_dir(&sandbox_dir);
+        let _ = fs::remove_dir(&pod_dir);
+        fs::remove_dir(&test_root).unwrap();
+
+        destroy_res.unwrap();
+        assert!(!sandbox_dir.exists());
+        assert!(caller_procs.contains(&pid));
+        remove_pod.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dind_init_subcgroup_is_evacuated_and_removed() {
+        let name = format!("kata-dind-init-test-{}", process::id());
+        let Some(relative) = sibling_cgroup(&name) else {
+            eprintln!("skipping: cannot create a cgroup v2 sibling");
+            return;
+        };
+        let test_root = Path::new(CGROUP_V2_ROOT).join(&relative);
+        let caller_dir = test_root.join("caller");
+        let pod_dir = test_root.join("pod");
+        let sandbox_rel = format!("{relative}/pod/sandbox");
+        let sandbox_dir = Path::new(CGROUP_V2_ROOT).join(&sandbox_rel);
+        let init_dir = sandbox_dir.join("init");
+
+        fs::create_dir_all(&caller_dir).unwrap();
+        fs::create_dir_all(&init_dir).unwrap();
+        enable_first_subtree_controller(&test_root);
+        enable_first_subtree_controller(&pod_dir);
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        write_cgroup_procs(&init_dir.join("cgroup.procs"), pid).unwrap();
+
+        let mut sandbox_cgroup: CgroupManager = Box::new(FsManager::new(&sandbox_rel).unwrap());
+        let excluded = vec![sandbox_dir.clone()];
+
+        let destroy_res = CgroupsResourceInner::destroy_cgroup(
+            &mut sandbox_cgroup,
+            pid,
+            Some(&caller_dir),
+            &excluded,
+        )
+        .await;
+
+        let caller_procs = read_procs(&caller_dir).unwrap();
+        let remove_pod = fs::remove_dir(&pod_dir);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = fs::remove_dir(&init_dir);
+        let _ = fs::remove_dir(&sandbox_dir);
+        let _ = fs::remove_dir(&pod_dir);
+        let _ = fs::remove_dir(&caller_dir);
+        fs::remove_dir(&test_root).unwrap();
+
+        destroy_res.unwrap();
+        assert!(!sandbox_dir.exists());
+        assert!(caller_procs.contains(&pid));
+        remove_pod.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_sandboxes_evacuate_and_cleanup_without_races() {
+        let name = format!("kata-concurrent-test-{}", process::id());
+        let Some(relative) = sibling_cgroup(&name) else {
+            eprintln!("skipping: cannot create a cgroup v2 sibling");
+            return;
+        };
+        let test_root = Path::new(CGROUP_V2_ROOT).join(&relative);
+        let caller_dir = test_root.join("caller");
+        let pod_dir = test_root.join("pod");
+        fs::create_dir_all(&caller_dir).unwrap();
+        fs::create_dir_all(&pod_dir).unwrap();
+        enable_first_subtree_controller(&test_root);
+        enable_first_subtree_controller(&pod_dir);
+
+        const CONCURRENCY: usize = 10;
+        let mut children = Vec::with_capacity(CONCURRENCY);
+        let mut tasks = Vec::with_capacity(CONCURRENCY);
+
+        for i in 0..CONCURRENCY {
+            let sb_rel = format!("{relative}/pod/sb-{i}");
+            let sb_dir = Path::new(CGROUP_V2_ROOT).join(&sb_rel);
+            fs::create_dir_all(&sb_dir).unwrap();
+
+            let child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            write_cgroup_procs(&sb_dir.join("cgroup.procs"), pid).unwrap();
+            children.push((child, sb_dir.clone()));
+
+            let caller = caller_dir.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut cg: CgroupManager = Box::new(FsManager::new(&sb_rel).unwrap());
+                let excluded = vec![sb_dir];
+                CgroupsResourceInner::destroy_cgroup(&mut cg, pid, Some(&caller), &excluded).await
+            }));
+        }
+
+        let mut results = Vec::with_capacity(CONCURRENCY);
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+        let remove_pod = fs::remove_dir(&pod_dir);
+
+        for (mut child, sb_dir) in children {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir(&sb_dir);
+        }
+        let _ = fs::remove_dir(&pod_dir);
+        let _ = fs::remove_dir(&caller_dir);
+        fs::remove_dir(&test_root).unwrap();
+
+        for res in results {
+            res.unwrap();
+        }
+        remove_pod.unwrap();
+    }
+
+    const SELF_EVACUATE_ENV: &str = "KATA_CGROUP_TEST_SELF_EVACUATE";
+
+    fn spawn_and_join_vmm_threads(count: usize) {
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            handles.push(std::thread::spawn(|| {
+                let mut mem = vec![0u8; 256 * 1024];
+                for page in mem.iter_mut().step_by(4096) {
+                    *page = 1;
+                }
+                std::hint::black_box(&mem);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    async fn run_self_evacuate_child(relative: &str) {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let self_pid = process::id() as i32;
+        let test_root = Path::new(CGROUP_V2_ROOT).join(relative);
+        let caller_dir = test_root.join("caller");
+        fs::create_dir_all(&caller_dir).unwrap();
+        write_cgroup_procs(&caller_dir.join("cgroup.procs"), self_pid).unwrap();
+        enable_first_subtree_controller(&test_root);
+
+        // Keep live background OS threads inside the process TGID across cgroup
+        // joins and evacuations, mirroring runtime-rs worker threads.
+        let stop_bg = Arc::new(AtomicBool::new(false));
+        let mut bg_threads = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let stop = stop_bg.clone();
+            bg_threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }));
+        }
+
+        // 1. Stress Dragonball mode (`sandbox_cgroup_only = true`) across 20 iterations.
+        for i in 0..20 {
+            let pod_dir = test_root.join("pod");
+            fs::create_dir_all(&pod_dir).unwrap();
+            enable_first_subtree_controller(&pod_dir);
+
+            let sb_rel = format!("{relative}/pod/sb-{i}");
+            let sb_dir = Path::new(CGROUP_V2_ROOT).join(&sb_rel);
+            let cfg = CgroupConfig {
+                path: sb_rel,
+                overhead_path: String::new(),
+                sandbox_cgroup_only: true,
+                enable_vcpus_pinning: false,
+            };
+            let mut inner = CgroupsResourceInner::new(&cfg, true).unwrap();
+            assert_eq!(
+                proc_cgroup_v2_dir(self_pid).as_deref(),
+                Some(sb_dir.as_path())
+            );
+
+            spawn_and_join_vmm_threads(8);
+            inner.delete().await.unwrap();
+
+            assert!(!sb_dir.exists());
+            assert_eq!(
+                proc_cgroup_v2_dir(self_pid).as_deref(),
+                Some(caller_dir.as_path())
+            );
+            fs::remove_dir(&pod_dir).unwrap();
+        }
+
+        // 2. Stress `overhead_cgroup` mode (`sandbox_cgroup_only = false`, s390x regression check).
+        for i in 0..15 {
+            let pod_dir = test_root.join("pod");
+            let ov_parent = test_root.join("kata_overhead");
+            fs::create_dir_all(&pod_dir).unwrap();
+            fs::create_dir_all(&ov_parent).unwrap();
+            enable_first_subtree_controller(&pod_dir);
+            enable_first_subtree_controller(&ov_parent);
+
+            let sb_rel = format!("{relative}/pod/sb-ov-{i}");
+            let ov_rel = format!("{relative}/kata_overhead/sb-ov-{i}");
+            let sb_dir = Path::new(CGROUP_V2_ROOT).join(&sb_rel);
+            let ov_dir = Path::new(CGROUP_V2_ROOT).join(&ov_rel);
+            fs::create_dir_all(&sb_dir).unwrap();
+
+            let cfg = CgroupConfig {
+                path: sb_rel,
+                overhead_path: ov_rel,
+                sandbox_cgroup_only: false,
+                enable_vcpus_pinning: false,
+            };
+            let mut inner = CgroupsResourceInner::new(&cfg, true).unwrap();
+            assert_eq!(
+                proc_cgroup_v2_dir(self_pid).as_deref(),
+                Some(ov_dir.as_path())
+            );
+
+            spawn_and_join_vmm_threads(4);
+            inner.delete().await.unwrap();
+
+            assert!(!sb_dir.exists());
+            assert!(!ov_dir.exists());
+            assert_eq!(
+                proc_cgroup_v2_dir(self_pid).as_deref(),
+                Some(caller_dir.as_path())
+            );
+            fs::remove_dir(&pod_dir).unwrap();
+            fs::remove_dir(&ov_parent).unwrap();
+        }
+
+        // 3. Fallback when a transient caller cgroup was removed while the sandbox ran.
+        let transient_caller = test_root.join("transient_caller");
+        let pod_dir = test_root.join("pod");
+        fs::create_dir_all(&transient_caller).unwrap();
+        fs::create_dir_all(&pod_dir).unwrap();
+        enable_first_subtree_controller(&pod_dir);
+        write_cgroup_procs(&transient_caller.join("cgroup.procs"), self_pid).unwrap();
+
+        let sb_rel = format!("{relative}/pod/sb-fallback");
+        let sb_dir = Path::new(CGROUP_V2_ROOT).join(&sb_rel);
+        let cfg = CgroupConfig {
+            path: sb_rel,
+            overhead_path: String::new(),
+            sandbox_cgroup_only: true,
+            enable_vcpus_pinning: false,
+        };
+        let mut inner = CgroupsResourceInner::new(&cfg, true).unwrap();
+        fs::remove_dir(&transient_caller).unwrap();
+
+        inner.delete().await.unwrap();
+        assert!(!sb_dir.exists());
+        fs::remove_dir(&pod_dir).unwrap();
+
+        stop_bg.store(true, Ordering::Relaxed);
+        for handle in bg_threads {
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn in_process_vmm_self_evacuation_and_overhead_stress() {
+        if let Ok(relative) = std::env::var(SELF_EVACUATE_ENV) {
+            run_self_evacuate_child(&relative).await;
+            process::exit(0);
+        }
+
+        let name = format!("kata-self-evac-test-{}", process::id());
+        let Some(relative) = sibling_cgroup(&name) else {
+            eprintln!("skipping: cannot create a cgroup v2 sibling");
+            return;
+        };
+        let test_root = Path::new(CGROUP_V2_ROOT).join(&relative);
+        let test_fn = "cgroups::resource_inner::tests::\
+                       in_process_vmm_self_evacuation_and_overhead_stress";
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_fn, "--nocapture"])
+            .env(SELF_EVACUATE_ENV, &relative)
+            .status()
+            .unwrap();
+
+        let _ = fs::remove_dir(test_root.join("caller"));
+        let _ = fs::remove_dir(test_root.join("transient_caller"));
+        let _ = fs::remove_dir(test_root.join("pod"));
+        let _ = fs::remove_dir(test_root.join("kata_overhead"));
+        fs::remove_dir(&test_root).unwrap();
+
+        assert!(
+            status.success(),
+            "self-evacuation stress child failed: {}",
+            status
+        );
     }
 }
