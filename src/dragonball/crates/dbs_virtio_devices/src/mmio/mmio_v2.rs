@@ -222,6 +222,18 @@ where
             .store(state.driver_status, Ordering::SeqCst);
         if state.device_activated {
             inner.activate(self)?;
+            // Re-signal ready queues. Quiescing a backend before the save can
+            // consume a queue kick without consuming its descriptors, so the
+            // snapshot carries an outstanding request. The restored queue's
+            // eventfd is freshly created and empty, and the replayed handler
+            // only waits on it, so without a kick a guest waiting for that
+            // request hangs. An extra notification on a drained queue is
+            // harmless.
+            for queue in inner.queues() {
+                if queue.queue.ready() {
+                    queue.eventfd.write(1).map_err(Error::IOError)?;
+                }
+            }
         }
         Ok(())
     }

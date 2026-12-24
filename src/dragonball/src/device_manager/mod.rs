@@ -241,6 +241,14 @@ pub type DbsVirtioDevice = Box<
 pub type DbsMmioV2Device =
     MmioV2Device<GuestAddressSpaceImpl, virtio_queue::QueueSync, vm_memory::GuestRegionMmap>;
 
+/// Type of the dragonball virtio pci devices.
+#[cfg(feature = "host-device")]
+pub type DbsVirtioPciDevice = dbs_pci::VirtioPciDevice<
+    GuestAddressSpaceImpl,
+    virtio_queue::QueueSync,
+    vm_memory::GuestRegionMmap,
+>;
+
 /// Struct to support transactional operations for device management.
 pub struct DeviceManagerTx {
     io_manager: IoManager,
@@ -790,6 +798,35 @@ impl DeviceManager {
             #[cfg(feature = "host-device")]
             pci_system_manager,
         })
+    }
+
+    /// Quiesce off-event-loop virtio backend I/O so guest memory is static for a
+    /// snapshot. Called with the vCPUs paused, before dumping guest memory. On
+    /// error the caller must still call [`DeviceManager::resume_virtio_io`] to
+    /// roll back any partially quiesced devices.
+    pub fn quiesce_virtio_io(&self, timeout: std::time::Duration) -> Result<()> {
+        // Without any off-loop virtio backend there is nothing to drain.
+        let _ = timeout;
+        #[cfg(feature = "virtio-blk")]
+        self.block_manager
+            .quiesce_io(timeout)
+            .map_err(DeviceMgrError::Virtio)?;
+        #[cfg(feature = "virtio-fs")]
+        self.fs_manager
+            .lock()
+            .unwrap()
+            .quiesce_io(timeout)
+            .map_err(DeviceMgrError::Virtio)?;
+        Ok(())
+    }
+
+    /// Re-enable virtio backend I/O after [`DeviceManager::quiesce_virtio_io`].
+    /// Best-effort and idempotent.
+    pub fn resume_virtio_io(&self) {
+        #[cfg(feature = "virtio-blk")]
+        self.block_manager.resume_io();
+        #[cfg(feature = "virtio-fs")]
+        self.fs_manager.lock().unwrap().resume_io();
     }
 
     /// Get the underlying IoManager to dispatch IO read/write requests.

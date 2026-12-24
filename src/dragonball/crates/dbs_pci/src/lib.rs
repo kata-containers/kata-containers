@@ -53,7 +53,7 @@ mod msi;
 pub use msi::{MsiCap, MsiState};
 
 mod msix;
-pub use msix::{MsixCap, MsixState, MSIX_TABLE_ENTRY_SIZE};
+pub use msix::{MsixCap, MsixState, MsixTableEntry, MSIX_TABLE_ENTRY_SIZE};
 
 mod vfio;
 pub use vfio::{VfioPciDevice, VfioPciError, VENDOR_NVIDIA};
@@ -66,6 +66,9 @@ use dbs_virtio_devices::VirtioDevice;
 pub use pci_address::PciAddress;
 
 mod pci_common_config;
+pub use pci_common_config::VirtioPciCommonConfigState;
+
+pub mod persist;
 
 /// Error codes related to PCI root/bus/device operations.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -125,6 +128,9 @@ pub enum Error {
     /// Invalid parameter
     #[error("invalid pci device address")]
     InvalidParameter,
+    /// Snapshot state does not match the device being restored.
+    #[error("snapshot state does not match PCI configuration: {0}")]
+    InvalidSnapshotState(&'static str),
 }
 
 /// Specialized `Result` for PCI related operations.

@@ -24,7 +24,7 @@ use vm_memory::{GuestAddressSpace, GuestMemoryRegion};
 use crate::ArcMutexBoxDynVirtioDevice;
 use dbs_virtio_devices::{VirtioQueueConfig, DEVICE_DRIVER_OK, DEVICE_FAILED, DEVICE_FEATURES_OK};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VirtioPciCommonConfigState {
     pub driver_status: u8,
     pub config_generation: u8,
@@ -131,9 +131,8 @@ impl VirtioPciCommonConfig {
         }
     }
 
-    // TODO(fupan): use for live upgrade later
-    #[allow(dead_code)]
-    fn state(&self) -> VirtioPciCommonConfigState {
+    /// Capture the guest-negotiated common configuration state for a snapshot.
+    pub fn state(&self) -> VirtioPciCommonConfigState {
         VirtioPciCommonConfigState {
             driver_status: self.driver_status,
             config_generation: self.config_generation,
@@ -417,6 +416,9 @@ mod tests {
     use virtio_queue::QueueSync;
     use vm_memory::{GuestMemoryMmap, GuestRegionMmap};
 
+    type DummyDev =
+        Arc<Mutex<Box<dyn VirtioDevice<Arc<GuestMemoryMmap>, QueueSync, GuestRegionMmap>>>>;
+
     #[test]
     fn write_base_regs() {
         let regs_state = VirtioPciCommonConfigState {
@@ -430,9 +432,7 @@ mod tests {
         };
         let mut regs = VirtioPciCommonConfig::new(regs_state);
 
-        let dev: Arc<
-            Mutex<Box<dyn VirtioDevice<Arc<GuestMemoryMmap>, QueueSync, GuestRegionMmap>>>,
-        > = Arc::new(Mutex::new(Box::new(DummyDevice::new())));
+        let dev: DummyDev = Arc::new(Mutex::new(Box::new(DummyDevice::new())));
         let mut queues = Vec::new();
         queues.push(VirtioQueueConfig::create(2, 0).unwrap());
         queues.push(VirtioQueueConfig::create(2, 1).unwrap());
@@ -545,9 +545,7 @@ mod tests {
             msix_queues: vec![0; 1],
         };
         let mut regs = VirtioPciCommonConfig::new(regs_state);
-        let dev: Arc<
-            Mutex<Box<dyn VirtioDevice<Arc<GuestMemoryMmap>, QueueSync, GuestRegionMmap>>>,
-        > = Arc::new(Mutex::new(Box::new(DummyDevice::new())));
+        let dev: DummyDev = Arc::new(Mutex::new(Box::new(DummyDevice::new())));
         let mut queues = vec![VirtioQueueConfig::create(8, 0).unwrap()];
         // Operate on queue 0.
         regs.write(0x16, &[0x00, 0x00], &mut queues, Arc::clone(&dev));

@@ -50,13 +50,25 @@ impl EpollManager {
     }
 
     /// Remove a given epoll event subscriber.
-    pub fn remove_subscriber(&mut self, subscriber_id: SubscriberId) -> Result<EpollSubscriber> {
-        let mut mgr = self
-            .mgr
-            .lock()
-            .map_err(|e| anyhow!("EventManager lock fail. {:?}", e))?;
-        mgr.remove_subscriber(subscriber_id)
-            .map_err(|e| anyhow!("remove subscriber err. {:?}", e))
+    ///
+    /// Like [`EpollManager::add_subscriber`], this must wake the event loop
+    /// rather than block on `mgr.lock()`: the worker holds that mutex across an
+    /// indefinite `epoll_wait` (see [`EpollManager::handle_events`]), so a plain
+    /// lock from a vCPU thread (e.g. a device reset removing its handler while
+    /// the VMM is idle) would stall until an unrelated host event arrives. Kick
+    /// the endpoint and try the lock; if the worker holds it, run the removal on
+    /// the worker thread through the remote endpoint.
+    pub fn remove_subscriber(&self, subscriber_id: SubscriberId) -> Result<EpollSubscriber> {
+        let _ = self.endpoint.lock().unwrap().kick();
+        let result = if let Ok(mut mgr) = self.mgr.try_lock() {
+            mgr.remove_subscriber(subscriber_id)
+        } else {
+            self.endpoint
+                .lock()
+                .unwrap()
+                .call_blocking::<_, _, Error>(move |mgr| mgr.remove_subscriber(subscriber_id))
+        };
+        result.map_err(|e| anyhow!("remove subscriber err. {:?}", e))
     }
 
     /// Add an epoll event to be monitored.
@@ -154,6 +166,42 @@ mod tests {
 
         epoll_manager.clone().remove_subscriber(id).unwrap();
         let _ = stop_tx.send(());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn test_remove_subscriber_wakes_idle_loop() {
+        let epoll_manager = EpollManager::default();
+        let (stop_tx, stop_rx) = channel::<()>();
+        let worker_mgr = epoll_manager.clone();
+        let worker = std::thread::spawn(move || {
+            while stop_rx.try_recv().is_err() {
+                // Indefinite wait: the worker holds the manager mutex across the
+                // epoll_wait until an event kicks it, mirroring the idle VMM loop.
+                let _ = worker_mgr.handle_events(-1);
+            }
+        });
+        // Let the worker enter the indefinite wait and hold the mutex.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let event = Arc::new(EventFd::new(0).unwrap());
+        let (notify_tx, _notify_rx) = channel::<()>();
+        let id = epoll_manager.add_subscriber(Box::new(DummySubscriber::new(event, notify_tx)));
+
+        // A plain mgr.lock() here would deadlock against the idle loop (the vCPU
+        // reset path). The waking remote-endpoint path must finish promptly.
+        let remover = epoll_manager.clone();
+        let (done_tx, done_rx) = channel::<()>();
+        std::thread::spawn(move || {
+            remover.remove_subscriber(id).unwrap();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_subscriber stalled on the idle event loop");
+
+        let _ = stop_tx.send(());
+        let _ = epoll_manager.endpoint.lock().unwrap().kick();
         worker.join().unwrap();
     }
 }

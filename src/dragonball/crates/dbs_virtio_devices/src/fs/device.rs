@@ -76,6 +76,9 @@ pub struct VirtioFs<AS: GuestAddressSpace> {
     pub(crate) cache_size: u64,
     pub(crate) queue_sizes: Arc<Vec<u16>>,
     pub(crate) thread_pool_size: u16,
+    /// Shared with the epoll handler so the device can drain pending FUSE work
+    /// (which writes guest memory on pool threads) before a snapshot harvest.
+    pub(crate) thread_pool: Option<Arc<threadpool::ThreadPool>>,
     pub(crate) cache_policy: CachePolicy,
     pub(crate) writeback_cache: bool,
     pub(crate) no_open: bool,
@@ -213,6 +216,7 @@ impl<AS: GuestAddressSpace> VirtioFs<AS> {
             cache_size,
             queue_sizes: Arc::new(vec![queue_size; num_queues]),
             thread_pool_size,
+            thread_pool: None,
             cache_policy: cache,
             writeback_cache,
             no_open,
@@ -837,11 +841,24 @@ where
             None
         };
 
+        // Create the FUSE worker pool here (shared with the handler) so the
+        // device can drain it before a snapshot harvest. Pool threads write
+        // guest memory (FUSE replies); draining makes those writes static.
+        let thread_pool = if self.thread_pool_size > 0 {
+            Some(Arc::new(threadpool::ThreadPool::with_name(
+                "virtiofs-thread".to_string(),
+                self.thread_pool_size as usize,
+            )))
+        } else {
+            None
+        };
+        self.thread_pool = thread_pool.clone();
+
         let handler = VirtioFsEpollHandler::new(
             config,
             self.fs.clone(),
             cache_handler,
-            self.thread_pool_size,
+            thread_pool,
             self.id.clone(),
             rate_limiter,
             patch_rate_limiter_fd,
@@ -850,6 +867,37 @@ where
 
         self.subscriber_id = Some(self.device_info.register_event_handler(Box::new(handler)));
 
+        Ok(())
+    }
+
+    fn quiesce_io(&self, timeout: std::time::Duration) -> crate::Result<()> {
+        // With thread_pool_size == 0 the FUSE handler runs inline on the VMM
+        // event-loop thread, which the snapshot action already blocks, so there
+        // is nothing off-loop to drain. With a pool, request work (and its
+        // guest-memory writes) runs on pool threads: the blocked event loop
+        // submits no new work, so the pool's pending count only decreases. Poll
+        // it to a deadline rather than join(), which has no timeout: a stalled
+        // backing filesystem must not hold the snapshot caller and its paused
+        // VM indefinitely. On expiry the save is refused and the VM resumed;
+        // the pool keeps draining naturally (post-resume writes land in the
+        // next delta). These are userspace writes, visible to soft-dirty once
+        // complete.
+        if let Some(pool) = &self.thread_pool {
+            let deadline = std::time::Instant::now() + timeout;
+            // Read queued_count BEFORE active_count. threadpool increments
+            // active before decrementing queued when a worker picks up a job,
+            // so the opposite order can observe active==0 before the worker
+            // starts and queued==0 after it dequeues, missing the job entirely.
+            // With this order, queued==0 implies the increment already
+            // happened, so the later active read still sees the job unless it
+            // has finished.
+            while pool.queued_count() + pool.active_count() > 0 {
+                if std::time::Instant::now() >= deadline {
+                    return Err(crate::Error::QuiesceTimeout);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         Ok(())
     }
 
@@ -1039,6 +1087,40 @@ pub mod tests {
         fs
     }
 
+    #[cfg(feature = "test-resources")]
+    #[test]
+    fn test_virtio_fs_quiesce_timeout() {
+        let mut fs = create_fs_device_default();
+        let pool = Arc::new(threadpool::ThreadPool::new(1));
+        fs.thread_pool = Some(pool.clone());
+        // Hold the worker until the test releases it, so the job cannot finish
+        // before quiesce_io is called (a sleep would be scheduling-dependent).
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        pool.execute(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.recv().unwrap();
+
+        // The drain must honour the timeout instead of blocking forever.
+        assert!(matches!(
+            VirtioDevice::<Arc<GuestMemoryMmap<()>>, QueueSync, GuestRegionMmap>::quiesce_io(
+                &fs,
+                std::time::Duration::from_millis(20)
+            ),
+            Err(crate::Error::QuiesceTimeout)
+        ));
+
+        // Release the worker: a generous timeout now drains successfully.
+        release_tx.send(()).unwrap();
+        VirtioDevice::<Arc<GuestMemoryMmap<()>>, QueueSync, GuestRegionMmap>::quiesce_io(
+            &fs,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    }
+
     pub(crate) fn create_fs_epoll_handler(
         id: String,
     ) -> VirtioFsEpollHandler<Arc<GuestMemoryMmap>, QueueSync, GuestRegionMmap> {
@@ -1070,7 +1152,7 @@ pub mod tests {
             config,
             vfs,
             None,
-            2,
+            Some(Arc::new(threadpool::ThreadPool::new(2))),
             id,
             rate_limiter,
             EventFd::new(0).unwrap(),

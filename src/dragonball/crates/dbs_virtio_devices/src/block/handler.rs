@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 use dbs_utils::{
     epoll_manager::{EventOps, Events, MutEventSubscriber},
@@ -22,7 +23,7 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::{
     epoll_helper::{EpollHelper, EpollHelperError, EpollHelperHandler},
-    DbsGuestAddressSpace, Error, Result, VirtioDeviceConfig, VirtioQueueConfig,
+    BackendDirtyLog, DbsGuestAddressSpace, Error, Result, VirtioDeviceConfig, VirtioQueueConfig,
 };
 
 use super::{ExecuteError, IoDataDesc, KillEvent, Request, RequestType, Ufile, SECTOR_SHIFT};
@@ -48,12 +49,24 @@ pub(crate) struct InnerBlockEpollHandler<AS: DbsGuestAddressSpace, Q: QueueT> {
 
     pub(crate) vm_as: AS,
     pub(crate) queue: VirtioQueueConfig<Q>,
+
+    /// Shared log of guest-memory ranges written by async backend DMA, for
+    /// snapshot dirty tracking. `None` when the device is not wired to a log.
+    pub(crate) dirty_log: Option<Arc<BackendDirtyLog>>,
+    /// While true, the handler consumes queue events but submits no new
+    /// requests, so in-flight I/O can drain to a static guest-memory state.
+    pub(crate) quiesced: bool,
+    /// One-shot ack sent once `pending_req_map` empties during a quiesce.
+    pub(crate) quiesce_ack: Option<Sender<()>>,
 }
 
 impl<AS: DbsGuestAddressSpace, Q: QueueT> InnerBlockEpollHandler<AS, Q> {
     pub(crate) fn process_queue(&mut self) -> bool {
         let as_mem = self.vm_as.memory();
         let mem = as_mem.deref();
+        // Clone the Arc so marking does not borrow `self` while `data_descs`
+        // mutably borrows `self.data_desc_vec` below.
+        let dirty_log = self.dirty_log.clone();
         let mut queue = self.queue.queue_mut().lock();
 
         let mut iter = match queue.iter(mem) {
@@ -98,6 +111,18 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT> InnerBlockEpollHandler<AS, Q> {
                     ) {
                         Ok(submited) => {
                             if submited {
+                                // A READ (In) lets the kernel DMA file data into
+                                // these guest pages asynchronously; record them so
+                                // snapshot dirty tracking covers the write even if
+                                // soft-dirty misses kernel-context writes. WRITE
+                                // (Out) reads guest memory and is not marked.
+                                if req.request_type == RequestType::In {
+                                    if let Some(log) = dirty_log.as_deref() {
+                                        for io in data_descs.iter() {
+                                            log.mark(io.data_addr, io.data_len as u64);
+                                        }
+                                    }
+                                }
                                 self.pending_req_map.insert(req.request_index, req.clone());
                                 continue 'next_desc;
                             }
@@ -319,6 +344,7 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT> InnerBlockEpollHandler<AS, Q> {
 
         // No data to handle
         if iovs.is_empty() {
+            self.maybe_ack_quiesce();
             return Ok(());
         }
 
@@ -348,7 +374,22 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT> InnerBlockEpollHandler<AS, Q> {
                 }
             }
         }
-        self.queue.notify()
+        let notify_result = self.queue.notify();
+        self.maybe_ack_quiesce();
+        notify_result
+    }
+
+    /// Ack a pending quiesce once all in-flight requests have completed, so the
+    /// VMM thread can harvest a static guest-memory state. The kernel publishes
+    /// a completion only after the data copy into guest RAM, and this ack
+    /// happens after the completion is reaped, so the VMM thread's harvest
+    /// (which waits for the ack) sees every DMA write.
+    fn maybe_ack_quiesce(&mut self) {
+        if self.quiesced && self.pending_req_map.is_empty() {
+            if let Some(ack) = self.quiesce_ack.take() {
+                let _ = ack.send(());
+            }
+        }
     }
 
     pub(crate) fn get_patch_rate_limiters(&mut self, bytes: BucketUpdate, ops: BucketUpdate) {
@@ -386,6 +427,9 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT> EpollHelperHandler for InnerBlockEpoll
                 if let Err(e) = self.queue.consume_event() {
                     error!("virtio-blk: failed to get queue event: {e:?}");
                     return true;
+                } else if self.quiesced {
+                    // Quiesced: consume the event but submit no new requests,
+                    // so in-flight I/O can drain. Resume processes the backlog.
                 } else if self.rate_limiter.is_blocked() {
                     // While limiter is blocked, don't process any more requests.
                 } else if self.process_queue() {
@@ -404,8 +448,11 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT> EpollHelperHandler for InnerBlockEpoll
             }
             RATE_LIMITER_EVENT => {
                 // Upon rate limiter event, call the rate limiter handler
-                // and restart processing the queue.
-                if self.rate_limiter.event_handler().is_ok() && self.process_queue() {
+                // and restart processing the queue (unless quiesced).
+                if self.rate_limiter.event_handler().is_ok()
+                    && !self.quiesced
+                    && self.process_queue()
+                {
                     self.queue
                         .notify()
                         .expect("virtio-blk: failed to notify guest");
@@ -426,6 +473,28 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT> EpollHelperHandler for InnerBlockEpoll
                                 bytes, ops
                             );
                             self.get_patch_rate_limiters(bytes, ops);
+                        }
+                        KillEvent::Quiesce(ack) => {
+                            self.quiesced = true;
+                            if self.pending_req_map.is_empty() {
+                                let _ = ack.send(());
+                            } else {
+                                // Ack once io_complete drains the last request.
+                                self.quiesce_ack = Some(ack);
+                            }
+                        }
+                        KillEvent::Resume => {
+                            self.quiesced = false;
+                            self.quiesce_ack = None;
+                            // Process requests kicked while quiesced: the
+                            // QUEUE_AVAIL_EVENT arm consumed their eventfd, so
+                            // without this they would stall until a new guest
+                            // kick (which may never come).
+                            if !self.rate_limiter.is_blocked() && self.process_queue() {
+                                self.queue
+                                    .notify()
+                                    .expect("virtio-blk: failed to notify guest");
+                            }
                         }
                     }
                 }
