@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_container_image_layer_verification() {
+    async fn test_create_container_image_host_pull_erofs_dm_verity() {
         // The expected root hashes depend on the erofs-utils version; these give the same ones.
         const VERSIONS: [&str; 2] = ["1.8.10", "1.9.3"];
         if std::process::Command::new("veritysetup")
@@ -497,7 +497,7 @@ mod tests {
             return;
         };
         runtests_variant(
-            "createcontainer/image_layer_verification",
+            "createcontainer/image_host_pull_erofs_dm_verity",
             &Variant {
                 settings_patch: json_patch(serde_json::json!([
                     {"op": "replace", "path": "/common/erofs_utils_version", "value": version}
