@@ -72,7 +72,7 @@ virtio-net = ["dbs-virtio-devices/virtio-net", "virtio-queue"]
 virtio-vsock = ["dbs-virtio-devices/virtio-vsock", "virtio-queue"]
 # virtio-fs only work on atomic-guest-memory
 host-device = ["dep:dbs-pci", "dep:vfio-bindings", "dep:vfio-ioctls"]
-vhost-net = ["dbs-virtio-devices/vhost-net"]
+vhost-net = ["dbs-virtio-devices/vhost-net", "virtio-queue"]
 vhost-user-blk = ["dbs-virtio-devices/vhost-user-blk"]
 vhost-user-fs = ["dbs-virtio-devices/vhost-user-fs"]
 vhost-user-net = ["dbs-virtio-devices/vhost-user-net"]

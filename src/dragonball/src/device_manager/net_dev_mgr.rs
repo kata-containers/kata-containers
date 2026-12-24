@@ -711,67 +711,90 @@ impl NetworkDeviceMgr {
 
 /// Snapshot state of one network device (config + guest-negotiated device
 /// state + transport state); see [`persist::VirtioDevState`].
-///
-/// Only virtio-net devices are captured; see the [`Persist`] impl below.
-#[cfg(feature = "virtio-net")]
+#[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
 pub type NetworkDevState = persist::VirtioDevState<NetworkInterfaceConfig>;
 
 /// Snapshot state of the network device manager.
-#[cfg(feature = "virtio-net")]
+#[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct NetworkDeviceMgrState {
     /// Per-device state, in insertion order.
     pub devices: Vec<NetworkDevState>,
 }
 
-/// Only the in-VMM virtio-net backend is snapshotted. vhost-net keeps its
-/// state in the kernel vhost driver and vhost-user-net in the backend
-/// process, so neither can be captured here; both are refused rather than
-/// silently skipped, so a template that includes one fails loudly instead of
-/// restoring a guest with a missing interface.
 #[cfg(feature = "virtio-net")]
+type VirtioNet = virtio::net::Net<GuestAddressSpaceImpl>;
+
+#[cfg(feature = "vhost-net")]
+type VhostNet = virtio::vhost::vhost_kern::net::Net<
+    GuestAddressSpaceImpl,
+    virtio_queue::QueueSync,
+    vm_memory::GuestRegionMmap,
+>;
+
+/// Only disposable template sources may detach the kernel vhost backend on save.
+#[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
 impl<'a> dbs_snapshot::Persist<'a> for NetworkDeviceMgr {
     type State = NetworkDeviceMgrState;
-    type SaveArgs = ();
+    type SaveArgs = bool;
     type RestoreArgs = ();
     type Error = NetworkDeviceError;
 
     /// Capture the state of all virtio-net devices.
     ///
     /// The virtual machine must be paused when this is called.
-    fn save_state(&mut self, _args: ()) -> std::result::Result<Self::State, Self::Error> {
+    fn save_state(
+        &mut self,
+        template_source: bool,
+    ) -> std::result::Result<Self::State, Self::Error> {
+        #[cfg(not(feature = "vhost-net"))]
+        let _ = template_source;
         let mut devices = Vec::new();
+
         for info in self.info_list.iter() {
             #[allow(unreachable_patterns)]
-            match &info.config.backend {
-                Backend::Virtio(_) => {}
+            let save = match &info.config.backend {
+                #[cfg(feature = "virtio-net")]
+                Backend::Virtio(_) => persist::save_device_state::<VirtioNet>,
+                #[cfg(feature = "vhost-net")]
+                Backend::Vhost(net) if template_source && net.host_dev_name.is_empty() => {
+                    persist::save_device_state::<VhostNet>
+                }
                 other => {
                     return Err(NetworkDeviceError::UnsupportedBackend {
                         iface_id: info.config.id().to_owned(),
                         backend: other.name(),
                     });
                 }
-            }
+            };
+
             let device = info
                 .device
                 .as_ref()
                 .ok_or(NetworkDeviceError::Virtio(VirtioError::InvalidInput))?;
-            let (device_info, transport) =
-                persist::save_device_state::<virtio::net::Net<GuestAddressSpaceImpl>>(device, ())
-                    .map_err(NetworkDeviceError::Virtio)?;
+            let (device_info, transport) = save(device, ()).map_err(NetworkDeviceError::Virtio)?;
+
+            #[cfg(feature = "vhost-net")]
+            if matches!(&info.config.backend, Backend::Vhost(_)) {
+                let persist::VirtioTransportState::Mmio(mmio) = &transport;
+                if mmio.driver_status & virtio::DEVICE_FAILED != 0 {
+                    return Err(NetworkDeviceError::Virtio(VirtioError::InvalidInput));
+                }
+            }
+
             devices.push(persist::VirtioDevState {
                 config: info.config.clone(),
                 device_info,
                 transport,
             });
         }
+
         Ok(NetworkDeviceMgrState { devices })
     }
 
     /// Restore the runtime state of all virtio-net devices.
     ///
-    /// The devices must have been re-created from the same configuration
-    /// (matched by interface id) and must not have been activated yet.
+    /// Match inactive devices by interface ID before replaying activation.
     /// Must be called before the guest vCPUs resume.
     fn restore_state(
         &mut self,
@@ -780,15 +803,21 @@ impl<'a> dbs_snapshot::Persist<'a> for NetworkDeviceMgr {
     ) -> std::result::Result<(), Self::Error> {
         for dev_state in &state.devices {
             #[allow(unreachable_patterns)]
-            match &dev_state.config.backend {
-                Backend::Virtio(_) => {}
+            let restore = match &dev_state.config.backend {
+                #[cfg(feature = "virtio-net")]
+                Backend::Virtio(_) => persist::restore_device_state::<VirtioNet>,
+                #[cfg(feature = "vhost-net")]
+                Backend::Vhost(net) if net.host_dev_name.is_empty() => {
+                    persist::restore_device_state::<VhostNet>
+                }
                 other => {
                     return Err(NetworkDeviceError::UnsupportedBackend {
                         iface_id: dev_state.config.id().to_owned(),
                         backend: other.name(),
                     });
                 }
-            }
+            };
+
             let info = self
                 .info_list
                 .iter()
@@ -796,18 +825,29 @@ impl<'a> dbs_snapshot::Persist<'a> for NetworkDeviceMgr {
                 .ok_or_else(|| {
                     NetworkDeviceError::InvalidIfaceId(dev_state.config.id().to_owned())
                 })?;
+
+            #[cfg(feature = "vhost-net")]
+            if matches!(&dev_state.config.backend, Backend::Vhost(_)) {
+                let saved = &dev_state.config;
+                let target = &info.config;
+                if saved.guest_mac() != target.guest_mac()
+                    || saved.use_shared_irq.unwrap_or(self.use_shared_irq)
+                        != target.use_shared_irq.unwrap_or(self.use_shared_irq)
+                    || saved.use_generic_irq() != target.use_generic_irq()
+                {
+                    return Err(NetworkDeviceError::Virtio(VirtioError::InvalidInput));
+                }
+            }
+
             let device = info
                 .device
                 .as_ref()
                 .ok_or(NetworkDeviceError::Virtio(VirtioError::InvalidInput))?;
-            persist::restore_device_state::<virtio::net::Net<GuestAddressSpaceImpl>>(
-                device,
-                &dev_state.device_info,
-                &dev_state.transport,
-                (),
-            )
-            .map_err(NetworkDeviceError::Virtio)?;
+
+            restore(device, &dev_state.device_info, &dev_state.transport, ())
+                .map_err(NetworkDeviceError::Virtio)?;
         }
+
         Ok(())
     }
 }
@@ -988,12 +1028,7 @@ mod tests {
     }
 
     #[cfg(feature = "vhost-net")]
-    #[test]
-    fn test_attach_vhost_net_device() {
-        skip_if_kvm_unaccessable!();
-        // Attaching the device opens the tap named by the config, and
-        // TUNSETIFF creates it when absent, which needs CAP_NET_ADMIN.
-        skip_if_not_root!();
+    fn vm_with_vhost_net(tap: &str, queues: usize, mac: &str) -> crate::vm::Vm {
         let mut vm = create_vm_for_test();
         let device_op_ctx = DeviceOpContext::new(
             Some(vm.epoll_manager().clone()),
@@ -1006,9 +1041,9 @@ mod tests {
         );
 
         let netif_1 = net_config(
-            Backend::Vhost(virtio_backend_config("id_1", "dev1")),
-            "01:23:45:67:89:0a",
-            2,
+            Backend::Vhost(virtio_backend_config("id_1", tap)),
+            mac,
+            queues,
         );
 
         assert!(vm
@@ -1033,6 +1068,116 @@ mod tests {
             .net_manager
             .attach_devices(&mut device_op_ctx)
             .is_ok());
+        vm
+    }
+
+    #[cfg(feature = "vhost-net")]
+    #[test]
+    fn test_attach_vhost_net_device() {
+        use dbs_snapshot::Persist;
+
+        skip_if_kvm_unaccessable!();
+        skip_if_not_root!();
+
+        let mut vm = vm_with_vhost_net("dev1", 2, "02:00:00:00:00:01");
+        // Never detach a named TAP, even when saving a template.
+        assert!(matches!(
+            vm.device_manager.net_manager.save_state(true),
+            Err(NetworkDeviceError::UnsupportedBackend { .. })
+        ));
+    }
+
+    #[cfg(feature = "vhost-net")]
+    #[test]
+    fn test_vhost_net_template_validation() {
+        use dbs_device::IoAddress;
+        use dbs_snapshot::Persist;
+
+        skip_if_kvm_unaccessable!();
+        skip_if_not_root!();
+
+        let mut source = vm_with_vhost_net("", 2, "02:00:00:00:00:01");
+        let manager = &mut source.device_manager.net_manager;
+        let mut state = manager.save_state(true).unwrap();
+
+        let mut target = vm_with_vhost_net("", 2, "02:00:00:00:00:02");
+        assert!(target
+            .device_manager
+            .net_manager
+            .restore_state(&state, ())
+            .is_err());
+
+        let mut target = vm_with_vhost_net("", 2, "02:00:00:00:00:01");
+        let target = &mut target.device_manager.net_manager;
+
+        // Explicit defaults match the target's implicit IRQ settings.
+        for (shared, generic) in [(false, true), (true, false), (true, true)] {
+            state.devices[0].config.use_shared_irq = Some(shared);
+            state.devices[0].config.use_generic_irq = Some(generic);
+            assert_eq!(target.restore_state(&state, ()).is_ok(), shared && generic);
+        }
+
+        // A failed device must not be mistaken for one the guest has yet to activate.
+        manager.info_list[0].device.as_ref().unwrap().write(
+            IoAddress(0),
+            IoAddress(virtio::mmio::REG_MMIO_STATUS),
+            &virtio::DEVICE_FAILED.to_le_bytes(),
+        );
+        assert!(manager.save_state(true).is_err());
+    }
+
+    #[cfg(feature = "vhost-net")]
+    #[test]
+    fn test_vhost_net_template_snapshot() {
+        use dbs_snapshot::Persist;
+
+        skip_if_kvm_unaccessable!();
+        skip_if_not_root!();
+
+        if !std::path::Path::new("/dev/vhost-net").exists() {
+            println!("Skipping vhost-net activation without /dev/vhost-net");
+            return;
+        }
+
+        let mac = "02:00:00:00:00:01";
+        let mut source = vm_with_vhost_net("", 4, mac);
+        let manager = &mut source.device_manager.net_manager;
+        assert!(matches!(
+            manager.save_state(false),
+            Err(NetworkDeviceError::UnsupportedBackend { .. })
+        ));
+
+        // Model a guest that has configured both queue pairs and the control
+        // queue. Restoring an inactive device would never open /dev/vhost-net.
+        let mut state = manager.save_state(true).unwrap();
+        let persist::VirtioTransportState::Mmio(mmio) = &mut state.devices[0].transport;
+        for (i, cfg) in mmio.queues.iter_mut().enumerate() {
+            let base = dbs_boot::layout::GUEST_MEM_START + 0x1000 + i as u64 * 0x4000;
+            cfg.queue.desc_table = base;
+            cfg.queue.avail_ring = base + 0x1000;
+            cfg.queue.used_ring = base + 0x2000;
+            cfg.queue.ready = true;
+        }
+        mmio.device_activated = true;
+
+        let mut target = vm_with_vhost_net("", 4, mac);
+        target.setup_interrupt_controller().unwrap();
+        target
+            .device_manager
+            .net_manager
+            .restore_state(&state, ())
+            .unwrap();
+
+        let state = target.device_manager.net_manager.save_state(true).unwrap();
+        let persist::VirtioTransportState::Mmio(mmio) = &state.devices[0].transport;
+        assert!(mmio.device_activated);
+
+        let mut mismatch = vm_with_vhost_net("", 2, mac);
+        assert!(mismatch
+            .device_manager
+            .net_manager
+            .restore_state(&state, ())
+            .is_err());
     }
 
     #[cfg(feature = "vhost-net")]

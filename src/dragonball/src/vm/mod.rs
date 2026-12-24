@@ -203,6 +203,7 @@ pub struct Vm {
     resource_manager: Arc<ResourceManager>,
     vcpu_manager: Option<Arc<Mutex<VcpuManager>>>,
     vm_config: VmConfigInfo,
+    pub(crate) template_source: bool,
     vm_fd: Arc<VmFd>,
 
     start_instance_request_ts: u64,
@@ -289,6 +290,7 @@ impl Vm {
             resource_manager,
             vcpu_manager: None,
             vm_config: Default::default(),
+            template_source: false,
             vm_fd,
 
             start_instance_request_ts: 0,
@@ -1142,9 +1144,8 @@ impl Vm {
     /// A running VM is paused while the state is captured and resumed
     /// afterwards (branch semantics). An already-paused VM remains paused,
     /// which lets the common VM factory preserve its pause-save contract.
-    /// Saving stops in-kernel vhost rings on the source (a
-    /// VHOST_GET_VRING_BASE side effect), so its vhost devices stay quiesced.
-    /// The boot-to-be-template flow tears the source VM down afterwards.
+    /// Only an explicitly paused template source can save vhost-net.
+    /// Saving detaches its temporary TAP. Discard the source even on failure.
     pub fn save_microvm(
         &mut self,
         state_path: &std::path::Path,
@@ -1170,6 +1171,7 @@ impl Vm {
             mem_path,
             msr_list.as_slice(),
             reset_vsock_transport,
+            self.template_source && !resume_after_save,
         );
         let resume_result = if resume_after_save {
             self.resume_all_vcpus_with_downtime()
@@ -1200,17 +1202,15 @@ impl Vm {
     /// Device (queue) state is captured *before* guest memory: the vCPUs are
     /// paused and userspace virtio backends run on the VMM event-loop thread
     /// executing this action, so captured queue state cannot change
-    /// afterwards, and saving a vhost device stops its in-kernel rings (a
-    /// VHOST_GET_VRING_BASE side effect), so kernel backends stop writing
-    /// guest memory before the dump below. Backends processing queues on
-    /// other threads must be idle; the boot-to-be-template flow quiesces
-    /// guest I/O before saving.
+    /// afterwards. The template's vhost-net backend detaches the TAP to
+    /// stop kernel I/O before the memory dump.
     fn save_microvm_paused(
         &mut self,
         state_path: &std::path::Path,
         mem_path: &std::path::Path,
         msr_list: &[u32],
         #[allow(unused_variables)] reset_vsock_transport: bool,
+        #[allow(unused_variables)] template_source: bool,
     ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
         use crate::snapshot::{DeviceManagerState, MicrovmState, SnapshotError};
         use dbs_snapshot::Persist;
@@ -1266,16 +1266,13 @@ impl Vm {
         {
             device_states.block = Some(self.device_manager.block_manager.save_state(())?);
         }
-        // TODO: this is gated on `virtio-net`, but `net_manager` also holds
-        // vhost-net and vhost-user-net devices. With `virtio-net` enabled they
-        // are refused loudly by `save_state` (`UnsupportedBackend`); in a build
-        // with only the vhost backends this block is compiled out entirely, so
-        // such devices are silently omitted from the snapshot. Gate the net
-        // snapshot on `any(virtio-net, vhost-net, vhost-user-net)` and keep the
-        // per-backend refuse so the guard holds in every build configuration.
-        #[cfg(feature = "virtio-net")]
+        #[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
         {
-            device_states.virtio_net = Some(self.device_manager.net_manager.save_state(())?);
+            device_states.virtio_net = Some(
+                self.device_manager
+                    .net_manager
+                    .save_state(template_source)?,
+            );
         }
         #[cfg(feature = "virtio-vsock")]
         {
@@ -1373,7 +1370,7 @@ impl Vm {
                 .block_manager
                 .restore_state(block_state, ())?;
         }
-        #[cfg(feature = "virtio-net")]
+        #[cfg(any(feature = "virtio-net", feature = "vhost-net"))]
         if let Some(net_state) = &state.device_states.virtio_net {
             self.device_manager
                 .net_manager
