@@ -110,7 +110,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use tracing::instrument;
 
-use libc::{self, c_char, c_ushort, pid_t, winsize, TIOCSWINSZ};
+use libc::{self, c_char, c_ushort, winsize, TIOCSWINSZ};
 use std::fs;
 use std::os::unix::prelude::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -667,9 +667,8 @@ impl AgentService {
             "exec-id" => &eid
         );
 
-        let pid: pid_t;
         let (exit_send, mut exit_recv) = tokio::sync::mpsc::channel(100);
-        let exit_rx = {
+        let mut exit_rx = {
             let mut sandbox = self.sandbox.lock().await;
             if eid.is_empty() {
                 if let Some(status) = sandbox
@@ -686,37 +685,40 @@ impl AgentService {
                 .find_container_process(cid.as_str(), eid.as_str())
                 .map_err(sandbox_err_to_ttrpc)?;
 
+            eid = p.exec_id.clone();
             p.exit_watchers.push(exit_send);
-            pid = p.pid;
-
-            p.exit_rx.clone()
+            p.exit_rx.clone().context("missing process exit channel")?
         };
 
-        if let Some(mut exit_rx) = exit_rx {
-            info!(sl(), "cid {} eid {} waiting for exit signal", &cid, &eid);
-            while exit_rx.changed().await.is_ok() {}
-            info!(sl(), "cid {} eid {} received exit signal", &cid, &eid);
-        }
+        info!(sl(), "cid {} eid {} waiting for exit signal", &cid, &eid);
+        while exit_rx.changed().await.is_ok() {}
+        info!(sl(), "cid {} eid {} received exit signal", &cid, &eid);
 
         let mut sandbox = self.sandbox.lock().await;
-        let ctr = sandbox
-            .get_container(&cid)
-            .ok_or_else(|| anyhow!("Invalid container id"))?;
-
-        let p = match ctr.processes.values_mut().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => {
-                // Lost race, pick up exit code from channel
-                resp.status = exit_recv
-                    .recv()
-                    .await
-                    .ok_or_else(|| anyhow!("Failed to receive exit code"))?;
-
-                return Ok(resp);
-            }
+        // Rebind can change the container ID while we wait. The exit channel
+        // identifies this process even if its PID or exec ID has been reused.
+        let owns_process = |ctr: &LinuxContainer| {
+            ctr.processes
+                .get(&eid)
+                .and_then(|p| p.exit_rx.as_ref())
+                .is_some_and(|rx| rx.same_channel(&exit_rx))
         };
-
-        eid = p.exec_id.clone();
+        let containers = &mut sandbox.containers;
+        let ctr = if containers.get(&cid).is_some_and(owns_process) {
+            containers.get_mut(&cid)
+        } else {
+            containers.values_mut().find(|ctr| owns_process(ctr))
+        };
+        let Some(ctr) = ctr else {
+            // A concurrent waiter already broadcast the status and removed the process.
+            drop(sandbox);
+            resp.status = exit_recv
+                .recv()
+                .await
+                .context("Failed to receive exit code")?;
+            return Ok(resp);
+        };
+        let p = ctr.get_process(&eid)?;
 
         // need to close all fd
         // ignore errors for some fd might be closed by stream
@@ -2942,10 +2944,30 @@ mod tests {
             biased;
             service.do_wait_process(req.clone()),
             service.do_wait_process(req.clone()),
-            async { drop(exit) },
+            async {
+                let mut sandbox = service.sandbox.lock().await;
+                let mut ctr = sandbox.containers.remove(&cid).unwrap();
+                ctr.id = "target".into();
+                sandbox.add_container(ctr);
+                // Reuse the old key and PID with a different exit channel.
+                let (mut other, _dir) = create_linuxcontainer();
+                let mut process = Process::new(&logger, &oci::Process::default(), &cid, true, 4096, None).unwrap();
+                process.pid = sandbox.containers["target"].init_process_pid;
+                other.processes.insert(cid.clone(), process);
+                sandbox.add_container(other);
+                drop(exit);
+            },
         );
         assert_eq!(first.unwrap().status, 17);
         assert_eq!(second.unwrap().status, 17);
+        assert!(service.sandbox.lock().await.containers[&cid]
+            .processes
+            .contains_key(&cid));
+        let cid = "target".to_string();
+        let req = protocols::agent::WaitProcessRequest {
+            container_id: cid.clone(),
+            ..req
+        };
         assert!(service.sandbox.lock().await.containers[&cid]
             .processes
             .is_empty());
@@ -2960,7 +2982,8 @@ mod tests {
         assert!(service.do_wait_process(exec).await.is_err());
         service.sandbox.lock().await.containers.remove(&cid);
         assert!(service.do_wait_process(req.clone()).await.is_err());
-        let (replacement, _dir2) = create_linuxcontainer();
+        let (mut replacement, _dir2) = create_linuxcontainer();
+        replacement.id = cid;
         service.sandbox.lock().await.add_container(replacement);
         assert!(service.do_wait_process(req).await.is_err());
     }
