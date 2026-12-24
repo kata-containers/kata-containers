@@ -31,7 +31,6 @@ setup() {
 
 	pod_name="erofs-dmverity-probe"
 	yaml_file="${pod_config_dir}/pod-erofs-dmverity-probe.yaml"
-	tampered_yaml_file="${pod_config_dir}/pod-erofs-dmverity-probe-tampered.yaml"
 	create_container_timeout=180
 
 	# Generate the policy once, after the last change to the pod spec.
@@ -116,6 +115,7 @@ pod_sandboxer() {
 	auto_generate_policy_enabled || skip "needs auto-generated policy"
 
 	local initdata tampered_initdata zero_hash
+	local tampered_yaml_file="${BATS_TEST_TMPDIR}/pod-erofs-dmverity-probe-tampered.yaml"
 	zero_hash=$(printf '0%.0s' {1..64})
 	initdata=$(get_cc_init_data_annotation_from_yaml "${yaml_file}" | base64 -d | gzip -d)
 	tampered_initdata=$(sed -E \
@@ -144,7 +144,6 @@ teardown() {
 		if [[ "${BATS_TEST_NUMBER}" == "1" ]]; then
 			delete_tmp_policy_settings_dir "${policy_settings_dir:-}"
 		fi
-		rm -f "${tampered_yaml_file:-}"
 		teardown_common "${node:-}" "${node_start_time:-}"
 	fi
 }
