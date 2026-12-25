@@ -33,7 +33,6 @@ pub struct LogMessage {
 
     pub subsystem: Option<String>,
 
-    #[serde_as(as = "DisplayFromStr")]
     #[serde(rename = "ts")]
     pub timestamp: DateTime<Utc>,
 }
@@ -72,7 +71,6 @@ pub struct StrictLogMessage {
 
     pub subsystem: String,
 
-    #[serde_as(as = "DisplayFromStr")]
     #[serde(rename = "ts")]
     pub timestamp: DateTime<Utc>,
 }
@@ -229,7 +227,7 @@ mod test {
 
     #[test]
     fn serialize_json_strict() {
-        let result = r#"{"level":"DEBUG","msg":"vmm-master thread is uninitialized or has exited.","name":"kata-runtime","pid":"3327263","source":"foo","subsystem":"hypervisor","ts":"2023-03-15 14:17:02.526992506 UTC"}"#;
+        let result = r#"{"level":"DEBUG","msg":"vmm-master thread is uninitialized or has exited.","name":"kata-runtime","pid":"3327263","source":"foo","subsystem":"hypervisor","ts":"2023-03-15T14:17:02.526992506Z"}"#;
         let log = StrictLogMessage {
             level: LogLevel(slog::Level::Debug),
             message: "vmm-master thread is uninitialized or has exited.".to_string(),
@@ -246,7 +244,7 @@ mod test {
 
     #[test]
     fn serialize_json() {
-        let result = r#"{"level":"DEBUG","msg":"vmm-master thread is uninitialized or has exited.","pid":"3327263","subsystem":"hypervisor","ts":"2023-03-15 14:17:02.526992506 UTC"}"#;
+        let result = r#"{"level":"DEBUG","msg":"vmm-master thread is uninitialized or has exited.","pid":"3327263","subsystem":"hypervisor","ts":"2023-03-15T14:17:02.526992506Z"}"#;
         let log = LogMessage {
             level: Some(LogLevel(slog::Level::Debug)),
             message: "vmm-master thread is uninitialized or has exited.".to_string(),
@@ -264,7 +262,7 @@ mod test {
     #[test]
     fn serialize_csv_strict() {
         let result = r#"level,msg,name,pid,source,subsystem,ts
-DEBUG,vmm-master thread is uninitialized or has exited.,kata-runtime,3327263,foo,hypervisor,2023-03-15 14:17:02.526992506 UTC
+DEBUG,vmm-master thread is uninitialized or has exited.,kata-runtime,3327263,foo,hypervisor,2023-03-15T14:17:02.526992506Z
 "#;
         let log = StrictLogMessage {
             level: LogLevel(slog::Level::Debug),
@@ -286,7 +284,7 @@ DEBUG,vmm-master thread is uninitialized or has exited.,kata-runtime,3327263,foo
     #[test]
     fn serialize_csv() {
         let result = r#"level,msg,pid,subsystem,ts
-DEBUG,vmm-master thread is uninitialized or has exited.,3327263,hypervisor,2023-03-15 14:17:02.526992506 UTC
+DEBUG,vmm-master thread is uninitialized or has exited.,3327263,hypervisor,2023-03-15T14:17:02.526992506Z
 "#;
         let log = LogMessage {
             level: Some(LogLevel(slog::Level::Debug)),
@@ -307,7 +305,7 @@ DEBUG,vmm-master thread is uninitialized or has exited.,3327263,hypervisor,2023-
 
     #[test]
     fn serialize_ron_strict() {
-        let result = r#"(level:"DEBUG",msg:"vmm-master thread is uninitialized or has exited.",name:"kata-runtime",pid:"3327263",source:"foo",subsystem:"hypervisor",ts:"2023-03-15 14:17:02.526992506 UTC")"#;
+        let result = r#"(level:"DEBUG",msg:"vmm-master thread is uninitialized or has exited.",name:"kata-runtime",pid:"3327263",source:"foo",subsystem:"hypervisor",ts:"2023-03-15T14:17:02.526992506Z")"#;
         let log = StrictLogMessage {
             level: LogLevel(slog::Level::Debug),
             message: "vmm-master thread is uninitialized or has exited.".to_string(),
@@ -324,7 +322,7 @@ DEBUG,vmm-master thread is uninitialized or has exited.,3327263,hypervisor,2023-
 
     #[test]
     fn serialize_ron() {
-        let result = r#"(level:Some("DEBUG"),msg:"vmm-master thread is uninitialized or has exited.",pid:Some("3327263"),subsystem:Some("hypervisor"),ts:"2023-03-15 14:17:02.526992506 UTC")"#;
+        let result = r#"(level:Some("DEBUG"),msg:"vmm-master thread is uninitialized or has exited.",pid:Some("3327263"),subsystem:Some("hypervisor"),ts:"2023-03-15T14:17:02.526992506Z")"#;
         let log = LogMessage {
             level: Some(LogLevel(slog::Level::Debug)),
             message: "vmm-master thread is uninitialized or has exited.".to_string(),
@@ -347,7 +345,7 @@ name = "kata-runtime"
 pid = "3327263"
 source = "foo"
 subsystem = "hypervisor"
-ts = "2023-03-15 14:17:02.526992506 UTC"
+ts = "2023-03-15T14:17:02.526992506Z"
 "#;
         let log = StrictLogMessage {
             level: LogLevel(slog::Level::Debug),
@@ -369,7 +367,7 @@ ts = "2023-03-15 14:17:02.526992506 UTC"
 msg = "vmm-master thread is uninitialized or has exited."
 pid = "3327263"
 subsystem = "hypervisor"
-ts = "2023-03-15 14:17:02.526992506 UTC"
+ts = "2023-03-15T14:17:02.526992506Z"
 "#;
         let log = LogMessage {
             level: Some(LogLevel(slog::Level::Debug)),
@@ -387,7 +385,7 @@ ts = "2023-03-15 14:17:02.526992506 UTC"
 
     #[test]
     fn serialize_xml_strict() {
-        let result = r#"<StrictLogMessage><level>DEBUG</level><msg>vmm-master thread is uninitialized or has exited.</msg><name>kata-runtime</name><pid>3327263</pid><source>foo</source><subsystem>hypervisor</subsystem><ts>2023-03-15 14:17:02.526992506 UTC</ts></StrictLogMessage>"#;
+        let result = r#"<StrictLogMessage><level>DEBUG</level><msg>vmm-master thread is uninitialized or has exited.</msg><name>kata-runtime</name><pid>3327263</pid><source>foo</source><subsystem>hypervisor</subsystem><ts>2023-03-15T14:17:02.526992506Z</ts></StrictLogMessage>"#;
         let log = StrictLogMessage {
             level: LogLevel(slog::Level::Debug),
             message: "vmm-master thread is uninitialized or has exited.".to_string(),
@@ -404,7 +402,7 @@ ts = "2023-03-15 14:17:02.526992506 UTC"
 
     #[test]
     fn serialize_xml() {
-        let result = r#"<LogMessage><level>DEBUG</level><msg>vmm-master thread is uninitialized or has exited.</msg><pid>3327263</pid><subsystem>hypervisor</subsystem><ts>2023-03-15 14:17:02.526992506 UTC</ts></LogMessage>"#;
+        let result = r#"<LogMessage><level>DEBUG</level><msg>vmm-master thread is uninitialized or has exited.</msg><pid>3327263</pid><subsystem>hypervisor</subsystem><ts>2023-03-15T14:17:02.526992506Z</ts></LogMessage>"#;
         let log = LogMessage {
             level: Some(LogLevel(slog::Level::Debug)),
             message: "vmm-master thread is uninitialized or has exited.".to_string(),
@@ -427,7 +425,7 @@ name: kata-runtime
 pid: '3327263'
 source: foo
 subsystem: hypervisor
-ts: 2023-03-15 14:17:02.526992506 UTC
+ts: 2023-03-15T14:17:02.526992506Z
 "#;
         let log = StrictLogMessage {
             level: LogLevel(slog::Level::Debug),
@@ -449,7 +447,7 @@ ts: 2023-03-15 14:17:02.526992506 UTC
 msg: vmm-master thread is uninitialized or has exited.
 pid: '3327263'
 subsystem: hypervisor
-ts: 2023-03-15 14:17:02.526992506 UTC
+ts: 2023-03-15T14:17:02.526992506Z
 "#;
         let log = LogMessage {
             level: Some(LogLevel(slog::Level::Debug)),
@@ -463,5 +461,14 @@ ts: 2023-03-15 14:17:02.526992506 UTC
                 .into(),
         };
         assert_eq!(result, serde_yaml::to_string(&log).unwrap());
+    }
+
+    #[test]
+    fn serialized_timestamp_round_trips() {
+        let log = r#"{"msg":"hi","level":"INFO","ts":"2023-03-15T14:17:02.526992506Z","pid":"1","name":"n","source":"s","subsystem":"h"}"#;
+        let msg: StrictLogMessage = serde_json::from_str(log).unwrap();
+        let out = serde_json::to_string(&msg).unwrap();
+        assert!(out.contains(r#""ts":"2023-03-15T14:17:02.526992506Z""#));
+        assert_eq!(serde_json::from_str::<StrictLogMessage>(&out).unwrap(), msg);
     }
 }
