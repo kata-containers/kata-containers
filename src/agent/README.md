@@ -140,6 +140,10 @@ The kata agent has the ability to configure agent options in guest kernel comman
 | `agent.secure_image_storage_integrity` | Image storage integrity | Allow to use `dm-integrity` to protect the integrity of encrypted block volume | boolean | `false` |
 | `agent.server_addr` | Server address | Allow the ttRPC server address to be specified | string | `"vsock://-1:1024"` |
 | `agent.trace` | Trace mode | Allow to static tracing | boolean | `false` |
+| `agent.zram_enable` | Enable zram swap | Format and activate `/dev/zram0` as compressed in-RAM swap at sandbox startup | boolean | `false` |
+| `agent.zram_size_percent` | zram swap size percent | Percentage of guest `MemTotal` used for `/dev/zram0` `disksize` (must be `> 0`) | integer | `100` |
+| `agent.zram_comp_algorithm` | zram compression algorithm | Compression algorithm written to `/sys/block/zram0/comp_algorithm` (e.g. `lz4`, `lzo`, `zstd`) | string | `"lz4"` |
+| `agent.zram_swappiness` | zram `vm.swappiness` | Value written to `/proc/sys/vm/swappiness` after activating zram swap (`0`–`200`) | integer | `150` |
 | `systemd.unified_cgroup_hierarchy` | `Cgroup hierarchy` | Allow to setup v2 cgroups | boolean | `false` |
 
 > **Note:** Accepted values for some agent options
@@ -151,6 +155,9 @@ The kata agent has the ability to configure agent options in guest kernel comman
 >  - `agent.log`:   "critical"("fatal" | "panic") | "error" | "warn"("warning") | "info" | "debug"
 >  - `agent.server_addr`: "{VSOCK_ADDR}:{VSOCK_PORT}"
 >  - `agent.trace`: true | false
+>  - `agent.zram_enable`: true | false
+>  - `agent.zram_size_percent`: integer `> 0`
+>  - `agent.zram_swappiness`: integer in `0..=200`
 >  - `systemd.unified_cgroup_hierarchy`: true | false
 
 For instance, you can enable the debug console and set the agent log level to debug by configuring the guest kernel command line in the configuration file:
@@ -161,3 +168,27 @@ results in:
 ```bash
 {"msg":"announce","level":"INFO","subsystem":"root","version":"0.1.0","pid":"214","source":"agent","name":"kata-agent","config":"AgentConfig { debug_console: true, log_level: Debug, hotplug_timeout: 10s, debug_console_vport: 0, log_vport: 0, container_pipe_size: 0, server_addr: "vsock://-1:1024", passfd_listener_port: 0, unified_cgroup_hierarchy: false, tracing: false, supports_seccomp: true }","agent-version":"3.3.0-alpha0"}
 ```
+
+### zram swap
+
+When `agent.zram_enable=true` (or `zram_enable = true` in the agent TOML config file) is set, `kata-agent` initializes `/dev/zram0` as compressed in-RAM swap during sandbox startup before `mem-agent` starts. This works for both `systemd`-based (`AGENT_INIT=no`) and direct-init (`AGENT_INIT=yes`) guest images without requiring external `mkswap`/`swapon` binaries or init scripts, and enables anonymous page reclaim when paired with `mem-agent` (`agent.mem_agent_enable=true agent.mem_agent_memcg_swap=true`; `agent.mem_agent_enable=true` must appear before `agent.mem_agent_memcg_swap=true` on the kernel command line).
+
+Example guest kernel command-line configuration (note: if `agent.config_file` or `--config`/`-c` is set, kernel command-line `agent.zram_*` options are ignored; configure `zram_*` in the TOML file instead):
+```toml
+kernel_params = "agent.zram_enable=true agent.zram_size_percent=100 agent.zram_comp_algorithm=lz4 agent.zram_swappiness=150"
+```
+
+Equivalent agent TOML configuration keys (`agent.config_file`):
+```toml
+zram_enable = true
+zram_size_percent = 100
+zram_comp_algorithm = "lz4"
+zram_swappiness = 150
+```
+
+**Behavior and limitations:**
+- Requires a guest kernel built with `CONFIG_ZRAM=y` (and the chosen compression backend). If the configured `zram_comp_algorithm` is rejected by the kernel, the agent logs a warning and falls back to the kernel default.
+- Sets `/proc/sys/vm/page-cluster` to `0` alongside `vm.swappiness`.
+- If `/dev/zram0` is already listed in `/proc/swaps`, setup is skipped as a no-op so custom init-managed swap is not modified.
+- Invalid bounds (`zram_size_percent == 0` or `zram_swappiness > 200`) when `zram_enable` is `true` are rejected during TOML configuration parsing, and values that fail `u64`/`u8` deserialization (such as negative numbers, non-numeric values, or `zram_swappiness > 255`) are also rejected. On the kernel command line, parsed values that fail the bounds check (`agent.zram_size_percent=0` or `agent.zram_swappiness` in `201`–`255`) are ignored and the default (or prior valid) value is retained, whereas values that fail `u64`/`u8` parsing (such as non-numeric values, negative numbers, or `agent.zram_swappiness > 255`) cause configuration initialization to fail (panic).
+- Runtime setup failures (such as missing `/sys/block/zram0/disksize` or `swapon` errors) are logged as warnings and do not block sandbox startup. If swap header formatting or `swapon` fails after setting `disksize`, the agent writes `1` to `/sys/block/zram0/reset` to release allocated device state.
