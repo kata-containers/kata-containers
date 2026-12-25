@@ -38,6 +38,7 @@ const METADATA_CREATE_FILESYSTEM: &str = "createFilesystem";
 const METADATA_ENCRYPTION_KEY: &str = "encryptionKey";
 const METADATA_FS_GROUP: &str = "fsGroup";
 const DISCARD_MOUNT_OPTION: &str = "discard";
+const NOINIT_ITABLE_MOUNT_OPTION: &str = "noinit_itable";
 
 /// A disk created for a block emptyDir, and its direct-volume record. Both
 /// live on the host and only the sandbox cleanup removes them.
@@ -168,11 +169,17 @@ impl BlockEmptyDirVolume {
         m: &oci::Mount,
         sid: &str,
         emptydir_mode: &str,
+        emptydir_noinit_itable: bool,
         block_device_discard_supported: bool,
     ) -> Result<Self> {
         let encrypted = emptydir_mode == EMPTYDIR_MODE_BLOCK_ENCRYPTED;
-        let discard_unmap =
-            emptydir_mode == EMPTYDIR_MODE_BLOCK_PLAIN && block_device_discard_supported;
+        let plain = emptydir_mode == EMPTYDIR_MODE_BLOCK_PLAIN;
+        let discard_unmap = plain && block_device_discard_supported;
+        let mount_options = if plain {
+            block_emptydir_mount_options(block_device_discard_supported, emptydir_noinit_itable)
+        } else {
+            Vec::new()
+        };
         let EphemeralDiskInfo {
             disk_path,
             source_path: source,
@@ -199,7 +206,7 @@ impl BlockEmptyDirVolume {
                 device: disk_path.display().to_string(),
                 fs_type: "ext4".to_string(),
                 metadata: block_emptydir_metadata(encrypted, dir_gid),
-                options: block_emptydir_mount_options(discard_unmap),
+                options: mount_options.clone(),
             };
 
             add_volume_mount_info(&source, &mount_info)
@@ -239,7 +246,7 @@ impl BlockEmptyDirVolume {
         mount.set_typ(Some("bind".to_string()));
 
         let mut storage = storage;
-        configure_block_emptydir_storage(&mut storage, encrypted, discard_unmap);
+        configure_block_emptydir_storage(&mut storage, encrypted, &mount_options);
 
         // Mirror the Go runtime's handleBlkOCIMounts: the agent mounts the
         // block device at $(spath)/$(b64_device_id) which genpolicy expands to
@@ -286,18 +293,22 @@ fn block_emptydir_metadata(encrypted: bool, dir_gid: u32) -> HashMap<String, Str
     metadata
 }
 
-fn block_emptydir_mount_options(discard_unmap: bool) -> Vec<String> {
+/// Mount options for a block-plain emptyDir (shared by mountInfo.json and agent storage).
+fn block_emptydir_mount_options(discard_unmap: bool, noinit_itable: bool) -> Vec<String> {
+    let mut options = Vec::new();
     if discard_unmap {
-        vec![DISCARD_MOUNT_OPTION.to_string()]
-    } else {
-        vec![]
+        options.push(DISCARD_MOUNT_OPTION.to_string());
     }
+    if noinit_itable {
+        options.push(NOINIT_ITABLE_MOUNT_OPTION.to_string());
+    }
+    options
 }
 
 fn configure_block_emptydir_storage(
     storage: &mut agent::Storage,
     encrypted: bool,
-    discard_unmap: bool,
+    mount_options: &[String],
 ) {
     if encrypted {
         storage.driver_options.push(format!(
@@ -308,9 +319,7 @@ fn configure_block_emptydir_storage(
     storage
         .driver_options
         .push(KATA_BLOCK_VOLUME_CREATE_FS.to_string());
-    if discard_unmap {
-        storage.options.push(DISCARD_MOUNT_OPTION.to_string());
-    }
+    storage.options.extend_from_slice(mount_options);
     storage.shared = true;
 }
 
@@ -376,6 +385,18 @@ fn get_filesystem_capacity(path: &Path) -> Result<u64> {
 mod tests {
     use super::*;
 
+    fn assert_plain_emptydir_storage(mount_options: &[String]) {
+        let mut storage = agent::Storage::default();
+        configure_block_emptydir_storage(&mut storage, false, mount_options);
+
+        assert_eq!(
+            storage.driver_options,
+            vec![KATA_BLOCK_VOLUME_CREATE_FS.to_string()]
+        );
+        assert_eq!(storage.options, mount_options);
+        assert!(storage.shared);
+    }
+
     #[test]
     fn block_plain_emptydir_requests_filesystem_creation_and_discard() {
         let metadata = block_emptydir_metadata(false, 0);
@@ -386,37 +407,32 @@ mod tests {
         );
         assert!(!metadata.contains_key(METADATA_ENCRYPTION_KEY));
         assert!(!metadata.contains_key(METADATA_FS_GROUP));
+
+        let mount_options = block_emptydir_mount_options(true, false);
+        assert_eq!(mount_options, vec![DISCARD_MOUNT_OPTION.to_string()]);
+        assert_plain_emptydir_storage(&mount_options);
+    }
+
+    #[test]
+    fn block_plain_emptydir_adds_noinit_itable_after_discard_when_enabled() {
+        let mount_options = block_emptydir_mount_options(true, true);
         assert_eq!(
-            block_emptydir_mount_options(true),
-            vec![DISCARD_MOUNT_OPTION.to_string()]
+            mount_options,
+            vec![
+                DISCARD_MOUNT_OPTION.to_string(),
+                NOINIT_ITABLE_MOUNT_OPTION.to_string()
+            ]
         );
-
-        let mut storage = agent::Storage::default();
-
-        configure_block_emptydir_storage(&mut storage, false, true);
-
-        assert_eq!(
-            storage.driver_options,
-            vec![KATA_BLOCK_VOLUME_CREATE_FS.to_string()]
-        );
-        assert_eq!(storage.options, vec![DISCARD_MOUNT_OPTION.to_string()]);
-        assert!(storage.shared);
+        assert_plain_emptydir_storage(&mount_options);
     }
 
     #[test]
     fn block_plain_emptydir_skips_discard_when_hypervisor_cannot_expose_it() {
-        assert!(block_emptydir_mount_options(false).is_empty());
+        assert!(block_emptydir_mount_options(false, false).is_empty());
 
-        let mut storage = agent::Storage::default();
-
-        configure_block_emptydir_storage(&mut storage, false, false);
-
-        assert_eq!(
-            storage.driver_options,
-            vec![KATA_BLOCK_VOLUME_CREATE_FS.to_string()]
-        );
-        assert!(storage.options.is_empty());
-        assert!(storage.shared);
+        let mount_options = block_emptydir_mount_options(false, true);
+        assert_eq!(mount_options, vec![NOINIT_ITABLE_MOUNT_OPTION.to_string()]);
+        assert_plain_emptydir_storage(&mount_options);
     }
 
     #[test]
@@ -432,11 +448,9 @@ mod tests {
             Some(ENCRYPTION_KEY_VALUE)
         );
         assert!(!metadata.contains_key(METADATA_FS_GROUP));
-        assert!(block_emptydir_mount_options(false).is_empty());
 
         let mut storage = agent::Storage::default();
-
-        configure_block_emptydir_storage(&mut storage, true, false);
+        configure_block_emptydir_storage(&mut storage, true, &[]);
 
         assert_eq!(
             storage.driver_options,
