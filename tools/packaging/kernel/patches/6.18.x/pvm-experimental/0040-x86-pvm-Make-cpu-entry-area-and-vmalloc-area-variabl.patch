@@ -1,0 +1,157 @@
+From 393ba10495dbf39206e8fb74857c9a1d82bd8f84 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 19 Jan 2024 15:46:46 +0800
+Subject: [PATCH 40/58] x86/pvm: Make cpu entry area and vmalloc area variable
+
+For the PVM guest, the entire kernel layout should be within the allowed
+virtual address range. Therefore, establish CPU_ENTRY_AREA_BASE and
+VMEMORY_END as a variable for the PVM guest, allowing it to be
+modified as necessary for the PVM guest.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/include/asm/page_64.h          |  3 +++
+ arch/x86/include/asm/pgtable_64_types.h | 14 ++++++++++++--
+ arch/x86/kernel/head64.c                |  4 ++++
+ arch/x86/mm/dump_pagetables.c           |  3 ++-
+ arch/x86/mm/kaslr.c                     | 12 +++++++++---
+ 5 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/arch/x86/include/asm/page_64.h b/arch/x86/include/asm/page_64.h
+index cf9b5f8974d4..60ef42b59149 100644
+--- a/arch/x86/include/asm/page_64.h
++++ b/arch/x86/include/asm/page_64.h
+@@ -19,6 +19,9 @@ extern unsigned long vmalloc_base;
+ extern unsigned long vmemmap_base;
+ extern unsigned long direct_map_physmem_end;
+ 
++extern unsigned long cpu_entry_area_base;
++extern unsigned long vmemory_end;
++
+ static __always_inline unsigned long __phys_addr_nodebug(unsigned long x)
+ {
+ 	unsigned long y = x - KERNEL_MAP_BASE;
+diff --git a/arch/x86/include/asm/pgtable_64_types.h b/arch/x86/include/asm/pgtable_64_types.h
+index 20806ff247ef..cacc43c684f2 100644
+--- a/arch/x86/include/asm/pgtable_64_types.h
++++ b/arch/x86/include/asm/pgtable_64_types.h
+@@ -121,6 +121,7 @@ extern unsigned int ptrs_per_p4d;
+ # define DIRECT_MAP_PHYSMEM_END	direct_map_physmem_end
+ #endif
+ 
++#ifndef CONFIG_PVM_GUEST
+ /*
+  * End of the region for which vmalloc page tables are pre-allocated.
+  * For non-KMSAN builds, this is the same as VMALLOC_END.
+@@ -128,6 +129,10 @@ extern unsigned int ptrs_per_p4d;
+  * VMALLOC_START..VMALLOC_END (see below).
+  */
+ #define VMEMORY_END		(VMALLOC_START + (VMALLOC_SIZE_TB << 40) - 1)
++#else
++#define RAW_VMEMORY_END		(__VMALLOC_BASE_L4 + (VMALLOC_SIZE_TB_L4 << 40) - 1)
++#define VMEMORY_END		vmemory_end
++#endif /* CONFIG_PVM_GUEST */
+ 
+ #ifndef CONFIG_KMSAN
+ #define VMALLOC_END		VMEMORY_END
+@@ -147,7 +152,7 @@ extern unsigned int ptrs_per_p4d;
+  *              KMSAN_MODULES_ORIGIN_START to
+  *              KMSAN_MODULES_ORIGIN_START + MODULES_LEN - origins for modules.
+  */
+-#define VMALLOC_QUARTER_SIZE	((VMALLOC_SIZE_TB << 40) >> 2)
++#define VMALLOC_QUARTER_SIZE	((VMEMORY_END + 1 - VMALLOC_START) >> 2)
+ #define VMALLOC_END		(VMALLOC_START + VMALLOC_QUARTER_SIZE - 1)
+ 
+ /*
+@@ -183,7 +188,12 @@ extern unsigned int ptrs_per_p4d;
+ #define ESPFIX_BASE_ADDR	(ESPFIX_PGD_ENTRY << P4D_SHIFT)
+ 
+ #define CPU_ENTRY_AREA_PGD	_AC(-4, UL)
+-#define CPU_ENTRY_AREA_BASE	(CPU_ENTRY_AREA_PGD << P4D_SHIFT)
++#define RAW_CPU_ENTRY_AREA_BASE	(CPU_ENTRY_AREA_PGD << P4D_SHIFT)
++#ifdef CONFIG_PVM_GUEST
++#define CPU_ENTRY_AREA_BASE	cpu_entry_area_base
++#else
++#define CPU_ENTRY_AREA_BASE	RAW_CPU_ENTRY_AREA_BASE
++#endif
+ 
+ #define EFI_VA_START		( -4 * (_AC(1, UL) << 30))
+ #define EFI_VA_END		(-68 * (_AC(1, UL) << 30))
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index 81ed2e2383bd..4c6cf0f04ad1 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -80,6 +80,10 @@ SYM_PIC_ALIAS(kernel_map_base);
+ 
+ #ifdef CONFIG_PVM_GUEST
+ extern unsigned long pvm_range_start;
++unsigned long cpu_entry_area_base __ro_after_init = RAW_CPU_ENTRY_AREA_BASE;
++EXPORT_SYMBOL(cpu_entry_area_base);
++unsigned long vmemory_end __ro_after_init = RAW_VMEMORY_END;
++EXPORT_SYMBOL(vmemory_end);
+ #endif
+ 
+ /* Wipe all early page tables except for the kernel symbol map */
+diff --git a/arch/x86/mm/dump_pagetables.c b/arch/x86/mm/dump_pagetables.c
+index 1efa4a6db1c0..5311a25902cc 100644
+--- a/arch/x86/mm/dump_pagetables.c
++++ b/arch/x86/mm/dump_pagetables.c
+@@ -95,7 +95,7 @@ static struct addr_marker address_markers[] = {
+ #ifdef CONFIG_MODIFY_LDT_SYSCALL
+ 	[LDT_NR]		= { 0UL,		"LDT remap" },
+ #endif
+-	[CPU_ENTRY_AREA_NR]	= { CPU_ENTRY_AREA_BASE,"CPU entry Area" },
++	[CPU_ENTRY_AREA_NR]	= { 0UL,		"CPU entry Area" },
+ #ifdef CONFIG_X86_ESPFIX64
+ 	[ESPFIX_START_NR]	= { ESPFIX_BASE_ADDR,	"ESPfix Area", 16 },
+ #endif
+@@ -554,6 +554,7 @@ static int __init pt_dump_init(void)
+ 	address_markers[MODULES_VADDR_NR].start_address = MODULES_VADDR;
+ 	address_markers[MODULES_END_NR].start_address = MODULES_END;
+ 	address_markers[FIXADDR_START_NR].start_address = FIXADDR_START;
++	address_markers[CPU_ENTRY_AREA_NR].start_address = CPU_ENTRY_AREA_BASE;
+ #endif
+ #ifdef CONFIG_X86_32
+ 	address_markers[VMALLOC_START_NR].start_address = VMALLOC_START;
+diff --git a/arch/x86/mm/kaslr.c b/arch/x86/mm/kaslr.c
+index 834641c6049a..0f1a31c9e423 100644
+--- a/arch/x86/mm/kaslr.c
++++ b/arch/x86/mm/kaslr.c
+@@ -38,7 +38,7 @@
+  * highest amount of space for randomization available, but that's too hard
+  * to keep straight and caused issues already.
+  */
+-static const unsigned long vaddr_end = CPU_ENTRY_AREA_BASE;
++static const unsigned long vaddr_end = RAW_CPU_ENTRY_AREA_BASE;
+ 
+ /*
+  * Memory regions randomized by KASLR (except modules that use a separate logic
+@@ -94,13 +94,13 @@ void __init kernel_randomize_memory(void)
+ 	 * limited....
+ 	 */
+ 	BUILD_BUG_ON(vaddr_start >= vaddr_end);
+-	BUILD_BUG_ON(vaddr_end != CPU_ENTRY_AREA_BASE);
++	BUILD_BUG_ON(vaddr_end != RAW_CPU_ENTRY_AREA_BASE);
+ 	BUILD_BUG_ON(vaddr_end > __START_KERNEL_map);
+ 
+ 	/* Preset the end of the possible address space for physical memory */
+ 	direct_map_physmem_end = ((1ULL << MAX_PHYSMEM_BITS) - 1);
+ 	if (!kaslr_memory_enabled())
+-		return;
++		goto out;
+ 
+ 	kaslr_regions[0].size_tb = 1 << (MAX_PHYSMEM_BITS - TB_SHIFT);
+ 	kaslr_regions[1].size_tb = VMALLOC_SIZE_TB;
+@@ -166,6 +166,12 @@ void __init kernel_randomize_memory(void)
+ 		vaddr = round_up(vaddr + 1, PUD_SIZE);
+ 		remain_entropy -= entropy;
+ 	}
++
++out:
++#ifdef CONFIG_PVM_GUEST
++	vmemory_end = VMALLOC_START + (VMALLOC_SIZE_TB << TB_SHIFT) - 1;
++#endif
++	return;
+ }
+ 
+ void __meminit init_trampoline_kaslr(void)

@@ -1,0 +1,181 @@
+From 94dadb5cc5c15d750306fdfe0a3329575d94af4b Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 6 Aug 2021 16:34:38 +0800
+Subject: [PATCH 25/58] x86/fixmap: Move vsyscall page out of fixmap area
+
+Separate the fixed vsyscall address from the movable fixmap. Xen PV
+installs a dedicated kernel leaf before PFN-to-MFN conversion and
+marks it read-only before pinning.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/vsyscall/vsyscall_64.c |  4 ----
+ arch/x86/include/asm/fixmap.h         | 17 +++++------------
+ arch/x86/kernel/head_64.S             |  6 +++---
+ arch/x86/mm/fault.c                   |  1 -
+ arch/x86/mm/init_64.c                 |  2 +-
+ arch/x86/xen/mmu_pv.c                 | 16 +++++++++++++++-
+ 6 files changed, 24 insertions(+), 22 deletions(-)
+
+diff --git a/arch/x86/entry/vsyscall/vsyscall_64.c b/arch/x86/entry/vsyscall/vsyscall_64.c
+index 3e489861e314..016601dbb9b2 100644
+--- a/arch/x86/entry/vsyscall/vsyscall_64.c
++++ b/arch/x86/entry/vsyscall/vsyscall_64.c
+@@ -35,7 +35,6 @@
+ 
+ #include <asm/vsyscall.h>
+ #include <asm/unistd.h>
+-#include <asm/fixmap.h>
+ #include <asm/traps.h>
+ #include <asm/paravirt.h>
+ 
+@@ -376,7 +375,4 @@ void __init map_vsyscall(void)
+ 
+ 	if (vsyscall_mode == XONLY)
+ 		vm_flags_init(&gate_vma, VM_EXEC);
+-
+-	BUILD_BUG_ON((unsigned long)__fix_to_virt(VSYSCALL_PAGE) !=
+-		     (unsigned long)VSYSCALL_ADDR);
+ }
+diff --git a/arch/x86/include/asm/fixmap.h b/arch/x86/include/asm/fixmap.h
+index 4519c9f35ba0..1c3edeaed655 100644
+--- a/arch/x86/include/asm/fixmap.h
++++ b/arch/x86/include/asm/fixmap.h
+@@ -23,13 +23,13 @@
+  * covered fully.
+  */
+ #ifndef CONFIG_DEBUG_KMAP_LOCAL_FORCE_MAP
+-# define FIXMAP_PMD_NUM	2
++# define FIXMAP_PMD_NUM	1
+ #else
+ # define KM_PMDS	(KM_MAX_IDX * ((CONFIG_NR_CPUS + 511) / 512))
+-# define FIXMAP_PMD_NUM (KM_PMDS + 2)
++# define FIXMAP_PMD_NUM (KM_PMDS + 1)
+ #endif
+-/* fixmap starts downwards from the 507th entry in level2_fixmap_pgt */
+-#define FIXMAP_PMD_TOP	507
++/* fixmap starts downwards from the 506th entry in level2_fixmap_pgt */
++#define FIXMAP_PMD_TOP	506
+ 
+ #ifndef __ASSEMBLER__
+ #include <linux/kernel.h>
+@@ -38,8 +38,6 @@
+ #include <asm/pgtable_types.h>
+ #ifdef CONFIG_X86_32
+ #include <linux/threads.h>
+-#else
+-#include <uapi/asm/vsyscall.h>
+ #endif
+ 
+ /*
+@@ -55,8 +53,7 @@
+ extern unsigned long __FIXADDR_TOP;
+ #define FIXADDR_TOP	((unsigned long)__FIXADDR_TOP)
+ #else
+-#define FIXADDR_TOP	(round_up(VSYSCALL_ADDR + PAGE_SIZE, 1<<PMD_SHIFT) - \
+-			 PAGE_SIZE)
++#define FIXADDR_TOP	(0xffffffffff600000UL - PAGE_SIZE)
+ #endif
+ 
+ /*
+@@ -81,10 +78,6 @@ extern unsigned long __FIXADDR_TOP;
+ enum fixed_addresses {
+ #ifdef CONFIG_X86_32
+ 	FIX_HOLE,
+-#else
+-#ifdef CONFIG_X86_VSYSCALL_EMULATION
+-	VSYSCALL_PAGE = (FIXADDR_TOP - VSYSCALL_ADDR) >> PAGE_SHIFT,
+-#endif
+ #endif
+ 	FIX_DBGP_BASE,
+ 	FIX_EARLYCON_MEM_BASE,
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 004c458abd71..3cd7774d659f 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -691,15 +691,15 @@ SYM_DATA_END(level2_kernel_pgt)
+ SYM_PIC_ALIAS(level2_kernel_pgt)
+ 
+ SYM_DATA_START_PAGE_ALIGNED(level2_fixmap_pgt)
+-	.fill	(512 - 4 - FIXMAP_PMD_NUM),8,0
++	.fill	(512 - 5 - FIXMAP_PMD_NUM),8,0
+ 	pgtno = 0
+ 	.rept (FIXMAP_PMD_NUM)
+ 	.quad level1_fixmap_pgt + (pgtno << PAGE_SHIFT) - __START_KERNEL_map \
+ 		+ _PAGE_TABLE_NOENC;
+ 	pgtno = pgtno + 1
+ 	.endr
+-	/* 6 MB reserved space + a 2MB hole */
+-	.fill	4,8,0
++	/* 2MB (with 4KB vsyscall page inside) + 6 MB reserved space + a 2MB hole */
++	.fill	5,8,0
+ SYM_DATA_END(level2_fixmap_pgt)
+ SYM_PIC_ALIAS(level2_fixmap_pgt)
+ 
+diff --git a/arch/x86/mm/fault.c b/arch/x86/mm/fault.c
+index b33a52a3c515..dd9c04d5505c 100644
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -22,7 +22,6 @@
+ 
+ #include <asm/cpufeature.h>		/* boot_cpu_has, ...		*/
+ #include <asm/traps.h>			/* dotraplinkage, ...		*/
+-#include <asm/fixmap.h>			/* VSYSCALL_ADDR		*/
+ #include <asm/vsyscall.h>		/* emulate_vsyscall		*/
+ #include <asm/vm86.h>			/* struct vm86			*/
+ #include <asm/mmu_context.h>		/* vma_pkey()			*/
+diff --git a/arch/x86/mm/init_64.c b/arch/x86/mm/init_64.c
+index 74eda988e0b0..c50424ace454 100644
+--- a/arch/x86/mm/init_64.c
++++ b/arch/x86/mm/init_64.c
+@@ -40,7 +40,7 @@
+ #include <linux/uaccess.h>
+ #include <asm/pgalloc.h>
+ #include <asm/dma.h>
+-#include <asm/fixmap.h>
++#include <asm/vsyscall.h>
+ #include <asm/e820/api.h>
+ #include <asm/apic.h>
+ #include <asm/tlb.h>
+diff --git a/arch/x86/xen/mmu_pv.c b/arch/x86/xen/mmu_pv.c
+index 36c88b7c2caf..3e63b3819908 100644
+--- a/arch/x86/xen/mmu_pv.c
++++ b/arch/x86/xen/mmu_pv.c
+@@ -104,6 +104,7 @@ pte_t xen_make_pte_init(pteval_t pte);
+ #ifdef CONFIG_X86_VSYSCALL_EMULATION
+ /* l3 pud for userspace vsyscall mapping */
+ static pud_t level3_user_vsyscall[PTRS_PER_PUD] __page_aligned_bss;
++static pte_t level1_kernel_vsyscall[PTRS_PER_PTE] __page_aligned_bss;
+ #endif
+ 
+ /*
+@@ -1791,7 +1792,17 @@ void __init xen_setup_kernel_pagetable(pgd_t *pgd, unsigned long max_pfn)
+ 	/* L3_k[511] -> level2_fixmap_pgt */
+ 	convert_pfn_mfn(level3_kernel_pgt);
+ 
+-	/* L3_k[511][508-FIXMAP_PMD_NUM ... 507] -> level1_fixmap_pgt */
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++	/*
++	 * L3_k[511][507] -> level1_kernel_vsyscall
++	 * Xen needs a leaf table before update_va_mapping() can install a PTE.
++	 */
++	level2_fixmap_pgt[pmd_index(VSYSCALL_ADDR)] =
++		native_make_pmd(__pa_symbol(level1_kernel_vsyscall) |
++				_PAGE_TABLE_NOENC);
++#endif
++
++	/* L3_k[511][507 - FIXMAP_PMD_NUM ... 506] -> level1_fixmap_pgt */
+ 	convert_pfn_mfn(level2_fixmap_pgt);
+ 
+ 	/* We get [511][511] and have Xen's version of level2_kernel_pgt */
+@@ -1840,6 +1851,9 @@ void __init xen_setup_kernel_pagetable(pgd_t *pgd, unsigned long max_pfn)
+ 		set_page_prot(level1_fixmap_pgt + i * PTRS_PER_PTE,
+ 			      PAGE_KERNEL_RO);
+ 	}
++#ifdef CONFIG_X86_VSYSCALL_EMULATION
++	set_page_prot(level1_kernel_vsyscall, PAGE_KERNEL_RO);
++#endif
+ 
+ 	/* Pin down new L4 */
+ 	pin_pagetable_pfn(MMUEXT_PIN_L4_TABLE,

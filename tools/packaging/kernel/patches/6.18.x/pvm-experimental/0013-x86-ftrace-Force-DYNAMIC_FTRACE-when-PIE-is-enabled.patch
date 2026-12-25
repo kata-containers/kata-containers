@@ -1,0 +1,39 @@
+From 3b64a97768be9ac10729c3356f158e34414cdfc8 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 16 May 2023 17:34:27 +0800
+Subject: [PATCH 13/58] x86/ftrace: Force DYNAMIC_FTRACE when PIE is enabled
+
+To avoid adding more updates to !DYNAMIC_FTRACE, force DYNAMIC_FTRACE
+when PIE is enabled.
+
+Suggested-by: Steven Rostedt <rostedt@goodmis.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/Kconfig | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 8623c4a5ce7b..905f44fe2dc2 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -40,15 +40,17 @@ config X86_64
+ 
+ config FORCE_DYNAMIC_FTRACE
+ 	def_bool y
+-	depends on X86_32
++	depends on X86_32 || X86_PIE
+ 	depends on FUNCTION_TRACER
+ 	select DYNAMIC_FTRACE
+ 	help
+ 	  We keep the static function tracing (!DYNAMIC_FTRACE) around
+ 	  in order to test the non static function tracing in the
+ 	  generic code, as other architectures still use it. But we
+-	  only need to keep it around for x86_64. No need to keep it
+-	  for x86_32. For x86_32, force DYNAMIC_FTRACE.
++	  only need to keep it around for x86_64 when PIE is disabled.
++	  No need to keep it for x86_32. For x86_32, force DYNAMIC_FTRACE.
++	  To avoid adding more updates to !DYNAMIC_FTRACE code, force
++	  DYNAMIC_FTRACE when PIE is enabled.
+ #
+ # Arch settings
+ #

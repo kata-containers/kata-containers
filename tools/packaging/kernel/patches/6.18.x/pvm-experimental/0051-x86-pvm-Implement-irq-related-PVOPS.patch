@@ -1,0 +1,94 @@
+From 52c857406322622f530c9386221d2e1f2a13a10b Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 19 Jan 2024 17:24:38 +0800
+Subject: [PATCH 51/58] x86/pvm: Implement irq related PVOPS
+
+The save_fl(), irq_enable(), and irq_disable() functions are in the hot
+path, so the hypervisor shares the X86_EFLAG_IF status in the PVCS
+structure for the guest kernel. This allows it to be read and modified
+directly without a VM exit if there is no IRQ window request.
+Additionally, the irq_halt() function remains the same, and a hypercall
+is used in its PVOPS to enhance performance.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/entry_64_pvm.S   | 21 +++++++++++++++++++++
+ arch/x86/include/asm/pvm_para.h |  3 +++
+ arch/x86/kernel/pvm.c           | 10 ++++++++++
+ 3 files changed, 34 insertions(+)
+
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+index 838fb6a5d2ed..3bec818acd20 100644
+--- a/arch/x86/entry/entry_64_pvm.S
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -125,6 +125,27 @@ SYM_FUNC_START(pvm_hypercall)
+ SYM_FUNC_END(pvm_hypercall)
+ EXPORT_SYMBOL_GPL(pvm_hypercall)
+ 
++SYM_FUNC_START(pvm_save_fl)
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags), %rax
++	RET
++SYM_FUNC_END(pvm_save_fl)
++
++SYM_FUNC_START(pvm_irq_disable)
++	btrq	$X86_EFLAGS_IF_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	RET
++SYM_FUNC_END(pvm_irq_disable)
++
++SYM_FUNC_START(pvm_irq_enable)
++	/* set X86_EFLAGS_IF */
++	orq	$X86_EFLAGS_IF, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	btq	$PVM_EVENT_FLAGS_IP_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	jc	.L_maybe_interrupt_pending
++	RET
++.L_maybe_interrupt_pending:
++	/* handle pending IRQ */
++	movq	$PVM_HC_IRQ_WIN, %rax
++	jmp	pvm_hypercall
++SYM_FUNC_END(pvm_irq_enable)
+ .popsection
+ 
+ /*
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index 10f1c9419cfe..3341a8291450 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -93,6 +93,9 @@ void pvm_hypercall(void);
+ void pvm_retu_rip(void);
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode);
+ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode);
++void pvm_save_fl(void);
++void pvm_irq_disable(void);
++void pvm_irq_enable(void);
+ #endif /* !__ASSEMBLER__ */
+ 
+ #endif /* _ASM_X86_PVM_PARA_H */
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 3268aa6d8a1f..d909f060e154 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -154,6 +154,11 @@ static void pvm_load_tls(struct thread_struct *t, unsigned int cpu)
+ 	}
+ }
+ 
++static noinstr void pvm_safe_halt(void)
++{
++	pvm_hypercall0(PVM_HC_IRQ_HALT);
++}
++
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ {
+ 	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
+@@ -391,6 +396,11 @@ void __init pvm_early_setup(void)
+ 	pv_ops.cpu.write_msr_safe = pvm_write_msr_safe;
+ 	pv_ops.cpu.load_tls = pvm_load_tls;
+ 
++	pv_ops.irq.save_fl = __PV_IS_CALLEE_SAVE(pvm_save_fl);
++	pv_ops.irq.irq_disable = __PV_IS_CALLEE_SAVE(pvm_irq_disable);
++	pv_ops.irq.irq_enable = __PV_IS_CALLEE_SAVE(pvm_irq_enable);
++	pv_ops.irq.safe_halt = pvm_safe_halt;
++
+ 	wrmsrl(MSR_PVM_VCPU_STRUCT, __pa(this_cpu_ptr(&pvm_vcpu_struct)));
+ 	wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_early_kernel_event_entry - 512);
+ }

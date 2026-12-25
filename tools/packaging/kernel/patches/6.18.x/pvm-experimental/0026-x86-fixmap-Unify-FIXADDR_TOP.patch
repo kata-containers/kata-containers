@@ -1,0 +1,133 @@
+From f9b0c7b4c89552554ee0eb1bf2eb5f078fd83e8d Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 6 Aug 2021 18:44:26 +0800
+Subject: [PATCH 26/58] x86/fixmap: Unify FIXADDR_TOP
+
+Since FIXADDR_TOP is unrelated to the vsyscall page now, it can be
+declared as a variable for x86_64, thereby unifying it for x86.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/include/asm/fixmap.h | 13 -------------
+ arch/x86/kernel/head64.c      |  1 -
+ arch/x86/mm/dump_pagetables.c |  3 ++-
+ arch/x86/mm/ioremap.c         |  5 ++---
+ arch/x86/mm/pgtable.c         | 13 +++++++++++++
+ arch/x86/mm/pgtable_32.c      |  3 ---
+ 6 files changed, 17 insertions(+), 21 deletions(-)
+
+diff --git a/arch/x86/include/asm/fixmap.h b/arch/x86/include/asm/fixmap.h
+index 1c3edeaed655..1327cbc2138a 100644
+--- a/arch/x86/include/asm/fixmap.h
++++ b/arch/x86/include/asm/fixmap.h
+@@ -40,21 +40,8 @@
+ #include <linux/threads.h>
+ #endif
+ 
+-/*
+- * We can't declare FIXADDR_TOP as variable for x86_64 because vsyscall
+- * uses fixmaps that relies on FIXADDR_TOP for proper address calculation.
+- * Because of this, FIXADDR_TOP x86 integration was left as later work.
+- */
+-#ifdef CONFIG_X86_32
+-/*
+- * Leave one empty page between vmalloc'ed areas and
+- * the start of the fixmap.
+- */
+ extern unsigned long __FIXADDR_TOP;
+ #define FIXADDR_TOP	((unsigned long)__FIXADDR_TOP)
+-#else
+-#define FIXADDR_TOP	(0xffffffffff600000UL - PAGE_SIZE)
+-#endif
+ 
+ /*
+  * Here we define all the compile-time 'special' virtual
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index d4502b308316..29cd2a1e8c29 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -237,7 +237,6 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 	BUILD_BUG_ON(!(MODULES_VADDR > __START_KERNEL));
+ 	MAYBE_BUILD_BUG_ON(!(((MODULES_END - 1) & PGDIR_MASK) ==
+ 				(__START_KERNEL & PGDIR_MASK)));
+-	BUILD_BUG_ON(__fix_to_virt(__end_of_fixed_addresses) <= MODULES_END);
+ 
+ 	cr4_init_shadow();
+ 
+diff --git a/arch/x86/mm/dump_pagetables.c b/arch/x86/mm/dump_pagetables.c
+index a4700ef6eb64..358da741ea48 100644
+--- a/arch/x86/mm/dump_pagetables.c
++++ b/arch/x86/mm/dump_pagetables.c
+@@ -104,7 +104,7 @@ static struct addr_marker address_markers[] = {
+ 	[HIGH_KERNEL_NR]	= { __START_KERNEL_map,	"High Kernel Mapping" },
+ 	[MODULES_VADDR_NR]	= { MODULES_VADDR,	"Modules" },
+ 	[MODULES_END_NR]	= { MODULES_END,	"End Modules" },
+-	[FIXADDR_START_NR]	= { FIXADDR_START,	"Fixmap Area" },
++	[FIXADDR_START_NR]	= { 0UL,		"Fixmap Area" },
+ 	[END_OF_SPACE_NR]	= { -1,			NULL }
+ };
+ 
+@@ -528,6 +528,7 @@ static int __init pt_dump_init(void)
+ 	address_markers[KASAN_SHADOW_START_NR].start_address = KASAN_SHADOW_START;
+ 	address_markers[KASAN_SHADOW_END_NR].start_address = KASAN_SHADOW_END;
+ #endif
++	address_markers[FIXADDR_START_NR].start_address = FIXADDR_START;
+ #endif
+ #ifdef CONFIG_X86_32
+ 	address_markers[VMALLOC_START_NR].start_address = VMALLOC_START;
+diff --git a/arch/x86/mm/ioremap.c b/arch/x86/mm/ioremap.c
+index 12c8180ca1ba..8b88777b1796 100644
+--- a/arch/x86/mm/ioremap.c
++++ b/arch/x86/mm/ioremap.c
+@@ -850,10 +850,9 @@ void __init early_ioremap_init(void)
+ 	pmd_t *pmd;
+ 
+ #ifdef CONFIG_X86_64
+-	BUILD_BUG_ON((fix_to_virt(0) + PAGE_SIZE) & ((1 << PMD_SHIFT) - 1));
+-#else
+-	WARN_ON((fix_to_virt(0) + PAGE_SIZE) & ((1 << PMD_SHIFT) - 1));
++	BUG_ON(__fix_to_virt(__end_of_fixed_addresses) <= MODULES_END);
+ #endif
++	WARN_ON((fix_to_virt(0) + PAGE_SIZE) & ((1 << PMD_SHIFT) - 1));
+ 
+ 	early_ioremap_setup();
+ 
+diff --git a/arch/x86/mm/pgtable.c b/arch/x86/mm/pgtable.c
+index 612df76ec540..dce02b69835b 100644
+--- a/arch/x86/mm/pgtable.c
++++ b/arch/x86/mm/pgtable.c
+@@ -542,6 +542,19 @@ pud_t pudp_invalidate(struct vm_area_struct *vma, unsigned long address,
+ }
+ #endif
+ 
++#ifdef CONFIG_X86_32
++/*
++ * Leave one empty page between vmalloc'ed areas and
++ * the start of the fixmap.
++ */
++#define __FIXADDR_TOP_BASE	0xfffff000
++#else
++#define __FIXADDR_TOP_BASE	(0xffffffffff600000UL - PAGE_SIZE)
++#endif
++
++unsigned long __FIXADDR_TOP __ro_after_init = __FIXADDR_TOP_BASE;
++EXPORT_SYMBOL(__FIXADDR_TOP);
++
+ /**
+  * reserve_top_address - Reserve a hole in the top of the kernel address space
+  * @reserve: Size of hole to reserve
+diff --git a/arch/x86/mm/pgtable_32.c b/arch/x86/mm/pgtable_32.c
+index c234634e26ba..2b9a00976fee 100644
+--- a/arch/x86/mm/pgtable_32.c
++++ b/arch/x86/mm/pgtable_32.c
+@@ -65,9 +65,6 @@ void set_pte_vaddr(unsigned long vaddr, pte_t pteval)
+ 	flush_tlb_one_kernel(vaddr);
+ }
+ 
+-unsigned long __FIXADDR_TOP = 0xfffff000;
+-EXPORT_SYMBOL(__FIXADDR_TOP);
+-
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+  * bytes. This can be used to increase (or decrease) the

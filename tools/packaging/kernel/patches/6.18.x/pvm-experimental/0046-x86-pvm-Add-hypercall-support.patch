@@ -1,0 +1,119 @@
+From 349effbb18ec9eae3ad1e921ee82c19a817299d6 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 19 Jan 2024 16:21:09 +0800
+Subject: [PATCH 46/58] x86/pvm: Add hypercall support
+
+For the PVM guest, it will use the syscall instruction as the hypercall
+instruction and follow the KVM hypercall call convention.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/entry_64_pvm.S   | 18 +++++++++++++
+ arch/x86/include/asm/pvm_para.h |  1 +
+ arch/x86/kernel/pvm.c           | 46 +++++++++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+)
+
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+index deffe57e58dc..838fb6a5d2ed 100644
+--- a/arch/x86/entry/entry_64_pvm.S
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/export.h>
+ #include <linux/linkage.h>
+ #include <asm/segment.h>
+ #include <asm/asm-offsets.h>
+@@ -109,6 +110,23 @@ SYM_CODE_START(entry_SYSCALL_64_pvm)
+ 	jmp	entry_SYSCALL_64_after_hwframe
+ SYM_CODE_END(entry_SYSCALL_64_pvm)
+ 
++.pushsection .noinstr.text, "ax"
++SYM_FUNC_START(pvm_hypercall)
++	push	%r11
++	push	%r10
++	movq	%rcx, %r10
++	UNWIND_HINT_SAVE
++	syscall
++	UNWIND_HINT_RESTORE
++	movq	%r10, %rcx
++	popq	%r10
++	popq	%r11
++	RET
++SYM_FUNC_END(pvm_hypercall)
++EXPORT_SYMBOL_GPL(pvm_hypercall)
++
++.popsection
++
+ /*
+  * The new RIP value that PVM event delivery establishes is
+  * MSR_PVM_EVENT_ENTRY for vector events that occur in user mode.
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index e99adad028b5..d765a96ea37e 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -79,6 +79,7 @@ static inline bool pvm_kernel_layout_relocate(void)
+ 
+ void entry_SYSCALL_64_pvm(void);
+ void pvm_user_event_entry(void);
++void pvm_hypercall(void);
+ void pvm_retu_rip(void);
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode);
+ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode);
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index f72925bb45eb..58c326325da5 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -27,6 +27,52 @@ unsigned long pvm_range_end __initdata;
+ 
+ static bool early_traps_setup __initdata;
+ 
++static __always_inline long pvm_hypercall0(unsigned int nr)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr)
++		     : "memory");
++	return ret;
++}
++
++static __always_inline long pvm_hypercall1(unsigned int nr, unsigned long p1)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr), "b"(p1)
++		     : "memory");
++	return ret;
++}
++
++static __always_inline long pvm_hypercall2(unsigned int nr, unsigned long p1,
++					   unsigned long p2)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr), "b"(p1), "c"(p2)
++		     : "memory");
++	return ret;
++}
++
++static __always_inline long pvm_hypercall3(unsigned int nr, unsigned long p1,
++					   unsigned long p2, unsigned long p3)
++{
++	long ret;
++
++	asm volatile("call pvm_hypercall"
++		     : "=a"(ret)
++		     : "a"(nr), "b"(p1), "c"(p2), "d"(p3)
++		     : "memory");
++	return ret;
++}
++
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ {
+ 	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))

@@ -1,0 +1,116 @@
+From 466b04a1a6f8c2be40994bb52e034bf613c3459e Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 5 Aug 2025 14:39:04 +0800
+Subject: [PATCH 39/58] x86/pvm: Relocate kernel image early in PVH entry
+
+For a PIE kernel, it runs in a high virtual address in the PVH
+entry, so it needs to relocate the kernel image early in the PVH entry
+for the PVM guest.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/platform/pvh/enlighten.c | 43 +++++++++++++++++++++++++++++++
+ arch/x86/platform/pvh/head.S      | 12 +++++++++
+ 2 files changed, 55 insertions(+)
+
+diff --git a/arch/x86/platform/pvh/enlighten.c b/arch/x86/platform/pvh/enlighten.c
+index 2263885d16ba..dbe70f0dc213 100644
+--- a/arch/x86/platform/pvh/enlighten.c
++++ b/arch/x86/platform/pvh/enlighten.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/acpi.h>
++#include <linux/pgtable.h>
+ 
+ #include <xen/hvc-console.h>
+ 
+@@ -8,6 +9,7 @@
+ #include <asm/hypervisor.h>
+ #include <asm/e820/api.h>
+ #include <asm/x86_init.h>
++#include <asm/setup.h>
+ 
+ #include <asm/xen/interface.h>
+ 
+@@ -114,6 +116,47 @@ static void __init hypervisor_specific_init(bool xen_guest)
+ 		xen_pvh_init(&pvh_bootparams);
+ }
+ 
++#ifdef CONFIG_PVM_GUEST
++extern pgd_t pvm_ident_pgt[2][512];
++extern pgd_t pvh_init_top_pgt[512];
++extern pud_t pvh_level3_ident_pgt[512];
++extern pud_t pvh_level3_kernel_pgt[512];
++extern pmd_t pvh_level2_ident_pgt[512];
++extern pmd_t pvh_level2_kernel_pgt[512];
++
++extern void __init pvm_update_pgtable(void);
++
++void __init pvm_update_pgtable(void)
++{
++	unsigned long base;
++
++	if (!pvm_detect())
++		return;
++
++	/*
++	 * There are some relocations in 'pvh_init_top_pgt' pagetable,
++	 * so switch to a temporary identity mapping pagetable to skip modifying
++	 * the current pagetable.
++	 */
++	pvm_ident_pgt[0][0].pgd = (unsigned long)pvm_ident_pgt[1] + _KERNPG_TABLE_NOENC;
++	pvm_ident_pgt[1][0].pgd = (unsigned long)pvh_level2_ident_pgt + _KERNPG_TABLE_NOENC;
++	native_write_cr3((unsigned long)pvm_ident_pgt);
++
++	pvm_relocate_kernel(&pvh_bootparams);
++	startup_64_apply_relocations(&pvh_bootparams);
++	base = (unsigned long)xen_prepare_pvh + pvh_bootparams.kaslr_va_shift + __START_KERNEL_map;
++
++	pvh_init_top_pgt[0].pgd = (unsigned long)pvh_level3_ident_pgt + _KERNPG_TABLE_NOENC;
++	pvh_init_top_pgt[pgd_index(page_offset_base)] = pvh_init_top_pgt[0];
++	pvh_init_top_pgt[pgd_index(base)].pgd = (unsigned long)pvh_level3_kernel_pgt + _KERNPG_TABLE_NOENC;
++	pvh_level3_ident_pgt[0].pud = (unsigned long)pvh_level2_ident_pgt + _KERNPG_TABLE_NOENC;
++	pvh_level3_kernel_pgt[pud_index(base)].pud = (unsigned long)pvh_level2_kernel_pgt + _KERNPG_TABLE_NOENC;
++
++	kernel_map_base = base & PUD_MASK;
++	pvh_bootparams.kaslr_va_shift = 0;
++	native_write_cr3((unsigned long)pvh_init_top_pgt);
++}
++#endif
+ /*
+  * This routine (and those that it might call) should not use
+  * anything that lives in .bss since that segment will be cleared later.
+diff --git a/arch/x86/platform/pvh/head.S b/arch/x86/platform/pvh/head.S
+index 53ee2d53fcf8..1c16bc821760 100644
+--- a/arch/x86/platform/pvh/head.S
++++ b/arch/x86/platform/pvh/head.S
+@@ -184,10 +184,17 @@ SYM_CODE_START(pvh_start_xen)
+ 	xorl %edx, %edx
+ 	wrmsr
+ 
++#ifdef CONFIG_PVM_GUEST
++	call pvm_update_pgtable
++#endif
+ 	/* Call xen_prepare_pvh() via the kernel virtual mapping */
+ 	leaq xen_prepare_pvh(%rip), %rax
+ 	subq phys_base(%rip), %rax
++#ifdef CONFIG_PVM_GUEST
++	addq kernel_map_base(%rip), %rax
++#else
+ 	addq $__START_KERNEL_map, %rax
++#endif
+ 	ANNOTATE_RETPOLINE_SAFE
+ 	call *%rax
+ 
+@@ -303,6 +310,11 @@ SYM_DATA_START_PAGE_ALIGNED(pvh_level2_kernel_pgt)
+ 	PMDS(0, __PAGE_KERNEL_LARGE_EXEC, KERNEL_IMAGE_SIZE / PMD_SIZE)
+ SYM_DATA_END(pvh_level2_kernel_pgt)
+ 
++#ifdef CONFIG_PVM_GUEST
++SYM_DATA_START_PAGE_ALIGNED(pvm_ident_pgt)
++	.fill 1024,8,0
++SYM_DATA_END(pvm_ident_pgt)
++#endif
+ 	ELFNOTE(Xen, XEN_ELFNOTE_PHYS32_RELOC,
+ 		     .long CONFIG_PHYSICAL_ALIGN;
+ 		     .long LOAD_PHYSICAL_ADDR;

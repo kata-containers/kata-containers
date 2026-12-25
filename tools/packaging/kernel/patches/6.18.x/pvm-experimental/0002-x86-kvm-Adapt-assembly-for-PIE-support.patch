@@ -1,0 +1,37 @@
+From 02ebc7bf6a77802604ec1c6eeec6e533cc049bcf Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 15 Jul 2025 17:34:57 +0800
+Subject: [PATCH 02/58] x86/kvm: Adapt assembly for PIE support
+
+Change the assembly code to use only relative references of symbols
+for the kernel to be PIE compatible.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/kvm.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/x86/kernel/kvm.c b/arch/x86/kernel/kvm.c
+index 38c7509e16de..3bbddc4b2d8a 100644
+--- a/arch/x86/kernel/kvm.c
++++ b/arch/x86/kernel/kvm.c
+@@ -831,10 +831,19 @@ extern bool __raw_callee_save___kvm_vcpu_is_preempted(long);
+  * Hand-optimize version for x86-64 to avoid 8 64-bit register saving and
+  * restoring to/from the stack.
+  */
++#ifdef CONFIG_X86_PIE
++#define PV_VCPU_PREEMPTED_ASM						\
++ "leaq   __per_cpu_offset(%rip), %rax				\n\t"	\
++ "movq   (%rax,%rdi,8), %rax					\n\t"	\
++ "addq   steal_time@GOTPCREL(%rip), %rax			\n\t"	\
++ "cmpb   $0, " __stringify(KVM_STEAL_TIME_preempted) "(%rax)	\n\t"	\
++ "setne  %al\n\t"
++#else
+ #define PV_VCPU_PREEMPTED_ASM						     \
+  "movq   __per_cpu_offset(,%rdi,8), %rax\n\t"				     \
+  "cmpb   $0, " __stringify(KVM_STEAL_TIME_preempted) "+steal_time(%rax)\n\t" \
+  "setne  %al\n\t"
++#endif
+ 
+ DEFINE_ASM_FUNC(__raw_callee_save___kvm_vcpu_is_preempted,
+ 		PV_VCPU_PREEMPTED_ASM, .text);

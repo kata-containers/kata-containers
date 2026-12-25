@@ -1,0 +1,146 @@
+From 87c8a3412fbfb163d72cf17a8a6ef3977873327f Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 19 Jan 2024 14:49:22 +0800
+Subject: [PATCH 47/58] x86/pvm: Enable per-CPU event delivery
+
+Program the PVCS address, event entry, and user return target during
+CPU setup. Use the PVM syscall entry for guest userspace.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/entry_64.S       |  9 +++++++--
+ arch/x86/include/asm/pvm_para.h |  5 +++++
+ arch/x86/kernel/cpu/common.c    | 12 ++++++++++++
+ arch/x86/kernel/pvm.c           | 22 ++++++++++++++++++++++
+ 4 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index 9d18cadd2555..aef3b8ba68a0 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -125,10 +125,12 @@ SYM_INNER_LABEL(entry_SYSCALL_64_after_hwframe, SYM_L_GLOBAL)
+ 	 * a completely clean 64-bit userspace context.  If we're not,
+ 	 * go to the slow exit path.
+ 	 * In the Xen PV case we must use iret anyway.
++	 * In the PVM guest case we must use eretu synthetic instruction.
+ 	 */
+ 
+-	ALTERNATIVE "testb %al, %al; jz swapgs_restore_regs_and_return_to_usermode", \
+-		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_XENPV
++	ALTERNATIVE_2 "testb %al, %al; jz swapgs_restore_regs_and_return_to_usermode", \
++		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_XENPV, \
++		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_KVM_PVM_GUEST
+ 
+ 	/*
+ 	 * We win! This label is here just for ease of understanding
+@@ -562,6 +564,9 @@ SYM_INNER_LABEL(swapgs_restore_regs_and_return_to_usermode, SYM_L_GLOBAL)
+ #ifdef CONFIG_XEN_PV
+ 	ALTERNATIVE "", "jmp xenpv_restore_regs_and_return_to_usermode", X86_FEATURE_XENPV
+ #endif
++#ifdef CONFIG_PVM_GUEST
++	ALTERNATIVE "", "jmp pvm_restore_regs_and_return_to_usermode", X86_FEATURE_KVM_PVM_GUEST
++#endif
+ #ifdef CONFIG_MITIGATION_PAGE_TABLE_ISOLATION
+ 	ALTERNATIVE "", "jmp .Lpti_restore_regs_and_return_to_usermode", X86_FEATURE_PTI
+ #endif
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index d765a96ea37e..1c9db0f13a85 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -15,6 +15,7 @@
+ 
+ void pvm_relocate_kernel(struct boot_params *bp);
+ void __init pvm_setup_early_traps(void);
++void pvm_setup_event_handling(void);
+ bool __init pvm_kernel_layout_relocate(void);
+ 
+ static inline void pvm_cpuid(unsigned int *eax, unsigned int *ebx,
+@@ -71,6 +72,10 @@ static inline void pvm_setup_early_traps(void)
+ {
+ }
+ 
++static inline void pvm_setup_event_handling(void)
++{
++}
++
+ static inline bool pvm_kernel_layout_relocate(void)
+ {
+ 	return false;
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+index 3ffeadad0244..5ada60845736 100644
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -72,6 +72,7 @@
+ #include <asm/tdx.h>
+ #include <asm/posted_intr.h>
+ #include <asm/runtime-const.h>
++#include <asm/pvm_para.h>
+ 
+ #include "cpu.h"
+ 
+@@ -2230,7 +2231,14 @@ static void wrmsrq_cstar(unsigned long val)
+ 
+ static inline void idt_syscall_init(void)
+ {
++#ifdef CONFIG_PVM_GUEST
++	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST))
++		wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64_pvm);
++	else
++		wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64);
++#else
+ 	wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64);
++#endif
+ 
+ 	if (ia32_enabled()) {
+ 		wrmsrq_cstar((unsigned long)entry_SYSCALL_compat);
+@@ -2410,6 +2418,8 @@ void cpu_init_exception_handling(bool boot_cpu)
+ 	} else {
+ 		load_current_idt();
+ 	}
++
++	pvm_setup_event_handling();
+ }
+ 
+ void __init cpu_init_replace_early_idt(void)
+@@ -2418,6 +2428,8 @@ void __init cpu_init_replace_early_idt(void)
+ 		cpu_init_fred_exceptions();
+ 	else
+ 		idt_setup_early_pf();
++
++	pvm_setup_early_traps();
+ }
+ 
+ /*
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 58c326325da5..957336974687 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -290,6 +290,28 @@ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ 		common_interrupt(regs, vector);
+ }
+ 
++void pvm_setup_event_handling(void)
++{
++	if (boot_cpu_has(X86_FEATURE_KVM_PVM_GUEST)) {
++		u64 xpa = slow_virt_to_phys(this_cpu_ptr(&pvm_vcpu_struct));
++
++		wrmsrl(MSR_PVM_VCPU_STRUCT, xpa);
++		wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_user_event_entry);
++		wrmsrl(MSR_PVM_RETU_RIP, (unsigned long)(void *)pvm_retu_rip);
++
++		/*
++		 * PVM spec requires the hypervisor-maintained
++		 * MSR_KERNEL_GS_BASE to be the same as the kernel GSBASE for
++		 * event delivery for user mode. wrmsrl(MSR_KERNEL_GS_BASE)
++		 * accesses only the user GSBASE in the PVCS via
++		 * pvm_write_msr() without hypervisor involved, so use
++		 * PVM_HC_WRMSR instead.
++		 */
++		pvm_hypercall2(PVM_HC_WRMSR, MSR_KERNEL_GS_BASE,
++			       cpu_kernelmode_gs_base(smp_processor_id()));
++	}
++}
++
+ #define TB_SHIFT	40
+ #define PB_SHIFT	50
+ 
