@@ -114,6 +114,30 @@ agent control tool, rather than the Kata runtime.
 For further details, see the
 [agent control tool documentation](../tools/agent-ctl/README.md#run-the-tool-and-the-agent-in-the-same-environment).
 
+## Initdata files
+
+When built with the `init-data` feature, the agent saves the original
+`initdata.toml` in `/run/confidential-containers/initdata/` and writes each
+string in its `[data]` table to a file named after the key. This lets guest
+components read their own configuration from the same measured document.
+
+For example, the following entry creates
+`/run/confidential-containers/initdata/provider.toml`.
+
+```toml
+version = "0.1.0"
+algorithm = "sha384"
+
+[data]
+"provider.toml" = """
+endpoint = "https://kms.example.com"
+"""
+```
+
+Quote keys containing dots. Each key must be a single filename. The agent
+rejects paths and reserves `initdata.toml` for the original document.
+The agent also loads `policy.rego` as its policy when policy support is enabled.
+
 ## Agent options
 
 The kata agent has the ability to configure agent options in guest kernel command line at runtime. Currently, the following agent options can be configured:
