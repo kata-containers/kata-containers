@@ -333,6 +333,7 @@ impl QemuInner {
                     // Do not hold the lock across the 'await' point of the hotplug operation to avoid blocking.
                     let (
                         device_id,
+                        index,
                         path_on_host,
                         vmdk,
                         is_direct,
@@ -346,6 +347,7 @@ impl QemuInner {
                         let cfg = &device_locked.config;
                         (
                             device_id,
+                            cfg.index,
                             cfg.path_on_host.clone(),
                             cfg.source.clone(),
                             cfg.is_direct
@@ -363,7 +365,9 @@ impl QemuInner {
                         continue;
                     }
                     match driver_option.as_str() {
-                        KATA_NVDIMM_DEV_TYPE => cmdline.add_nvdimm(&path_on_host, is_readonly)?,
+                        KATA_NVDIMM_DEV_TYPE => {
+                            cmdline.add_nvdimm(index, &path_on_host, is_readonly)?
+                        }
                         KATA_CCW_DEV_TYPE | KATA_BLK_DEV_TYPE | KATA_SCSI_DEV_TYPE => {
                             let serial = if serial_override.is_empty() {
                                 None
