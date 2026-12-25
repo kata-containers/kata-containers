@@ -69,7 +69,7 @@ impl StorageHandler for EphemeralHandler {
             Default::default()
         };
 
-        let mount = mount_storage(ctx.logger, &storage)?;
+        let mount_guard = mount_storage(ctx.logger, &storage)?;
         set_ownership(ctx.logger, &storage)?;
 
         // ephemeral_storage didn't support mount options except fsGroup.
@@ -87,7 +87,7 @@ impl StorageHandler for EphemeralHandler {
         }
 
         let device = new_device("".to_string())?;
-        *ctx.mount = Some(mount);
+        *ctx.mount_guard = Some(mount_guard);
         Ok(device)
     }
 }
