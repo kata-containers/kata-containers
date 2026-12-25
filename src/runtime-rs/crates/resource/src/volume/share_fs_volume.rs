@@ -438,13 +438,15 @@ impl ShareFsVolume {
         agent: Arc<dyn Agent>,
         volume_manager: Arc<VolumeManager>,
     ) -> Result<Self> {
-        // The file_name is in the format of "sandbox-{uuid}-{file_name}"
+        // The file_name is in the format of "sandbox-{uuid}-{file_name}".
+        // Use the mount destination basename, falling back to the source basename.
         let source_path = get_mount_path(m.source());
-        let file_name = Path::new(&source_path)
+        let file_name = m
+            .destination()
             .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap();
+            .or_else(|| Path::new(&source_path).file_name())
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("failed to derive share file name for mount {:?}", m))?;
         let file_name = generate_mount_path("sandbox", file_name);
 
         let mut volume = Self {
@@ -970,6 +972,8 @@ fn is_system_mount(src: &str) -> bool {
     false
 }
 
+const NAME_MAX: usize = 255;
+
 // Note, don't generate random name, attaching rafs depends on the predictable name.
 pub fn generate_mount_path(id: &str, file_name: &str) -> String {
     let mut nid = String::from(id);
@@ -981,7 +985,20 @@ pub fn generate_mount_path(id: &str, file_name: &str) -> String {
     let uid_vec: Vec<&str> = uid.splitn(2, '-').collect();
     uid = String::from(uid_vec[0]);
 
-    format!("{nid}-{uid}-{file_name}")
+    let prefix = format!("{nid}-{uid}-");
+    let max_suffix_len = NAME_MAX.saturating_sub(prefix.len());
+
+    let truncated_file_name = if file_name.len() > max_suffix_len {
+        let mut end = max_suffix_len;
+        while end > 0 && !file_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        &file_name[..end]
+    } else {
+        file_name
+    };
+
+    format!("{prefix}{truncated_file_name}")
 }
 
 /// This function is used to check whether a given volume is a watchable volume.
@@ -1014,9 +1031,22 @@ fn generate_copy_file_guest_path(cid: &str, mount_destination: &Path) -> Result<
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("get mount destination failed"))?;
 
+    let prefix = format!("{cid}-{hex_str}-");
+    let max_suffix_len = NAME_MAX.saturating_sub(prefix.len());
+
+    let truncated_dest_base = if dest_base.len() > max_suffix_len {
+        let mut end = max_suffix_len;
+        while end > 0 && !dest_base.is_char_boundary(end) {
+            end -= 1;
+        }
+        &dest_base[..end]
+    } else {
+        dest_base
+    };
+
     Ok(format!(
-        "{}{}-{}-{}",
-        DEFAULT_KATA_GUEST_SHARE_DIR, cid, hex_str, dest_base
+        "{}{}{}",
+        DEFAULT_KATA_GUEST_SHARE_DIR, prefix, truncated_dest_base
     ))
 }
 
@@ -1145,12 +1175,41 @@ mod test {
     }
 
     #[test]
+    fn test_generate_mount_path() {
+        // Normal filename
+        let path = generate_mount_path("sandbox", "resolv.conf");
+        assert!(path.starts_with("sandbox-"));
+        assert!(path.ends_with("-resolv.conf"));
+        assert!(path.len() <= NAME_MAX);
+
+        // Very long filename (e.g. 250 characters) should be truncated so total length <= NAME_MAX
+        let long_name = "a".repeat(250);
+        let path = generate_mount_path("sandbox", &long_name);
+        assert!(path.starts_with("sandbox-"));
+        assert!(path.len() <= NAME_MAX);
+
+        // Long ID should also be truncated to at most 10 chars
+        let long_id = "0123456789extra";
+        let path = generate_mount_path(long_id, &long_name);
+        assert!(path.starts_with("0123456789-"));
+        assert!(path.len() <= NAME_MAX);
+    }
+
+    #[test]
     fn test_generate_copy_file_guest_path() {
         let path =
             generate_copy_file_guest_path("sandbox-id", Path::new("/etc/resolv.conf")).unwrap();
 
         assert!(path.starts_with(&format!("{DEFAULT_KATA_GUEST_SHARE_DIR}sandbox-id-")));
         assert!(path.ends_with("-resolv.conf"));
+
+        // Very long destination basename should not cause the filename component to exceed NAME_MAX
+        let long_filename = format!("/tmp/{}", "b".repeat(250));
+        let path = generate_copy_file_guest_path("sandbox-id", Path::new(&long_filename)).unwrap();
+        let filename_component = path
+            .strip_prefix(DEFAULT_KATA_GUEST_SHARE_DIR)
+            .expect("should have guest share dir prefix");
+        assert!(filename_component.len() <= NAME_MAX);
     }
 
     #[derive(Default)]
