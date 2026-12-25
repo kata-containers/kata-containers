@@ -7,7 +7,9 @@ package virtcontainers
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
@@ -93,4 +95,68 @@ func TestSandboxRestore(t *testing.T) {
 	assert.Equal(sandbox.state.GuestMemoryBlockSizeMB, uint32(1024))
 	assert.Equal(len(sandbox.state.BlockIndexMap), 1)
 	assert.Equal(sandbox.state.BlockIndexMap[2], struct{}{})
+}
+
+func TestSandboxSaveConcurrentContainerMutation(t *testing.T) {
+	sconfig := SandboxConfig{
+		ID: "test-concurrent-save",
+		HypervisorConfig: HypervisorConfig{
+			DisableNestedVirtualization: true,
+			BlockDeviceReadOnlySlots:    1,
+		},
+	}
+
+	network, err := NewNetwork()
+	assert.NoError(t, err)
+
+	sandbox := Sandbox{
+		id: "test-concurrent-save",
+		containers: map[string]*Container{
+			"init": {id: "init"},
+		},
+		devManager: manager.NewDeviceManager(config.VirtioSCSI, false, "", 0, nil),
+		hypervisor: &mockHypervisor{},
+		network:    network,
+		ctx:        context.Background(),
+		config:     &sconfig,
+		state:      types.SandboxState{BlockIndexMap: make(map[int]struct{})},
+	}
+
+	sandbox.store, err = persist.GetDriver()
+	assert.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// Goroutine 1: Sandbox.Save() -> dumpState/dumpMounts iterates s.containers
+	// (same call path as wait() -> StopContainer -> Container.stop -> Save).
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_ = sandbox.Save()
+		}
+	}()
+
+	// Goroutine 2: concurrent addContainer / removeContainer mutates s.containers
+	// (same map writes as CreateContainer / DeleteContainer).
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			id := fmt.Sprintf("c-%d", i)
+			_ = sandbox.addContainer(&Container{id: id})
+			_ = sandbox.removeContainer(id)
+		}
+	}()
+
+	// Goroutine 3: lock-free readers (same paths as WaitProcess -> findContainer
+	// and shim_metrics -> GetAllContainers).
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_ = sandbox.GetAllContainers()
+			_, _ = sandbox.findContainer("init")
+		}
+	}()
+
+	wg.Wait()
 }

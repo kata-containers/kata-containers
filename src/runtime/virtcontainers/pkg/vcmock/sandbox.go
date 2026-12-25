@@ -119,6 +119,9 @@ func (s *Sandbox) DeleteContainer(ctx context.Context, contID string) (vc.VCCont
 
 // StartContainer implements the VCSandbox function of the same name.
 func (s *Sandbox) StartContainer(ctx context.Context, contID string) (vc.VCContainer, error) {
+	if s.StartContainerFunc != nil {
+		return s.StartContainerFunc(contID)
+	}
 	return &Container{}, nil
 }
 
@@ -158,6 +161,9 @@ func (s *Sandbox) PauseContainer(ctx context.Context, contID string) error {
 
 // ResumeContainer implements the VCSandbox function of the same name.
 func (s *Sandbox) ResumeContainer(ctx context.Context, contID string) error {
+	if s.ResumeContainerFunc != nil {
+		return s.ResumeContainerFunc(contID)
+	}
 	return nil
 }
 
@@ -178,6 +184,9 @@ func (s *Sandbox) Monitor(ctx context.Context) (chan error, error) {
 
 // UpdateContainer implements the VCSandbox function of the same name.
 func (s *Sandbox) UpdateContainer(ctx context.Context, containerID string, resources specs.LinuxResources) error {
+	if s.UpdateContainerFunc != nil {
+		return s.UpdateContainerFunc(containerID, resources)
+	}
 	return nil
 }
 
@@ -199,6 +208,9 @@ func (s *Sandbox) SignalProcess(ctx context.Context, containerID, processID stri
 
 // WinsizeProcess implements the VCSandbox function of the same name.
 func (s *Sandbox) WinsizeProcess(ctx context.Context, containerID, processID string, height, width uint32) error {
+	if s.WinsizeProcessFunc != nil {
+		return s.WinsizeProcessFunc(containerID, processID, height, width)
+	}
 	return nil
 }
 
