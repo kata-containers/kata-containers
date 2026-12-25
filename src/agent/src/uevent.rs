@@ -10,13 +10,15 @@ use crate::AGENT_CONFIG;
 use slog::Logger;
 
 use anyhow::{anyhow, Result};
-use netlink_sys::{protocols, AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket};
+use netlink_sys::{protocols, AsyncSocket, AsyncSocketExt, Socket, SocketAddr, TokioSocket};
 use std::fmt::Debug;
+use std::io;
 use std::os::unix::io::FromRawFd;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::select;
 use tokio::sync::watch::Receiver;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::instrument;
 
 // Convenience function to obtain the scope logger.
@@ -119,6 +121,15 @@ pub async fn wait_for_uevent(
     let logprefix = format!("Waiting for {:?}", matcher);
 
     info!(sl(), "{}", logprefix);
+
+    // hotplug_timeout covers the whole lookup, the catching up included.
+    let hotplug_timeout = AGENT_CONFIG.hotplug_timeout;
+    let deadline = tokio::time::Instant::now() + hotplug_timeout;
+
+    // uevent_map is only as current as the listener task. Let the listener
+    // catch up first, so that a device which is already gone cannot match.
+    sync_uevents(sandbox, deadline).await?;
+
     let mut sb = sandbox.lock().await;
     for uev in sb.uevent_map.values() {
         if matcher.is_match(uev) {
@@ -148,9 +159,7 @@ pub async fn wait_for_uevent(
 
     info!(sl(), "{}: waiting on channel", logprefix);
 
-    let hotplug_timeout = AGENT_CONFIG.hotplug_timeout;
-
-    let uev = match tokio::time::timeout(hotplug_timeout, &mut rx).await {
+    let uev = match tokio::time::timeout_at(deadline, &mut rx).await {
         Ok(v) => v?,
         Err(_) => {
             let mut sb = sandbox.lock().await;
@@ -199,43 +208,140 @@ pub async fn watch_uevents(
 
     socket.socket_mut().bind(&SocketAddr::new(0, 1))?;
 
+    let (sync_tx, mut sync_rx) = mpsc::unbounded_channel();
+    sandbox.lock().await.uevent_sync_tx = Some(sync_tx);
+
     loop {
         select! {
             _ = shutdown.changed() => {
                 info!(logger, "got shutdown request");
                 break;
             }
+            Some(done) = sync_rx.recv() => {
+                // Dropping `done` instead tells the waiter that the map is not current.
+                if drain_uevents(&logger, &sandbox, socket.socket_ref(), &shutdown, false).await {
+                    let _ = done.send(());
+                }
+            }
             result = socket.recv_from_full() => {
                 match result {
                     Err(e) => {
-                        error!(logger, "failed to receive uevent"; "error" => format!("{}", e))
-                    }
-                    Ok((buf, addr)) => {
-                        if addr.port_number() != 0 {
-                            // not our netlink message
-                            let err_msg = format!("{:?}", nix::Error::EBADMSG);
-                            error!(logger, "receive uevent message failed"; "error" => err_msg);
-                            continue;
-                        }
-
-                        let text = String::from_utf8(buf);
-                        match text {
-                            Err(e) => {
-                                error!(logger, "failed to convert bytes to text"; "error" => format!("{}", e))
-                            }
-                            Ok(text) => {
-                                let event = Uevent::new(&text);
-                                info!(logger, "got uevent message"; "event" => format!("{:?}", event));
-                                event.process(&logger, &sandbox).await;
-                            }
+                        error!(logger, "failed to receive uevent"; "error" => format!("{}", e));
+                        if is_overflow(&e) {
+                            drain_uevents(&logger, &sandbox, socket.socket_ref(), &shutdown, true).await;
                         }
                     }
+                    Ok((buf, addr)) => handle_message(&logger, &sandbox, buf, addr).await,
                 }
             }
         }
     }
 
     Ok(())
+}
+
+async fn handle_message(
+    logger: &Logger,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    buf: Vec<u8>,
+    addr: SocketAddr,
+) {
+    if addr.port_number() != 0 {
+        // not our netlink message
+        let err_msg = format!("{:?}", nix::Error::EBADMSG);
+        error!(logger, "receive uevent message failed"; "error" => err_msg);
+        return;
+    }
+
+    match String::from_utf8(buf) {
+        Err(e) => {
+            error!(logger, "failed to convert bytes to text"; "error" => format!("{}", e))
+        }
+        Ok(text) => {
+            let event = Uevent::new(&text);
+            info!(logger, "got uevent message"; "event" => format!("{:?}", event));
+            event.process(logger, sandbox).await;
+        }
+    }
+}
+
+/// The kernel reports ENOBUFS once after it had to drop uevents because the
+/// socket buffer was full.
+fn is_overflow(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+/// Applies the uevents that are already queued on the socket, without waiting
+/// for the listener task to be woken up for them. Returns whether the socket
+/// was read until it was empty.
+///
+/// After an overflow a "remove" may be missing, and its entry would never
+/// leave uevent_map. The uevents queued before the overflow are still read
+/// after the error, so the stale entries are only removed once the socket is
+/// empty.
+async fn drain_uevents(
+    logger: &Logger,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    socket: &Socket,
+    shutdown: &Receiver<bool>,
+    mut overflowed: bool,
+) -> bool {
+    let drained = loop {
+        if shutdown.has_changed().unwrap_or(true) {
+            break false;
+        }
+
+        match socket.recv_from_full() {
+            Ok((buf, addr)) => handle_message(logger, sandbox, buf, addr).await,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break true,
+            Err(e) => {
+                error!(logger, "failed to receive uevent"; "error" => format!("{}", e));
+                if !is_overflow(&e) {
+                    break false;
+                }
+                overflowed = true;
+            }
+        }
+    };
+
+    if overflowed {
+        prune_uevent_map(logger, sandbox).await;
+    }
+    drained
+}
+
+/// Asks the uevent listener to apply every uevent the kernel has already sent,
+/// and waits until it has done so.
+async fn sync_uevents(sandbox: &Arc<Mutex<Sandbox>>, deadline: tokio::time::Instant) -> Result<()> {
+    // Nothing fills uevent_map before the listener has started.
+    let listener = sandbox.lock().await.uevent_sync_tx.clone();
+    let Some(listener) = listener else {
+        return Ok(());
+    };
+
+    let (done_tx, done_rx) = oneshot::channel();
+    listener
+        .send(done_tx)
+        .map_err(|_| anyhow!("uevent listener has stopped"))?;
+
+    tokio::time::timeout_at(deadline, done_rx)
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Timeout after {:?} waiting for the uevent listener",
+                AGENT_CONFIG.hotplug_timeout
+            )
+        })?
+        .map_err(|_| anyhow!("uevent listener did not apply the pending uevents"))
+}
+
+/// Removes the uevents of devices that are no longer present in sysfs.
+async fn prune_uevent_map(logger: &Logger, sandbox: &Arc<Mutex<Sandbox>>) {
+    let mut sb = sandbox.lock().await;
+    let before = sb.uevent_map.len();
+    sb.uevent_map
+        .retain(|devpath, _| Path::new(&format!("{}{}", SYSFS_DIR, devpath)).exists());
+    warn!(logger, "uevents were lost"; "stale-uevents-removed" => before - sb.uevent_map.len());
 }
 
 // Used in the device module unit tests
@@ -454,5 +560,182 @@ mod tests {
 
         sandbox.lock().await.uevent_watchers.clear();
         assert!(wait.await.is_err());
+    }
+
+    fn add_uevent(devpath: &str) -> Uevent {
+        Uevent {
+            action: U_EVENT_ACTION_ADD.to_string(),
+            devpath: devpath.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_uevent_skips_removed_device() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        let old = add_uevent("/test/0:0:0:1/block/sda");
+        old.process(&logger, &sandbox).await;
+
+        // Stand in for the listener: the kernel has sent the removal of the
+        // old device, but the listener has not applied it yet.
+        let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        sandbox.lock().await.uevent_sync_tx = Some(sync_tx);
+        let removal = Uevent {
+            action: U_EVENT_ACTION_REMOVE.to_string(),
+            ..old.clone()
+        };
+        let (listener_logger, listener_sandbox) = (logger.clone(), sandbox.clone());
+        tokio::spawn(async move {
+            let done = sync_rx.recv().await.unwrap();
+            removal.process(&listener_logger, &listener_sandbox).await;
+            let _ = done.send(());
+        });
+
+        let mut wait = Box::pin(wait_for_uevent(&sandbox, AlwaysMatch()));
+        while sandbox.lock().await.uevent_watchers.is_empty() {
+            assert!(futures::poll!(wait.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+
+        let new = add_uevent("/test/0:0:0:1/block/sdb");
+        new.process(&logger, &sandbox).await;
+        assert_eq!(wait.await.unwrap(), new);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_uevent_listener_stopped() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        let (sync_tx, sync_rx) = mpsc::unbounded_channel();
+        drop(sync_rx);
+        sandbox.lock().await.uevent_sync_tx = Some(sync_tx);
+
+        // The map can no longer be brought up to date, so it must not be used.
+        add_uevent("/test/listener-stopped")
+            .process(&logger, &sandbox)
+            .await;
+        assert!(wait_for_uevent(&sandbox, AlwaysMatch()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_uevent_sync_not_acknowledged() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        sandbox.lock().await.uevent_sync_tx = Some(sync_tx);
+        tokio::spawn(async move { drop(sync_rx.recv().await) });
+
+        add_uevent("/test/not-acknowledged")
+            .process(&logger, &sandbox)
+            .await;
+        assert!(wait_for_uevent(&sandbox, AlwaysMatch()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_uevent_one_timeout() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let hotplug_timeout = AGENT_CONFIG.hotplug_timeout;
+
+        // The listener needs half of the timeout to catch up, and the device
+        // never appears.
+        let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        sandbox.lock().await.uevent_sync_tx = Some(sync_tx);
+        tokio::spawn(async move {
+            if let Some(done) = sync_rx.recv().await {
+                tokio::time::sleep(hotplug_timeout / 2).await;
+                let _ = done.send(());
+            }
+        });
+
+        let start = tokio::time::Instant::now();
+        assert!(wait_for_uevent(&sandbox, AlwaysMatch()).await.is_err());
+        assert!(start.elapsed() < hotplug_timeout * 5 / 4);
+    }
+
+    #[tokio::test]
+    async fn test_handle_message() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let message =
+            |devpath: &str| format!("add@{devpath}\0ACTION=add\0DEVPATH={devpath}\0").into_bytes();
+
+        // Only the kernel sends from port 0.
+        let forged = message("/test/forged");
+        handle_message(&logger, &sandbox, forged, SocketAddr::new(1, 0)).await;
+        assert!(sandbox.lock().await.uevent_map.is_empty());
+
+        let genuine = message("/test/genuine");
+        handle_message(&logger, &sandbox, genuine, SocketAddr::new(0, 1)).await;
+        let sb = sandbox.lock().await;
+        assert_eq!(sb.uevent_map.keys().collect::<Vec<_>>(), ["/test/genuine"]);
+    }
+
+    fn queued_socket() -> Socket {
+        let mut receiver = Socket::new(protocols::NETLINK_USERSOCK).unwrap();
+        let addr = receiver.bind_auto().unwrap();
+        receiver.set_non_blocking(true).unwrap();
+        let sender = Socket::new(protocols::NETLINK_USERSOCK).unwrap();
+        for _ in 0..3 {
+            sender.send_to(b"add@/test/queued", &addr, 0).unwrap();
+        }
+        receiver
+    }
+
+    #[tokio::test]
+    async fn test_drain_uevents_empties_socket() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let socket = queued_socket();
+
+        assert!(drain_uevents(&logger, &sandbox, &socket, &shutdown, false).await);
+        let err = socket.recv_from_full().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn test_drain_uevents_stops_on_shutdown() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let socket = queued_socket();
+
+        shutdown_tx.send(true).unwrap();
+        assert!(!drain_uevents(&logger, &sandbox, &socket, &shutdown, false).await);
+        assert!(socket.recv_from_full().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_drain_uevents_prunes_after_overflow() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let socket = queued_socket();
+
+        add_uevent("/devices/test-device-that-is-gone")
+            .process(&logger, &sandbox)
+            .await;
+        assert!(drain_uevents(&logger, &sandbox, &socket, &shutdown, true).await);
+        assert!(sandbox.lock().await.uevent_map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_prune_uevent_map() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        add_uevent("/devices").process(&logger, &sandbox).await;
+        add_uevent("/devices/test-device-that-is-gone")
+            .process(&logger, &sandbox)
+            .await;
+
+        prune_uevent_map(&logger, &sandbox).await;
+        let sb = sandbox.lock().await;
+        assert_eq!(sb.uevent_map.keys().collect::<Vec<_>>(), ["/devices"]);
     }
 }
