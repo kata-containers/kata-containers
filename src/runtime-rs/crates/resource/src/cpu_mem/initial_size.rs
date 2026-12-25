@@ -7,6 +7,7 @@
 use std::{collections::HashMap, convert::TryFrom};
 
 use anyhow::{ensure, Context, Result};
+use kata_types::config::hypervisor::{get_hypervisor_plugin, HYPERVISOR_NAME_REMOTE};
 use kata_types::{
     annotations::Annotation, config::TomlConfig, container::ContainerType,
     cpu::LinuxContainerCpuResources, k8s::container_type,
@@ -192,6 +193,22 @@ impl InitialSizeManager {
         hv.cpu_info.default_maxvcpus = hv.cpu_info.default_vcpus.ceil() as u32;
 
         validate_non_zero_sandbox_memory(hypervisor_name, hv.memory_info.default_memory)?;
+        // The remote hypervisor delegates VM creation and resource sizing to the
+        // cloud-api-adaptor/peer-pod provider. The local MAX_REMOTE_VCPUS (32) is
+        // not the provider's actual vCPU limit, so skip the local vCPU limit
+        // check for remote sandboxes.
+        if hypervisor_name.as_str() != HYPERVISOR_NAME_REMOTE {
+            let plugin = get_hypervisor_plugin(hypervisor_name).with_context(|| {
+                format!("failed to get config plugin for hypervisor {hypervisor_name}")
+            })?;
+            let max_vcpus = plugin.get_max_cpus();
+            ensure!(
+                hv.cpu_info.default_maxvcpus <= max_vcpus,
+                "{} hypervisor can not support {} vCPUs",
+                hypervisor_name,
+                hv.cpu_info.default_maxvcpus
+            );
+        }
         Ok(())
     }
 
@@ -445,8 +462,9 @@ mod tests {
         default_maxmemory: u32,
         static_sandbox_resource_mgmt: bool,
     ) -> TomlConfig {
-        use kata_types::config::Hypervisor;
+        use kata_types::config::{Hypervisor, QemuConfig};
 
+        QemuConfig::new().register();
         let mut config = TomlConfig::default();
         config
             .hypervisor
@@ -479,6 +497,69 @@ mod tests {
         let hv = config.hypervisor.get("qemu").unwrap();
         assert_eq!(hv.cpu_info.default_vcpus, 1.7);
         assert_eq!(hv.memory_info.default_memory, 640);
+    }
+
+    #[test]
+    fn test_setup_config_static_rejects_vcpus_above_hypervisor_limit() {
+        use kata_types::config::DragonballConfig;
+
+        DragonballConfig::new().register();
+        let annotations = HashMap::from([
+            (
+                cri_containerd::SANDBOX_CPU_PERIOD_KEY.to_string(),
+                "100000".to_string(),
+            ),
+            (
+                cri_containerd::SANDBOX_CPU_QUOTA_KEY.to_string(),
+                "25500000".to_string(),
+            ),
+            (
+                cri_containerd::SANDBOX_MEM_KEY.to_string(),
+                (1024 * MIB).to_string(),
+            ),
+        ]);
+        let mut config = make_config(1.0, 0.0, 128, 256, 0, 4096, true);
+        let hypervisor = config.hypervisor.remove("qemu").unwrap();
+        config
+            .hypervisor
+            .insert("dragonball".to_owned(), hypervisor);
+        config.runtime.hypervisor_name = "dragonball".to_owned();
+        let mut mgr = InitialSizeManager::new_from(&annotations).unwrap();
+
+        let err = mgr.setup_config(&mut config).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("dragonball hypervisor can not support 255 vCPUs"),
+            "unexpected error: {}",
+            message
+        );
+    }
+
+    #[test]
+    fn test_setup_config_static_allows_remote_hypervisor() {
+        use kata_types::config::RemoteConfig;
+
+        RemoteConfig::new().register();
+        // 64 vCPUs exceeds the local MAX_REMOTE_VCPUS (32) and verifies that
+        // remote sandbox sizing is not limited by the local vCPU check.
+        let mut config = make_config(1.0, 0.0, 1, 256, 128, 4096, true);
+        let hypervisor = config.hypervisor.remove("qemu").unwrap();
+        config
+            .hypervisor
+            .insert(HYPERVISOR_NAME_REMOTE.to_owned(), hypervisor);
+        config.runtime.hypervisor_name = HYPERVISOR_NAME_REMOTE.to_owned();
+        let mut mgr = InitialSizeManager {
+            resource: InitialSize {
+                vcpu: 64.0,
+                mem_mb: 0,
+                orig_toml_default_mem: 0,
+            },
+        };
+
+        mgr.setup_config(&mut config).unwrap();
+        let hv = config.hypervisor.get(HYPERVISOR_NAME_REMOTE).unwrap();
+        assert_eq!(hv.cpu_info.default_vcpus, 64.0);
+        assert_eq!(hv.cpu_info.default_maxvcpus, 64);
     }
 
     #[test]
