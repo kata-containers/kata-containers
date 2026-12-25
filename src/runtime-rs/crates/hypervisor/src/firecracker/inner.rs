@@ -125,8 +125,8 @@ impl FcInner {
             let _pre = cmd.pre_exec(move || {
                 if let Some(netns_path) = &netns {
                     debug!(sl(), "set netns for vmm master {:?}", &netns_path);
-                    let netns_fd = std::fs::File::open(netns_path);
-                    let _ = setns(&netns_fd?, CloneFlags::CLONE_NEWNET).context("set netns failed");
+                    let netns_fd = std::fs::File::open(netns_path)?;
+                    setns(&netns_fd, CloneFlags::CLONE_NEWNET).map_err(std::io::Error::from)?;
                 }
                 Ok(())
             });
@@ -262,5 +262,30 @@ impl Persist for FcInner {
             fc_process: Mutex::new(None),
             exit_notify: Some(exit_notify),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn firecracker_rejects_invalid_network_namespace() {
+        let netns = tempfile::NamedTempFile::new().unwrap();
+        let (exit_tx, _exit_rx) = mpsc::channel(1);
+        let mut fc = FcInner::new(exit_tx);
+        fc.config.path = "/bin/true".to_owned();
+
+        let error = fc
+            .prepare_vmm(Some(netns.path().to_str().unwrap().to_owned()))
+            .await
+            .unwrap_err();
+        let errno = error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error();
+        assert!(matches!(errno, Some(libc::EINVAL) | Some(libc::EPERM)));
+        assert!(fc.pid.is_none());
+        assert!(fc.fc_process.lock().await.is_none());
     }
 }
