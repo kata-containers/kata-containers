@@ -37,6 +37,7 @@ pub struct Container {
     pub config_layer: DockerConfigLayer,
     pub passwd: String,
     pub group: String,
+    pub image_layers: Vec<ImageLayer>,
 }
 
 /// Image config layer properties.
@@ -73,6 +74,27 @@ pub struct ImageLayer {
     pub diff_id: String,
     pub passwd: String,
     pub group: String,
+    /// The dm-verity root hash the host's EROFS snapshotter will produce for this layer,
+    /// derived locally by rebuilding the layer image. Empty when image layer verification
+    /// is off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verity_hash: String,
+    /// The byte offset of the dm-verity hash area in that layer image. Zero when image
+    /// layer verification is off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub verity_hash_offset: u64,
+    /// The compressed layer digest the root hash was derived for. containerd writes a UUID
+    /// derived from it into the layer image, so the same diff_id compressed differently
+    /// has a different root hash.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verity_layer_digest: String,
+    /// The `mkfs.erofs` the layer image was rebuilt with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verity_mkfs: Option<crate::erofs::Mkfs>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// See https://docs.docker.com/reference/dockerfile/#volume.
@@ -172,15 +194,16 @@ impl Container {
         let mut passwd = String::new();
         let mut group = String::new();
 
+        let verity_mkfs = verity_mkfs(config);
         let image_layers = get_image_layers(
             &config.layers_cache,
             &mut client,
             &reference,
             &manifest,
             &config_layer,
+            verity_mkfs.as_ref(),
         )
-        .await
-        .unwrap();
+        .await?;
 
         // Find the last layer with an /etc/* file, respecting whiteouts.
         info!("Parsing users and groups in image layers");
@@ -205,7 +228,13 @@ impl Container {
             config_layer,
             passwd,
             group,
+            image_layers,
         })
+    }
+
+    /// The image's layers, in manifest order (base layer first).
+    pub fn get_image_layers(&self) -> &[ImageLayer] {
+        &self.image_layers
     }
 
     pub fn get_gid_from_passwd_uid(&self, uid: u32) -> Result<u32> {
@@ -564,16 +593,13 @@ async fn get_image_layers(
     reference: &Reference,
     manifest: &manifest::OciImageManifest,
     config_layer: &DockerConfigLayer,
+    verity_mkfs: Option<&crate::erofs::Mkfs>,
 ) -> Result<Vec<ImageLayer>> {
     let mut layer_index = 0;
     let mut layers = Vec::new();
 
     for layer in &manifest.layers {
-        if layer
-            .media_type
-            .eq(manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE)
-            || layer.media_type.eq(manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE)
-        {
+        if is_readable_layer(&layer.media_type, &layer.digest, verity_mkfs.is_some())? {
             if layer_index < config_layer.rootfs.diff_ids.len() {
                 let mut imageLayer = get_users_from_layer(
                     layers_cache,
@@ -581,6 +607,7 @@ async fn get_image_layers(
                     reference,
                     &layer.digest,
                     &config_layer.rootfs.diff_ids[layer_index].clone(),
+                    verity_mkfs,
                 )
                 .await?;
                 imageLayer.diff_id = config_layer.rootfs.diff_ids[layer_index].clone();
@@ -602,8 +629,13 @@ async fn get_users_from_layer(
     reference: &Reference,
     layer_digest: &str,
     diff_id: &str,
+    verity_mkfs: Option<&crate::erofs::Mkfs>,
 ) -> Result<ImageLayer> {
-    if let Some(layer) = layers_cache.get_layer(diff_id) {
+    let cached = match verity_mkfs {
+        Some(mkfs) => layers_cache.get_verity_layer(diff_id, layer_digest, mkfs),
+        None => layers_cache.get_layer(diff_id),
+    };
+    if let Some(layer) = cached {
         info!("get_users_from_layer: using cache file");
         return Ok(layer);
     }
@@ -630,6 +662,15 @@ async fn get_users_from_layer(
         bail!(format!("Failed to decompress image layer, error {e}"));
     };
 
+    let (verity_hash, verity_hash_offset) =
+        match get_verity_hash(&decompressed_path, layer_digest, verity_mkfs) {
+            Ok(verity) => verity,
+            Err(e) => {
+                temp_dir.close()?;
+                return Err(e);
+            }
+        };
+
     match get_users_from_decompressed_layer(&decompressed_path) {
         Err(e) => {
             temp_dir.close()?;
@@ -640,11 +681,63 @@ async fn get_users_from_layer(
                 diff_id: diff_id.to_string(),
                 passwd,
                 group,
+                verity_hash,
+                verity_hash_offset,
+                verity_layer_digest: if verity_mkfs.is_some() {
+                    layer_digest.to_string()
+                } else {
+                    String::new()
+                },
+                verity_mkfs: verity_mkfs.cloned(),
             };
             layers_cache.insert_layer(&layer);
             Ok(layer)
         }
     }
+}
+
+/// Whether genpolicy reads a layer of this media type. Other layers are skipped, except
+/// with image layer verification, where the policy must declare every layer the host
+/// presents.
+pub fn is_readable_layer(media_type: &str, digest: &str, derive_verity: bool) -> Result<bool> {
+    if media_type == manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE
+        || media_type == manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
+    {
+        return Ok(true);
+    }
+    if derive_verity {
+        bail!(
+            "image_layer_verification=host-erofs-dm-verity supports gzip layers only; \
+             layer {digest} has media type {media_type}"
+        );
+    }
+    Ok(false)
+}
+
+/// How the nodes build layer images, when image layer verification is on.
+pub fn verity_mkfs(config: &Config) -> Option<crate::erofs::Mkfs> {
+    let common = &config.settings.common;
+    (common.image_layer_verification == crate::policy::ImageLayerVerification::HostErofsDmVerity)
+        .then(|| crate::erofs::Mkfs {
+            version: common.erofs_utils_version.clone(),
+            options: [
+                &common.erofs_mkfs_fixed_options[..],
+                &common.erofs_mkfs_options[..],
+            ]
+            .concat(),
+        })
+}
+
+pub fn get_verity_hash(
+    decompressed_path: &Path,
+    layer_digest: &str,
+    verity_mkfs: Option<&crate::erofs::Mkfs>,
+) -> Result<(String, u64)> {
+    let Some(mkfs) = verity_mkfs else {
+        return Ok((String::new(), 0));
+    };
+    crate::erofs::layer_root_hash(decompressed_path, layer_digest, mkfs)
+        .map_err(|e| anyhow!("Failed to derive dm-verity root hash for layer {layer_digest}: {e}"))
 }
 
 async fn create_decompressed_layer_file(
@@ -668,6 +761,14 @@ async fn create_decompressed_layer_file(
     file.flush().await.map_err(|e| anyhow!(e))?;
 
     info!("create_decompressed_layer_file: decompressing layer");
+    decompress_layer(compressed_path, decompressed_path)
+}
+
+/// Decompress a gzip-compressed layer blob into a tar file.
+///
+/// A blob may hold several gzip members (eStargz has one per file chunk), and containerd
+/// decompresses all of them.
+pub fn decompress_layer(compressed_path: &Path, decompressed_path: &Path) -> Result<()> {
     let compressed_file = std::fs::File::open(compressed_path).map_err(|e| anyhow!(e))?;
     let mut decompressed_file = std::fs::OpenOptions::new()
         .read(true)
@@ -675,7 +776,7 @@ async fn create_decompressed_layer_file(
         .create(true)
         .truncate(true)
         .open(decompressed_path)?;
-    let mut gz_decoder = flate2::read::GzDecoder::new(compressed_file);
+    let mut gz_decoder = flate2::read::MultiGzDecoder::new(compressed_file);
     std::io::copy(&mut gz_decoder, &mut decompressed_file).map_err(|e| anyhow!(e))?;
 
     decompressed_file.flush().map_err(|e| anyhow!(e))?;
@@ -856,6 +957,30 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[test]
+    fn gzip_layers_are_read() {
+        for media_type in [
+            manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
+            manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
+        ] {
+            assert!(is_readable_layer(media_type, "sha256:a", false).unwrap());
+            assert!(is_readable_layer(media_type, "sha256:a", true).unwrap());
+        }
+    }
+
+    #[test]
+    fn other_layers_are_skipped_without_verification_and_rejected_with_it() {
+        for media_type in [
+            manifest::IMAGE_LAYER_MEDIA_TYPE,
+            manifest::IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE,
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+        ] {
+            assert!(!is_readable_layer(media_type, "sha256:a", false).unwrap());
+            let err = is_readable_layer(media_type, "sha256:a", true).unwrap_err();
+            assert!(err.to_string().contains(media_type), "{err}");
+        }
+    }
+
     fn container_with_image_user(user: &str) -> Container {
         Container {
             image: "test-image".to_string(),
@@ -870,6 +995,7 @@ mod tests {
                 "root:x:0:0:root:/root:/bin/sh\nwww-data:x:33:33:www-data:/var/www:/sbin/nologin\n"
                     .to_string(),
             group: "root:x:0:\nwww-data:x:33:\nstaff:x:50:\nwheel:x:10:\n".to_string(),
+            image_layers: Vec::new(),
         }
     }
 
@@ -885,6 +1011,7 @@ mod tests {
             },
             passwd: String::new(),
             group: String::new(),
+            image_layers: Vec::new(),
         }
     }
 

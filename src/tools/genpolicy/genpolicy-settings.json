@@ -350,7 +350,20 @@
             "CAP_BPF",
             "CAP_CHECKPOINT_RESTORE"
         ],
-        "image_layer_verification": "none"
+        "image_layer_verification": "none",
+        "erofs_utils_version": "1.9.3",
+        "erofs_mkfs_fixed_options": [
+            "--tar=f",
+            "--aufs",
+            "--quiet",
+            "-Enoinline_data",
+            "-b4096"
+        ],
+        "erofs_mkfs_options": [
+            "-T0",
+            "--mkfs-time",
+            "--sort=none"
+        ]
     },
     "kata_config": {
         "oci_version": "1.1.0",

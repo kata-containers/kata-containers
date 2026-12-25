@@ -27,16 +27,23 @@ setup() {
 	[[ "${EROFS_DMVERITY:-}" == "dmverity" ]] \
 		|| skip "needs EROFS_DMVERITY=dmverity"
 
-	# Auto-generated policy support for the erofs dm-verity scenario is not
-	# yet validated — genpolicy may not correctly handle the dm-verity
-	# storage configuration this test relies on. Skip rather than fail
-	# unpredictably when policy enforcement is active.
-	auto_generate_policy_enabled && skip "auto-generated policy not yet supported for erofs-dmverity"
-
 	setup_common || die "setup_common failed"
 
 	pod_name="erofs-dmverity-probe"
 	yaml_file="${pod_config_dir}/pod-erofs-dmverity-probe.yaml"
+	tampered_yaml_file="${pod_config_dir}/pod-erofs-dmverity-probe-tampered.yaml"
+	create_container_timeout=180
+
+	# Generate the policy once, after the last change to the pod spec.
+	if [[ "${BATS_TEST_NUMBER}" == "1" ]]; then
+		set_metadata_annotation "${yaml_file}" \
+			"io.katacontainers.config.runtime.create_container_timeout" \
+			"${create_container_timeout}"
+
+		policy_settings_dir="$(create_tmp_policy_settings_dir "${pod_config_dir}")"
+		add_requests_to_policy_settings "${policy_settings_dir}" "ReadStreamRequest"
+		auto_generate_policy "${policy_settings_dir}" "${yaml_file}"
+	fi
 }
 
 # Print the containerd sandboxer that ran the pod: podsandbox or shim.
@@ -52,10 +59,6 @@ pod_sandboxer() {
 }
 
 @test "EROFS layers are mounted via dm-verity inside the guest" {
-	create_container_timeout=180
-	set_metadata_annotation "${yaml_file}" \
-		"io.katacontainers.config.runtime.create_container_timeout" \
-		"${create_container_timeout}"
 	kubectl apply -f "${yaml_file}"
 
 	# The container command runs the dmesg probe then exits. With
@@ -109,6 +112,26 @@ pod_sandboxer() {
 		die "kata-verity device count does not match workload plus pause layers"
 }
 
+@test "Policy failure: wrong root hash for an image layer" {
+	auto_generate_policy_enabled || skip "needs auto-generated policy"
+
+	local initdata tampered_initdata zero_hash
+	zero_hash=$(printf '0%.0s' {1..64})
+	initdata=$(get_cc_init_data_annotation_from_yaml "${yaml_file}" | base64 -d | gzip -d)
+	tampered_initdata=$(sed -E \
+		"0,/(X-kata\.dmverity\.roothash=)[0-9a-f]{64}/s//\1${zero_hash}/" <<< "${initdata}")
+	[[ "${tampered_initdata}" != "${initdata}" ]] || \
+		die "no layer root hash found in the generated policy"
+
+	cp "${yaml_file}" "${tampered_yaml_file}"
+	set_metadata_annotation "${tampered_yaml_file}" \
+		"io.katacontainers.config.hypervisor.cc_init_data" \
+		"$(gzip -c <<< "${tampered_initdata}" | base64 -w0)"
+	kubectl apply -f "${tampered_yaml_file}"
+
+	wait_for_blocked_request "CreateContainerRequest" "${pod_name}"
+}
+
 teardown() {
 	# `setup` may have skipped before exporting node/pod_name; guard each step.
 	if [[ "${SNAPSHOTTER:-}" == "erofs" \
@@ -118,6 +141,10 @@ teardown() {
 		kubectl get "pod/${pod_name}" -o yaml
 		kubectl delete pod --grace-period=0 --force --ignore-not-found \
 			"${pod_name:-erofs-dmverity-probe}" || true
+		if [[ "${BATS_TEST_NUMBER}" == "1" ]]; then
+			delete_tmp_policy_settings_dir "${policy_settings_dir:-}"
+		fi
+		rm -f "${tampered_yaml_file:-}"
 		teardown_common "${node:-}" "${node_start_time:-}"
 	fi
 }
