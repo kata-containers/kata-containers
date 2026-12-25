@@ -204,10 +204,7 @@ impl PciBus {
         }
     }
 
-    /// Get PCI bus device resource. This function is use for create PCI_BUS fdt node for arm,
-    /// so there is only care about mmio resource. We need to copy mmio resource, because there is
-    /// a read write lock, we can't return DeviceResources's address for caller using.
-    #[cfg(target_arch = "aarch64")]
+    /// Get resources assigned to this PCI bus.
     pub fn get_device_resources(&self) -> DeviceResources {
         let mut device_resources = DeviceResources::new();
         if let Some(resources) = &self
@@ -216,10 +213,11 @@ impl PciBus {
             .expect("poisoned RwLock for PCI bus")
             .resources
         {
-            let mmio_resources = resources.get_mmio_address_ranges();
-            for (base, size) in mmio_resources {
-                let entry = Resource::MmioAddressRange { base, size };
-                device_resources.append(entry);
+            for (base, size) in resources.get_pio_address_ranges() {
+                device_resources.append(Resource::PioAddressRange { base, size });
+            }
+            for (base, size) in resources.get_mmio_address_ranges() {
+                device_resources.append(Resource::MmioAddressRange { base, size });
             }
         }
         device_resources
@@ -366,6 +364,16 @@ mod tests {
         assert_eq!(resources.get_all_resources().len(), 2);
         assert!(bus.assign_resources(resources).is_ok());
         assert!(bus.state.read().unwrap().resources.is_some());
+
+        let assigned_resources = bus.get_device_resources();
+        assert_eq!(
+            assigned_resources.get_pio_address_ranges(),
+            vec![(0, 0x1000)]
+        );
+        assert_eq!(
+            assigned_resources.get_mmio_address_ranges(),
+            vec![(0x10_0000, 0x10_0000)]
+        );
 
         let constraints = [
             ResourceConstraint::PioAddress {
