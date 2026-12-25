@@ -42,6 +42,21 @@ impl FcInner {
         }
     }
 
+    /// The Firecracker `cache_type` for the configured block device cache
+    /// options, or None to leave Firecracker's default ("Unsafe"). This mirrors
+    /// the Go runtime: `block_device_cache_set` turns caching on, and
+    /// `block_device_cache_noflush` selects the unsafe variant.
+    fn drive_cache_type(&self) -> Option<&'static str> {
+        let blockdev = &self.config.blockdev_info;
+        blockdev.block_device_cache_set.then(|| {
+            if blockdev.block_device_cache_noflush {
+                "Unsafe"
+            } else {
+                "Writeback"
+            }
+        })
+    }
+
     fn jail_resource(&self, src: &str, dst: &str) -> Result<String> {
         if src.is_empty() || dst.is_empty() {
             return Err(anyhow!("invalid param src {} dst {}", src, dst));
@@ -152,6 +167,7 @@ impl FcInner {
         // We create some placeholder drives to be used for patching block devices while the vmm is
         // running, as firecracker does not support device hotplug.
         let readonly_slots = self.drive_slot_range(true)?;
+        let cache_type = self.drive_cache_type();
         for i in 1..DRIVE_POOL_END {
             let full_path_name = format!("{abs_path}/drive{i}");
 
@@ -163,15 +179,17 @@ impl FcInner {
                 false => abs_path.clone(),
                 true => rel_path.clone(),
             };
-            let body: String = json!({
+            let mut body = json!({
                 "drive_id": format!("drive{}",i),
                 "path_on_host": format!("{}/drive{}", path_on_host, i),
                 "is_root_device": false,
                 "is_read_only": readonly_slots.contains(&i)
-            })
-            .to_string();
+            });
+            if let Some(cache_type) = cache_type {
+                body["cache_type"] = json!(cache_type);
+            }
 
-            self.request_with_retry(Method::PUT, &format!("/drives/drive{i}"), body)
+            self.request_with_retry(Method::PUT, &format!("/drives/drive{i}"), body.to_string())
                 .await?;
         }
 
@@ -453,5 +471,19 @@ mod tests {
         assert_eq!(fc.drive_slot_for_block_device(2, false).unwrap(), 2);
         assert_eq!(fc.drive_slot_for_block_device(8, false).unwrap(), 3);
         assert_eq!(fc.drive_slot_for_block_device(3, true).unwrap(), 8);
+    }
+
+    #[test]
+    fn drive_cache_type_follows_block_device_options() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let mut fc = FcInner::new(sender);
+
+        assert_eq!(fc.drive_cache_type(), None);
+
+        fc.config.blockdev_info.block_device_cache_set = true;
+        assert_eq!(fc.drive_cache_type(), Some("Writeback"));
+
+        fc.config.blockdev_info.block_device_cache_noflush = true;
+        assert_eq!(fc.drive_cache_type(), Some("Unsafe"));
     }
 }
