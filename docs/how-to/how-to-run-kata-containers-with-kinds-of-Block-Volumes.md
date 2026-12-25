@@ -1,7 +1,9 @@
 # A new way for Kata Containers to use Kinds of Block Volumes
 
-> **Note:** This guide is only available for runtime-rs with default Hypervisor Dragonball.
-> Now, other hypervisors are still ongoing, and it'll be updated when they're ready.
+> **Note:** This guide applies to runtime-rs. The complete `spdkvol` hotplug and
+> hot-unplug lifecycle is supported with Cloud Hypervisor; in this tree QEMU
+> does not implement vhost-user-blk hotplug and Dragonball does not implement
+> vhost-user-blk removal.
 
 
 ## Background
@@ -49,13 +51,13 @@ $ sudo mkfs.ext4 /tmp/stor/rawdisk01.20g
   "device": "/tmp/stor/rawdisk01.20g",
   "volume-type": "directvol",
   "fstype": "ext4",
-  "metadata":"{}",
+  "metadata":{},
   "options": []
 }
 ```
 
 ```bash
-$ sudo kata-ctl direct-volume add /kubelet/kata-direct-vol-002/directvol002 "{\"device\": \"/tmp/stor/rawdisk01.20g\", \"volume-type\": \"directvol\", \"fstype\": \"ext4\", \"metadata\":"{}", \"options\": []}"
+$ sudo kata-ctl direct-volume add /kubelet/kata-direct-vol-002/directvol002 "{\"device\": \"/tmp/stor/rawdisk01.20g\", \"volume-type\": \"directvol\", \"fstype\": \"ext4\", \"metadata\":{}, \"options\": []}"
 $# /kubelet/kata-direct-vol-002/directvol002 <==> /run/kata-containers/shared/direct-volumes/W1lMa2F0ZXQva2F0YS10a2F0DAxvbC0wMDEvdm9sdW1lMDAx
 $ cat W1lMa2F0ZXQva2F0YS10a2F0DAxvbC0wMDEvdm9sdW1lMDAx/mountInfo.json
 {"volume-type":"directvol","device":"/tmp/stor/rawdisk01.20g","fstype":"ext4","metadata":{},"options":[]}
@@ -101,7 +103,7 @@ First, configure the `mountInfo.json`, as below:
   "device": "45:00.1",
   "volume-type": "vfiovol",
   "fstype": "ext4",
-  "metadata":"{}",
+  "metadata":{},
   "options": []
 }
 ```
@@ -113,7 +115,7 @@ First, configure the `mountInfo.json`, as below:
   "device": "0000:45:00.1",
   "volume-type": "vfiovol",
   "fstype": "ext4",
-  "metadata":"{}",
+  "metadata":{},
   "options": []
 }
 ```
@@ -125,7 +127,7 @@ First, configure the `mountInfo.json`, as below:
   "device": "/dev/vfio/110",
   "volume-type": "vfiovol",
   "fstype": "ext4",
-  "metadata":"{}",
+  "metadata":{},
   "options": []
 }
 ```
@@ -133,7 +135,7 @@ First, configure the `mountInfo.json`, as below:
 Second, run kata-containers with device(`/dev/vfio/110`) as an example:
 
 ```bash
-$ sudo kata-ctl direct-volume add /kubelet/kata-vfio-vol-003/vfiovol003 "{\"device\": \"/dev/vfio/110\", \"volume-type\": \"vfiovol\", \"fstype\": \"ext4\", \"metadata\":"{}", \"options\": []}"
+$ sudo kata-ctl direct-volume add /kubelet/kata-vfio-vol-003/vfiovol003 "{\"device\": \"/dev/vfio/110\", \"volume-type\": \"vfiovol\", \"fstype\": \"ext4\", \"metadata\":{}, \"options\": []}"
 $ # /kubelet/kata-vfio-vol-003/directvol003 <==> /run/kata-containers/shared/direct-volumes/F0va22F0ZvaS12F0YS10a2F0DAxvbC0F0ZXvdm9sdF0Z0YSx
 $ cat F0va22F0ZvaS12F0YS10a2F0DAxvbC0F0ZXvdm9sdF0Z0YSx/mountInfo.json
 {"volume-type":"vfiovol","device":"/dev/vfio/110","fstype":"ext4","metadata":{},"options":[]}
@@ -152,6 +154,15 @@ $ sudo ctr run -t --rm --runtime io.containerd.kata.v2 --mount type=vfiovol,src=
 SPDK vhost-user devices in runtime-rs, unlike runtime (golang version), there is no need to `mknod` device node under `/dev/` any more.
 Just using the `kata-ctl direct-volume add ..` to make a mount info config is enough.
 
+The complete hotplug/hot-unplug procedure below is for runtime-rs with Cloud
+Hypervisor. Enable `enable_hugepages = true` with `hugepage_type = "hugetlbfs"`
+in the `[hypervisor.clh]` configuration and reserve host hugepages before
+attaching an SPDK volume. The guest agent resolves the PCI address returned by
+Cloud Hypervisor to the matching block device; do not assume a fixed `/dev/vdX`
+name. Reserve host hugepages for both the SPDK target memory pool (`-s`) and
+the guest `default_memory`; with 2 MiB pages the total is
+`(SPDK pool MiB + guest memory MiB) / 2` pages.
+
 #### Run SPDK vhost target and Expose vhost block device
 
 Run a SPDK vhost target and get vhost-user block controller as an example:
@@ -165,6 +176,7 @@ First, run SPDK vhost target:
 $ SPDK_DEVEL=/xx/spdk
 $ VHU_UDS_PATH=/tmp/vhu-targets
 $ RAW_DISKS=/xx/rawdisks
+$ mkdir -p ${VHU_UDS_PATH} ${RAW_DISKS}
 $ # Reset first
 $ ${SPDK_DEVEL}/scripts/setup.sh reset
 $ sudo sysctl -w vm.nr_hugepages=2048
@@ -177,12 +189,13 @@ Second, create a vhost controller:
 
 ```bash
 $ sudo dd if=/dev/zero of=${RAW_DISKS}/rawdisk01.20g bs=1M count=20480
+$ sudo mkfs.ext4 ${RAW_DISKS}/rawdisk01.20g
 $ sudo ${SPDK_DEVEL}/scripts/rpc.py bdev_aio_create ${RAW_DISKS}/rawdisk01.20g vhu-rawdisk01.20g 512
 $ sudo ${SPDK_DEVEL}/scripts/rpc.py vhost_create_blk_controller vhost-blk-rawdisk01.sock vhu-rawdisk01.20g
 ```
 
 Here, a vhost controller `vhost-blk-rawdisk01.sock` is created, and the controller will
-be passed to Hypervisor, such as Dragonball, Cloud-Hypervisor, Firecracker or QEMU.
+be passed to the Cloud Hypervisor runtime-rs driver.
 
 
 #### setup vhost-user block device for kata-containers
@@ -196,7 +209,7 @@ Second, fill fields in `mountInfo.json`, it looks like as below:
   "device": "/tmp/vhu-targets/vhost-blk-rawdisk01.sock",
   "volume-type": "spdkvol",
   "fstype": "ext4",
-  "metadata":"{}",
+  "metadata":{},
   "options": []
 }
 ```
@@ -205,7 +218,7 @@ Third, with the help of `kata-ctl direct-volume` to add block device to generate
 
 ```bash
 $ # kata-ctl direct-volume add
-$ sudo kata-ctl direct-volume add /kubelet/kata-test-vol-001/volume001 "{\"device\": \"/tmp/vhu-targets/vhost-blk-rawdisk01.sock\", \"volume-type\":\"spdkvol\", \"fstype\": \"ext4\", \"metadata\":"{}", \"options\": []}"
+$ sudo kata-ctl direct-volume add /kubelet/kata-test-vol-001/volume001 "{\"device\": \"/tmp/vhu-targets/vhost-blk-rawdisk01.sock\", \"volume-type\":\"spdkvol\", \"fstype\": \"ext4\", \"metadata\":{}, \"options\": []}"
 $ # /kubelet/kata-test-vol-001/volume001 <==> /run/kata-containers/shared/direct-volumes/L2t1YmVsZXQva2F0YS10ZXN0LXZvbC0wMDEvdm9sdW1lMDAx
 $ cat L2t1YmVsZXQva2F0YS10ZXN0LXZvbC0wMDEvdm9sdW1lMDAx/mountInfo.json
 $ {"volume-type":"spdkvol","device":"/tmp/vhu-targets/vhost-blk-rawdisk01.sock","fstype":"ext4","metadata":{},"options":[]}
@@ -221,8 +234,22 @@ As `/run/kata-containers/shared/direct-volumes/` is a fixed path , we will be ab
 In the case, `ctr run --mount type=X, src=source, dst=dest`, the X will be set `spdkvol` which is a proprietary type specifically designed for SPDK volumes.
 
 ```bash
+$ image=docker.io/library/ubuntu:latest
+$ sudo ctr image pull "$image"
 $ # ctr run with --mount type=spdkvol,src=/kubelet/kata-test-vol-001/volume001,dst=/disk001
-$ sudo ctr run -t --rm --runtime io.containerd.kata.v2 --mount type=spdkvol,src=/kubelet/kata-test-vol-001/volume001,dst=/disk001,options=rbind:rw "$image" kata-spdk-vol-xx0530 /bin/bash
+$ sudo ctr run -t --rm --runtime io.containerd.kata-clh-runtime-rs.v2 --mount type=spdkvol,src=/kubelet/kata-test-vol-001/volume001,dst=/disk001,options=rbind:rw "$image" kata-spdk-vol-xx0530 /bin/bash
+```
+
+#### Remove the vhost-user block device
+
+Exit the container; `ctr run --rm` removes it, and runtime-rs hot-unplugs the
+disk and waits for the guest to release it. Then remove the direct volume entry
+and delete the SPDK controller and its bdev:
+
+```bash
+$ sudo kata-ctl direct-volume remove /kubelet/kata-test-vol-001/volume001
+$ sudo ${SPDK_DEVEL}/scripts/rpc.py vhost_delete_controller vhost-blk-rawdisk01.sock
+$ sudo ${SPDK_DEVEL}/scripts/rpc.py bdev_aio_delete vhu-rawdisk01.20g
 ```
 
 ## Integrate Direct Volume with K8S

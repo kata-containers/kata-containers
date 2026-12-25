@@ -16,6 +16,7 @@ and with different container managers.
    - [`Nydus`](https://github.com/kata-containers/kata-containers/tree/main/tests/integration/nydus)
 2. [Stability tests](https://github.com/kata-containers/kata-containers/tree/main/tests/stability)
 3. [Functional](https://github.com/kata-containers/kata-containers/tree/main/tests/functional)
+   - [SPDK vhost-user-blk](https://github.com/kata-containers/kata-containers/tree/main/tests/functional/spdk-vhost-user-blk)
 
 ## GitHub Actions
 

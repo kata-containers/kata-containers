@@ -1,6 +1,6 @@
 # Setup to run SPDK vhost-user devices with Kata Containers
 
-> **Note:** This guide applies to both **runtime-rs with Dragonball** and **QEMU** hypervisors. For runtime-rs, the procedure is simplified as there is no need to manually create device nodes.
+> **Note:** This guide's Cloud Hypervisor procedure (Method 3) covers hotplug, PCI-path discovery, and hot-unplug with **runtime-rs**. Methods 1 and 2 use the same direct-volume setup; in this tree QEMU does not implement vhost-user-blk hotplug and Dragonball does not implement vhost-user-blk removal.
 
 ## SPDK vhost-user Target Overview
 
@@ -93,7 +93,7 @@ applications. Its diagram is:
 
 SPDK vhost is a vhost-user slave server. It exposes Unix domain sockets and allows external applications to connect. It is capable of exposing virtualized storage devices to QEMU instances or other arbitrary processes.
 
-Currently, the SPDK vhost-user target can expose several types of virtualized devices, but the most commonly used one in Kata Containers is the block device, which is supported by both runtime-rs with Dragonball and QEMU hypervisors:
+Currently, the SPDK vhost-user target can expose several types of virtualized devices, but the most commonly used one in Kata Containers is the block device. runtime-rs with Cloud Hypervisor supports its full hotplug and hot-unplug lifecycle:
 
 - `vhost-user-blk`
 
@@ -103,8 +103,10 @@ For more information, visit [SPDK](https://spdk.io) and [SPDK vhost-user target]
 
 ## Prerequisites
 
-- A Kubernetes cluster with Kata Containers enabled (runtime-rs with Dragonball or QEMU)
+- Kata Containers with the runtime-rs Cloud Hypervisor runtime handler
+- For Method 1: a Kubernetes cluster with Kata Containers enabled
 - SPDK built and `spdk_tgt` available
+- Guest hugepages enabled with `enable_hugepages = true` and `hugepage_type = "hugetlbfs"`, and enough host hugepages reserved
 - For Kubernetes CSI integration: `csi-kata-directvolume` deployed
 
 ## Method 1: Using CSI Driver (Recommended for Kubernetes)
@@ -132,6 +134,7 @@ $ sudo $SPDK_DEVEL/build/bin/spdk_tgt -S $VHU_UDS_PATH -s 1024 -m 0x3 &
 
 > - `-s 1024`: size of the hugepage memory pool in MB.
 > - `-m 0x3`: CPU mask specifying which cores SPDK will use.
+> - The host hugepages must cover the SPDK target pool (`-s`) plus the guest `default_memory`; with 2 MiB pages the total is `(pool MiB + guest memory MiB) / 2` pages.
 > - If `vfio-pci` driver is supported, use `DRIVER_OVERRIDE=vfio-pci` with setup.sh.
 
 ### 2. Deploy CSI Driver and Kubernetes Resources
@@ -152,6 +155,10 @@ This creates:
 - Storage Class `spdk-test-adapted` with `volumetype=spdkvol`
 - PVC `kata-spdk-directvolume-pvc`
 - Pod `spdk-pod-test`
+
+Make sure the Pod's `runtimeClassName` selects the Cloud Hypervisor runtime-rs
+class installed in your cluster (for example `kata-clh-runtime-rs`); the
+example manifest uses the generic `kata` class.
 
 ### 3. Verify the Volume
 
@@ -191,6 +198,7 @@ This method is suitable for manual testing or non-Kubernetes environments using 
 $ export SPDK_DEVEL=<path-to-your-spdk>
 $ export VHU_UDS_PATH=/tmp/vhu-targets
 $ export RAW_DISKS=<your-rawdisk-path> # e.g., export RAW_DISKS=/tmp/rawdisks
+$ mkdir -p "${VHU_UDS_PATH}" # ensure the socket directory exists
 
 # Reset and setup hugepages
 $ sudo ${SPDK_DEVEL}/scripts/setup.sh reset
@@ -201,12 +209,17 @@ $ sudo HUGEMEM=4096 DRIVER_OVERRIDE=vfio-pci ${SPDK_DEVEL}/scripts/setup.sh
 $ sudo ${SPDK_DEVEL}/build/bin/spdk_tgt -S $VHU_UDS_PATH -s 1024 -m 0x3 &
 ```
 
+The host hugepages must cover the SPDK target pool (`-s 1024` below) plus the
+guest `default_memory`; with 2 MiB pages the total is
+`(pool MiB + guest memory MiB) / 2` pages.
+
 Create a vhost controller:
 
 ```bash
 # Create raw disk
 $ mkdir -p "${RAW_DISKS}" # ensure the directory exists
 $ sudo dd if=/dev/zero of=${RAW_DISKS}/rawdisk01.20g bs=1M count=20480
+$ sudo mkfs.ext4 ${RAW_DISKS}/rawdisk01.20g
 
 # Create AIO bdev
 $ sudo ${SPDK_DEVEL}/scripts/rpc.py bdev_aio_create ${RAW_DISKS}/rawdisk01.20g vhu-rawdisk01.20g 512
@@ -219,11 +232,11 @@ A vhost controller `vhost-blk-rawdisk01.sock` is created under `$VHU_UDS_PATH/`.
 
 ### 2. Configure Direct Volume with kata-ctl
 
-For runtime-rs with Dragonball, there is no need to manually create device nodes. Use `kata-ctl direct-volume add`:
+For runtime-rs with Cloud Hypervisor, there is no need to manually create device nodes. Use `kata-ctl direct-volume add`:
 
 ```bash
 # Add direct volume
-$ sudo kata-ctl direct-volume add /kubelet/kata-test-vol-001/volume001 "{\"device\": \"${VHU_UDS_PATH}/vhost-blk-rawdisk01.sock\", \"volume_type\":\"spdkvol\", \"fs_type\": \"ext4\", \"metadata\":{}, \"options\": []}"
+$ sudo kata-ctl direct-volume add /kubelet/kata-test-vol-001/volume001 "{\"device\": \"${VHU_UDS_PATH}/vhost-blk-rawdisk01.sock\", \"volume-type\":\"spdkvol\", \"fstype\": \"ext4\", \"metadata\":{}, \"options\": []}"
 ```
 
 The volume info is stored at `/run/kata-containers/shared/direct-volumes/` with encoded path.
@@ -231,14 +244,59 @@ The volume info is stored at `/run/kata-containers/shared/direct-volumes/` with 
 ### 3. Run a Kata Container
 
 ```bash
-# For runtime-rs with Dragonball
-# IMAGE=docker.io/library/ubuntu:latest
-$ sudo ctr run -t --rm --runtime io.containerd.kata.v2 \
+# For runtime-rs with Cloud Hypervisor
+$ IMAGE=docker.io/library/ubuntu:latest
+$ sudo ctr image pull "$IMAGE"
+$ sudo ctr run -t --rm --runtime io.containerd.kata-clh-runtime-rs.v2 \
   --mount type=spdkvol,src=/kubelet/kata-test-vol-001/volume001,dst=/disk001,options=rbind:rw \
   "$IMAGE" kata-spdk-vol-test /bin/bash
 ```
 
 Inside the container, the SPDK volume will be available at `/disk001`.
+
+## Method 3: Cloud Hypervisor with runtime-rs
+
+Cloud Hypervisor attaches the vhost-user block device as a PCI disk. runtime-rs
+records the PCI address returned by Cloud Hypervisor and passes it to the guest
+agent, which resolves the corresponding `/dev/vdX` node. The device is removed
+by the Cloud Hypervisor device ID and runtime-rs waits for the guest eject to
+finish before reporting the volume as detached.
+
+Complete steps 1 and 2 of [Method 2](#method-2-using-kata-ctl-direct-volume-for-manual-setup)
+to start the SPDK target and register the direct volume with `kata-ctl
+direct-volume add` before running the workload below.
+
+Enable guest hugepages in the Cloud Hypervisor configuration drop-in used by
+the runtime:
+
+```toml
+[hypervisor.clh]
+enable_hugepages = true
+hugepage_type = "hugetlbfs"
+```
+
+Restart the Kata runtime after changing the configuration, and reserve enough
+host hugepages for both the guest memory and the SPDK target. Run the direct
+volume workload with the Cloud Hypervisor runtime handler:
+
+```bash
+$ IMAGE=docker.io/library/ubuntu:latest
+$ sudo ctr image pull "$IMAGE"
+$ sudo ctr run -t --rm --runtime io.containerd.kata-clh-runtime-rs.v2 \
+  --mount type=spdkvol,src=/kubelet/kata-test-vol-001/volume001,dst=/disk001,options=rbind:rw \
+  "$IMAGE" kata-spdk-clh-test /bin/sh
+```
+
+The functional test in
+[`tests/functional/spdk-vhost-user-blk`](../../tests/functional/spdk-vhost-user-blk/README.md)
+([`spdk-vhost-user-blk.sh`](../../tests/functional/spdk-vhost-user-blk/spdk-vhost-user-blk.sh))
+exercises five write/read/unplug cycles with a 32 MiB payload and verifies the
+SHA-256 from a new VM and from the backing image.
+
+Read-only `spdkvol` volumes are mounted read-only inside the guest by the
+agent. Cloud Hypervisor's vhost-user-blk frontend negotiates device-level
+read-only with the SPDK backend, so configure the SPDK bdev/controller as
+read-only for device-level protection.
 
 ## Additional Resources
 
