@@ -53,13 +53,16 @@ use protocols::health::{
 use protocols::types::Interface;
 use protocols::{agent_ttrpc_async as agent_ttrpc, health_ttrpc_async as health_ttrpc};
 use rustjail::cgroups::notifier;
-use rustjail::container::{BaseContainer, Container, LinuxContainer, SYSTEMD_CGROUP_PATH_FORMAT};
+use rustjail::container::{
+    BaseContainer, Container, LinuxContainer, SYSTEMD_CGROUP_PATH_FORMAT, WAIT_PID_LOCKER,
+};
 use rustjail::mount::parse_mount_table;
 use rustjail::process::Process;
 use rustjail::specconv::CreateOpts;
 
 use nix::errno::Errno;
 use nix::mount::MsFlags;
+use nix::sys::wait::{self, Id, WaitPidFlag, WaitStatus};
 use nix::sys::{stat, statfs};
 use nix::unistd::{self, Pid};
 use rustjail::process::ProcessOperations;
@@ -589,7 +592,8 @@ impl AgentService {
                 Ok(()) => (),
             }
         } else {
-            // Signalling all processes in the cgroup
+            // Signalling all processes of the container: the processes in
+            // the cgroup and the init process
             info!(
                 sl(),
                 "signal all the remaining processes";
@@ -607,8 +611,10 @@ impl AgentService {
                 );
             }
 
-            let pids = self.get_pids(&cid).await?;
-            for pid in pids.iter() {
+            // The cgroup must not stay frozen, so an error from get_pids()
+            // is returned only after the thaw.
+            let pids = self.get_pids(&cid).await;
+            for pid in pids.iter().flatten() {
                 let res = unsafe { libc::kill(*pid, sig) };
                 if let Err(err) = Errno::result(res).map(drop) {
                     warn!(
@@ -621,6 +627,17 @@ impl AgentService {
                     );
                 }
             }
+            // The init process is usually also in the cgroup. A second
+            // SIGKILL has no effect on it.
+            if let Err(err) = self.signal_init_process(&cid, sig).await {
+                warn!(
+                    sl(),
+                    "signal init process failed";
+                    "container-id" => &cid,
+                    "exec-id" => &eid,
+                    "error" => format!("{:?}", err),
+                );
+            }
             if let Err(err) = self.freeze_cgroup(&cid, FreezerState::Thawed).await {
                 warn!(
                     sl(),
@@ -630,6 +647,7 @@ impl AgentService {
                     "error" => format!("{:?}", err),
                 );
             }
+            pids?;
         }
 
         Ok(())
@@ -649,6 +667,40 @@ impl AgentService {
             .get_container(cid)
             .ok_or_else(|| anyhow!("Invalid container id {}", cid))?;
         ctr.cgroup_manager.as_ref().get_pids()
+    }
+
+    // Sends a signal to the init process of a container, unless the process
+    // is already reaped.
+    //
+    // A request to signal all the processes of a container must reach the
+    // init process. When the container has its own PID namespace, the kernel
+    // then kills all its other processes. The cgroup manager is not a
+    // reliable source for it: the init process can be in a cgroup that the
+    // manager does not list.
+    async fn signal_init_process(&self, cid: &str, sig: libc::c_int) -> Result<()> {
+        let init_pid = {
+            let mut sandbox = self.sandbox.lock().await;
+            let ctr = sandbox
+                .get_container(cid)
+                .ok_or_else(|| anyhow!("Invalid container id {}", cid))?;
+
+            // The init process has an exit_tx until the reaper records it
+            // as reaped.
+            let init_pid = ctr.init_process_pid;
+            let has_init = ctr
+                .processes
+                .values()
+                .any(|p| p.pid == init_pid && p.exit_tx.is_some());
+            if !has_init {
+                return Ok(());
+            }
+
+            init_pid
+        };
+
+        // The record can be out of date: the reaper reaps a process before
+        // it takes the sandbox lock to record that.
+        signal_unreaped_child(Pid::from_raw(init_pid), sig).await
     }
 
     #[instrument]
@@ -2251,6 +2303,31 @@ fn append_guest_hooks(s: &Sandbox, oci: &mut Spec) -> Result<()> {
     Ok(())
 }
 
+// Sends a signal to a child process of the agent, unless the SIGCHLD reaper
+// has already reaped the process.
+//
+// The PID of a reaped process can belong to another process. The reaper
+// cannot reap a child while WAIT_PID_LOCKER is held, so the PID stays with
+// the process between the check and the signal. WNOWAIT keeps the check
+// from taking an exit status that the reaper must get.
+async fn signal_unreaped_child(pid: Pid, sig: libc::c_int) -> Result<()> {
+    let _locker = WAIT_PID_LOCKER.lock().await;
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match wait::waitid(Id::Pid(pid), flags) {
+        Ok(WaitStatus::StillAlive) => {
+            let res = unsafe { libc::kill(pid.as_raw(), sig) };
+            Errno::result(res)
+                .map(drop)
+                .with_context(|| format!("send signal {sig} to process {pid}"))
+        }
+        // The process is a zombie: a signal has no effect on it.
+        Ok(_) => Ok(()),
+        // The process is not a child of the agent: the reaper has reaped it.
+        Err(Errno::ECHILD) => Ok(()),
+        Err(err) => Err(anyhow!(err).context(format!("get the state of process {pid}"))),
+    }
+}
+
 // Check if the container process installed the
 // handler for specific signal.
 fn is_signal_handled(proc_status_file: &str, signum: u32) -> bool {
@@ -2801,6 +2878,7 @@ async fn cdh_handler_sealed_secrets(oci: &mut Spec) -> Result<()> {
 #[cfg(test)]
 #[allow(dead_code)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -3580,6 +3658,28 @@ mod tests {
 
             assert_result!(d.result, result, msg);
         }
+    }
+
+    #[tokio::test]
+    async fn test_signal_unreaped_child() {
+        // A child that runs gets the signal.
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = Pid::from_raw(child.id() as pid_t);
+        signal_unreaped_child(pid, libc::SIGKILL).await.unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        // A zombie gets no signal, and its exit status stays available.
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = Pid::from_raw(child.id() as pid_t);
+        wait::waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT).unwrap();
+        signal_unreaped_child(pid, libc::SIGKILL).await.unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "exit status: {:?}", status);
+
+        // A child that was reaped gets no signal. A signal to its PID would
+        // fail with ESRCH, or reach a process that has the PID now.
+        signal_unreaped_child(pid, libc::SIGKILL).await.unwrap();
     }
 
     #[tokio::test]
