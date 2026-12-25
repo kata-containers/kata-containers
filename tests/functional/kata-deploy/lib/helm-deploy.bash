@@ -17,7 +17,6 @@
 #   SNAPSHOTTER                 - Set to "erofs" to configure the EROFS snapshotter
 #   EROFS_SNAPSHOTTER_MODE      - "disk" or "memory"
 #   EROFS_DMVERITY              - Set to "dmverity" to enable dm-verity
-#   EROFS_MERGE_MODE            - "merged" or "unmerged"
 #   EROFS_UTILS_IMAGE           - Image kata-deploy takes erofs-utils from
 
 HELM_RELEASE_NAME="${HELM_RELEASE_NAME:-kata-deploy}"
@@ -269,7 +268,6 @@ generate_base_values() {
   setup: [\"erofs\"]
   erofsSnapshotterMode: \"${EROFS_SNAPSHOTTER_MODE:-}\"
   erofsDmverity: ${erofs_dmverity}
-  erofsMergeMode: \"${EROFS_MERGE_MODE:-}\"
 
 # The node has no erofs-utils of its own; see deploy_k8s.
 nodeBinaries:

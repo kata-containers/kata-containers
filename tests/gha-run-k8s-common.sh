@@ -60,7 +60,6 @@ TEST_CLUSTER_NAMESPACE="${TEST_CLUSTER_NAMESPACE:-}"
 CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-containerd}"
 SNAPSHOTTER="${SNAPSHOTTER:-}"
 EROFS_SNAPSHOTTER_MODE="${EROFS_SNAPSHOTTER_MODE:-}"
-EROFS_MERGE_MODE="${EROFS_MERGE_MODE:-}"
 # What kata-deploy takes erofs-utils from, the runners having none new enough of
 # their own. Only amd64 and arm64 are published, which is every runner the erofs
 # jobs use.
@@ -1200,26 +1199,6 @@ function helm_helper() {
 				die "EROFS_DMVERITY is only supported with SNAPSHOTTER=erofs"
 			fi
 			yq -i '.snapshotter.erofsDmverity = true' "${values_yaml}"
-		fi
-
-		# EROFS merge mode ("merged" default, or "unmerged"). This is orthogonal
-		# to EROFS_SNAPSHOTTER_MODE (which controls default_size): it controls
-		# whether containerd merges layers into a single fsmeta.erofs (merged,
-		# runtime-rs only) or keeps per-layer layer.erofs (unmerged, required by
-		# the Go runtime).
-		if [[ -n "${EROFS_MERGE_MODE}" ]]; then
-			if [[ "${SNAPSHOTTER}" != "erofs" ]]; then
-				die "EROFS_MERGE_MODE is only supported with SNAPSHOTTER=erofs"
-			fi
-
-			case "${EROFS_MERGE_MODE}" in
-				merged|unmerged) ;;
-				*)
-					die "Unsupported EROFS_MERGE_MODE: ${EROFS_MERGE_MODE}"
-					;;
-			esac
-
-			yq -i ".snapshotter.erofsMergeMode = \"${EROFS_MERGE_MODE}\"" "${values_yaml}"
 		fi
 
 		if [[ -z "${HELM_SHIMS}" ]]; then
