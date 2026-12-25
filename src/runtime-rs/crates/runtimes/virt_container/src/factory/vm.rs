@@ -131,9 +131,7 @@ impl TemplateVm {
             }
             #[cfg(all(feature = "dragonball", target_arch = "x86_64"))]
             HYPERVISOR_DRAGONBALL => {
-                let h = Dragonball::new();
-                h.set_hypervisor_config(config.hypervisor_config.clone())
-                    .await;
+                let h = Dragonball::new_with_hypervisor_config(config.hypervisor_config.clone());
                 if _toml_config.runtime.use_passfd_io {
                     h.set_passfd_listener_port(_toml_config.runtime.passfd_listener_port)
                         .await;
