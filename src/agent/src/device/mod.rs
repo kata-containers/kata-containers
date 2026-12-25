@@ -2262,7 +2262,7 @@ mod tests {
             &[],
         )
         .await;
-        println!("modfied spec {spec:?}");
+        println!("modified spec {spec:?}");
         assert!(res.is_ok(), "{}", res.err().unwrap());
 
         let linux = spec.linux().as_ref().unwrap();

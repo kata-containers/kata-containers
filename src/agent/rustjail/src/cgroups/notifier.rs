@@ -193,7 +193,7 @@ async fn register_memory_event(
                     }
                     // Send an OOM event in two cases:
                     // 1. The value is not empty && times > 0: OOM kill has occurred.
-                    // 2. The value is empty: Do what previous implemention did.
+                    // 2. The value is empty: Do what previous implementation did.
                 }
             }
 
