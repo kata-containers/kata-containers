@@ -74,7 +74,11 @@ Kata does not supervise envd, wait for readiness, restart it, or configure host
 port forwarding. The caller must arrange connectivity and readiness checks.
 Fork or exec errors are reported on container stderr and do not prevent the
 original init process from executing. Guest seccomp policies must permit the
-additional fork, `execveat`, and envd's subsequent system calls. A policy that
-kills the init process on fork can prevent the workload from starting. Agent
-policies must allow `io.katacontainers.config.runtime.experimental_envd` in the
-create request for an opted-in container.
+additional fork, `execveat`, `prctl(PR_SET_CHILD_SUBREAPER)`, `wait4`, `futex`,
+`getdents64`, `newfstatat`, and envd's subsequent system calls. A policy that
+kills the init process on fork can prevent the workload from starting. A policy
+that rejects `prctl` with an error keeps the subreaper from starting: envd then
+runs directly and orphans of its commands stay unreaped until the container is
+destroyed. Agent policies must allow
+`io.katacontainers.config.runtime.experimental_envd` in the create request for
+an opted-in container.
