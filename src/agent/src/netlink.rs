@@ -14,7 +14,7 @@ use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::neighbour::NeighbourFlags;
 use netlink_packet_route::route::{RouteHeader, RouteProtocol, RouteScope, RouteType};
 use netlink_packet_route::{
-    address::{AddressAttribute, AddressMessage},
+    address::{AddressAttribute, AddressHeaderFlags, AddressMessage},
     route::RouteMetric,
 };
 use netlink_packet_route::{
@@ -24,6 +24,7 @@ use netlink_packet_route::{
 use nix::errno::Errno;
 use protocols::types::{ARPNeighbor, IPAddress, IPFamily, Interface, Route};
 use rtnetlink::{new_connection, IpVersion, LinkUnspec, RouteMessageBuilder};
+use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::fs;
@@ -69,6 +70,10 @@ pub enum AddressFilter {
 #[derive(Debug)]
 pub struct Handle {
     handle: rtnetlink::Handle,
+    // Retained across VM snapshots. Only reconcile addresses assigned by the agent.
+    managed_addresses: HashMap<u32, Vec<IpNetwork>>,
+    // A retry cannot rediscover guest addresses removed with their primary.
+    pending_secondaries: HashMap<u32, Vec<(IpNetwork, AddressMessage)>>,
 }
 
 impl Handle {
@@ -76,7 +81,11 @@ impl Handle {
         let (conn, handle, _) = new_connection()?;
         tokio::spawn(conn);
 
-        Ok(Handle { handle })
+        Ok(Handle {
+            handle,
+            managed_addresses: HashMap::new(),
+            pending_secondaries: HashMap::new(),
+        })
     }
 
     pub async fn update_interface(&mut self, iface: &Interface) -> Result<()> {
@@ -125,6 +134,7 @@ impl Handle {
         let supports_ipv6 = supports_ipv6_default || supports_ipv6_all;
 
         // Add new ip addresses from request
+        let mut ip_addresses = Vec::with_capacity(iface.IPAddresses.len());
         for ip_address in &iface.IPAddresses {
             let ip = IpAddr::from_str(ip_address.address())?;
             let mask = ip_address.mask().parse::<u8>()?;
@@ -136,10 +146,9 @@ impl Handle {
                 // error at the "CreatePodSandbox" time.
                 continue;
             }
-
-            self.add_addresses(link.index(), std::iter::once(net))
-                .await?;
+            ip_addresses.push(net);
         }
+        self.set_addresses(link.index(), &ip_addresses).await?;
 
         // we need to update the link's interface name, thus we should rename the existed link whose name
         // is the same with the link's request name, otherwise, it would update the link failed with the
@@ -671,6 +680,118 @@ impl Handle {
         Ok(())
     }
 
+    /// Replace only addresses managed by the agent. An empty list removes them all.
+    async fn set_addresses(&mut self, index: u32, desired: &[IpNetwork]) -> Result<()> {
+        self.restore_secondaries(index).await?;
+        // A later add can fail. Keep each acknowledged address visible to retries.
+        for &net in desired {
+            self.add_addresses(index, [net]).await?;
+            let managed = self.managed_addresses.entry(index).or_default();
+            if !managed.contains(&net) {
+                managed.push(net);
+            }
+        }
+
+        let Some(managed) = self.managed_addresses.get(&index) else {
+            return Ok(());
+        };
+
+        let stale: Vec<_> = managed
+            .iter()
+            .copied()
+            .filter(|net| !desired.contains(net))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+
+        let current = self.list_addresses(AddressFilter::LinkIndex(index)).await?;
+        for net in &stale {
+            if let Some(address) = current.iter().find(|a| a.network() == Some(*net)) {
+                if net.is_ipv4() && !address.is_secondary() {
+                    // Save before the delete can take effect, even if the RPC is cancelled.
+                    for secondary in current.iter().rev().filter(|a| a.is_secondary()) {
+                        let Some(ip) = secondary.network() else {
+                            continue;
+                        };
+                        if ip.prefix() == net.prefix()
+                            && ip.network() == net.network()
+                            && !stale.contains(&ip)
+                        {
+                            self.pending_secondaries
+                                .entry(index)
+                                .or_default()
+                                .push((ip, secondary.0.clone()));
+                        }
+                    }
+                }
+                let result = self.remove_stale_address(index, address, desired).await;
+                self.restore_secondaries(index).await?;
+                result?;
+            }
+
+            if let Some(managed) = self.managed_addresses.get_mut(&index) {
+                managed.retain(|ip| ip != net);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn remove_stale_address(
+        &mut self,
+        index: u32,
+        address: &Address,
+        desired: &[IpNetwork],
+    ) -> Result<()> {
+        if let Some(pending) = self.pending_secondaries.get_mut(&index) {
+            // With promote_secondaries Linux promotes the first surviving alias.
+            // Temporarily remove only guest aliases ahead of the replacement.
+            if let Some(pos) = pending.iter().rposition(|(ip, _)| desired.contains(ip)) {
+                // Restore from the end, starting with the requested address even
+                // if Linux removes the entire subnet with the old primary.
+                pending[pos..].rotate_left(1);
+                for (_, alias) in pending[pos..].iter().rev().skip(1) {
+                    self.handle
+                        .address()
+                        .del(alias.clone())
+                        .execute()
+                        .await
+                        .context("temporarily remove guest IPv4 secondary")?;
+                }
+            }
+        }
+        match self.handle.address().del(address.0.clone()).execute().await {
+            Ok(()) => Ok(()),
+            // Removing a primary may already have removed this secondary.
+            Err(rtnetlink::Error::NetlinkError(err)) if err.raw_code() == -libc::EADDRNOTAVAIL => {
+                Ok(())
+            }
+            Err(err) => Err(err).context("delete stale interface address"),
+        }
+    }
+
+    // Linux can remove secondary addresses with their primary, including those
+    // added inside the guest. An exclusive add leaves surviving addresses intact.
+    async fn restore_secondaries(&mut self, index: u32) -> Result<()> {
+        let Some(pending) = self.pending_secondaries.get_mut(&index) else {
+            return Ok(());
+        };
+        while let Some((net, message)) = pending.last() {
+            let mut add = self.handle.address().add(index, net.ip(), net.prefix());
+            *add.message_mut() = message.clone();
+            match add.execute().await {
+                Ok(()) => {}
+                Err(rtnetlink::Error::NetlinkError(err)) if err.raw_code() == -libc::EEXIST => {}
+                Err(err) => return Err(err).context("restore secondary IPv4 address"),
+            }
+            pending.pop();
+        }
+        self.pending_secondaries.remove(&index);
+
+        Ok(())
+    }
+
     pub async fn add_arp_neighbors<I>(&mut self, list: I) -> Result<()>
     where
         I: IntoIterator<Item = ARPNeighbor>,
@@ -876,11 +997,29 @@ impl TryFrom<Address> for IPAddress {
 }
 
 impl Address {
+    fn network(&self) -> Option<IpNetwork> {
+        // IFA_ADDRESS can be the peer on point-to-point links.
+        let mut ip = None;
+        for attr in &self.0.attributes {
+            match attr {
+                AddressAttribute::Local(local) => {
+                    return IpNetwork::new(*local, self.prefix()).ok()
+                }
+                AddressAttribute::Address(addr) => ip = Some(*addr),
+                _ => {}
+            }
+        }
+        IpNetwork::new(ip?, self.prefix()).ok()
+    }
+
+    fn is_secondary(&self) -> bool {
+        self.0.header.flags.contains(AddressHeaderFlags::Secondary)
+    }
+
     fn is_ipv6(&self) -> bool {
         u8::from(self.0.header.family) == libc::AF_INET6 as u8
     }
 
-    #[allow(dead_code)]
     fn prefix(&self) -> u8 {
         self.0.header.prefix_len
     }
@@ -1013,9 +1152,41 @@ mod tests {
         let _link_cleanup = LinkCleanup(LINK_NAME);
 
         let mut handle = Handle::new().unwrap();
+        let index = handle
+            .find_link(LinkFilter::Name(LINK_NAME))
+            .await
+            .unwrap()
+            .index();
+        // An address outside the agent's configuration must survive updates.
+        handle
+            .add_addresses(index, ["198.51.100.1/24".parse().unwrap()])
+            .await
+            .unwrap();
+        handle
+            .set_addresses(
+                index,
+                &[
+                    "192.0.2.1/24".parse().unwrap(),
+                    "192.0.2.2/24".parse().unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // A guest-owned secondary may share the old primary's subnet.
+        handle
+            .add_addresses(index, ["192.0.2.9/24".parse().unwrap()])
+            .await
+            .unwrap();
+
         let iface = Interface {
             name: LINK_NAME.to_string(),
             hwAddr: NEW_MAC.to_string(),
+            IPAddresses: vec![IPAddress {
+                address: "192.0.2.3".to_string(),
+                mask: "24".to_string(),
+                ..Default::default()
+            }],
             mtu: 1500,
             ..Default::default()
         };
@@ -1028,6 +1199,72 @@ mod tests {
 
         update_result.expect("failed to update interface with a restored MAC");
         assert_eq!(observed_mac.unwrap().to_lowercase(), NEW_MAC);
+
+        async fn ipv4_addresses(handle: &Handle, index: u32) -> Vec<String> {
+            let mut ips: Vec<_> = handle
+                .list_addresses(AddressFilter::LinkIndex(index))
+                .await
+                .unwrap()
+                .iter()
+                .filter(|a| !a.is_ipv6())
+                .map(Address::address)
+                .collect();
+            ips.sort();
+            ips
+        }
+
+        assert_eq!(
+            ipv4_addresses(&handle, index).await,
+            ["192.0.2.3", "192.0.2.9", "198.51.100.1"]
+        );
+
+        let addresses = handle
+            .list_addresses(AddressFilter::LinkIndex(index))
+            .await
+            .unwrap();
+        let is_secondary = |ip: &str| {
+            addresses
+                .iter()
+                .find(|a| a.address() == ip)
+                .unwrap()
+                .is_secondary()
+        };
+        assert!(!is_secondary("192.0.2.3"));
+        assert!(is_secondary("192.0.2.9"));
+
+        // The kernel rejects a multicast IPv6 address after accepting the IPv4 one.
+        let partial = [
+            "203.0.113.1/24".parse().unwrap(),
+            "ff02::1/64".parse().unwrap(),
+        ];
+        assert!(handle.set_addresses(index, &partial).await.is_err());
+        assert!(ipv4_addresses(&handle, index)
+            .await
+            .iter()
+            .any(|ip| ip == "203.0.113.1"));
+        handle.set_addresses(index, &[]).await.unwrap();
+        assert_eq!(
+            ipv4_addresses(&handle, index).await,
+            ["192.0.2.9", "198.51.100.1"]
+        );
+
+        // Retry a failed secondary add after the managed primary is gone.
+        let ip: IpNetwork = "192.0.2.10/24".parse().unwrap();
+        let mut add = handle.handle.address().add(index, ip.ip(), ip.prefix());
+        let mut message = add.message_mut().clone();
+        message.header.prefix_len = 33;
+        handle
+            .pending_secondaries
+            .insert(index, vec![(ip, message)]);
+        assert!(handle.set_addresses(index, &[]).await.is_err());
+        let pending = handle.pending_secondaries.get_mut(&index).unwrap();
+        pending[0].1.header.prefix_len = 24;
+        handle.set_addresses(index, &[]).await.unwrap();
+        assert!(!handle.pending_secondaries.contains_key(&index));
+        assert!(ipv4_addresses(&handle, index)
+            .await
+            .iter()
+            .any(|ip| ip == "192.0.2.10"));
     }
 
     #[tokio::test]

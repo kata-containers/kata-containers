@@ -26,6 +26,7 @@ default OnlineCPUMemRequest := true
 default PauseContainerRequest := true
 default PullImageRequest := true
 default ReadStreamRequest := true
+default RebindSandboxRequest := true
 default RemoveContainerRequest := true
 default RemoveStaleVirtiofsShareMountsRequest := true
 default ReseedRandomDevRequest := true

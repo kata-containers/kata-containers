@@ -20,6 +20,20 @@ impl Empty {
     }
 }
 
+#[derive(PartialEq, Clone, Default)]
+pub struct ContainerIDMapping {
+    pub old_id: String,
+    pub new_id: String,
+}
+
+#[derive(PartialEq, Clone, Default)]
+pub struct RebindSandboxRequest {
+    pub sandbox_id: String,
+    pub containers: Vec<ContainerIDMapping>,
+    pub hostname: String,
+    pub dns: Vec<String>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq)]
 pub enum FSGroupChangePolicy {
     #[default]
@@ -376,6 +390,11 @@ pub struct WaitProcessResponse {
 pub struct ReadStreamRequest {
     pub process_id: ContainerProcessID,
     pub len: u32,
+    /// One nonzero ID per reader. Older agents ignore both IDs and
+    /// cannot replay output consumed before a disconnect.
+    pub read_session_id: u64,
+    /// Retry with the same ID before starting the next read on this stream.
+    pub read_request_id: u64,
 }
 
 #[derive(PartialEq, Clone, Default)]

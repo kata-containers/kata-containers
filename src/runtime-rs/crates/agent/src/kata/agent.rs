@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::sync::atomic::Ordering;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tracing::instrument;
@@ -26,15 +28,13 @@ impl AgentManager for KataAgent {
     #[instrument(name = "agent.start", skip_all)]
     async fn start(&self, address: &str) -> Result<()> {
         info!(sl!(), "begin to connect agent {:?}", address);
-        self.set_socket_address(address)
-            .await
-            .context("set socket")?;
-        self.connect_agent_server()
+        let connected = self
+            .connect_agent_server(address)
             .await
             .context("connect agent server")?;
-        self.start_log_forwarder()
-            .await
-            .context("connect log forwarder")?;
+        if connected {
+            self.start_log_forwarder().await?;
+        }
         Ok(())
     }
 
@@ -76,7 +76,7 @@ impl_health_service!(
 );
 
 macro_rules! impl_agent {
-    ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*) => {
+    ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*; $($retry:ident | $retry_req:ty | $retry_resp:ty | $request:ident, $supported:ident => $replay:expr),*) => {
         #[async_trait]
         impl Agent for KataAgent {
             $(async fn $name(&self, req: $req) -> Result<$resp> {
@@ -99,6 +99,54 @@ macro_rules! impl_agent {
                 let span = tracing::info_span!(concat!("agent.", stringify!($name)));
                 tracing::Instrument::instrument(result, span).await
             })*
+
+            #[instrument(name = "agent.write_stdin", skip_all)]
+            async fn write_stdin(&self, req: crate::WriteStreamRequest) -> Result<crate::WriteStreamResponse> {
+                // Wait for a planned reconnect before sending, never replay a write.
+                let _write = self.stdin_writes.read().await;
+                let client = self.reconnecting_client().await?.0;
+                let resp = client.write_stdin(new_ttrpc_ctx(0), &req.into()).await?;
+                Ok(resp.into())
+            }
+
+            async fn get_guest_details(&self, req: crate::GetGuestDetailsRequest) -> Result<crate::GuestDetailsResponse> {
+                let generation = self.reconnect_generation.load(Ordering::Acquire);
+                let (client, timeout, _) = self.get_agent_client().await.context("get client")?;
+                let request = req.into();
+                let rpc = client.get_guest_details(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &request);
+                let resp = if tracing::Span::current().is_none() {
+                    rpc.await?
+                } else {
+                    tracing::Instrument::instrument(rpc, tracing::info_span!("agent.get_guest_details")).await?
+                };
+                let mut inner = self.inner.write().await;
+                if self.reconnect_generation.load(Ordering::Acquire) == generation {
+                    inner.supports_output_replay = resp.agent_details.as_ref()
+                        .is_some_and(|d| d.extra_features.iter().any(|f| f == "output-replay"));
+                }
+                Ok(resp.into())
+            }
+
+            $(async fn $retry(&self, $request: $retry_req) -> Result<$retry_resp> {
+                let $request = $request.into();
+                let mut connection = self.reconnecting_client().await?;
+                loop {
+                    let (client, generation, $supported) = connection;
+                    let err = match client.$retry(new_ttrpc_ctx(0), &$request).await {
+                        Ok(resp) => return Ok(resp.into()),
+                        Err(err) => err,
+                    };
+                    // Retry only across a planned reset, with replay support on both sides.
+                    if !($replay) || self.reconnect_generation.load(Ordering::Acquire) == generation {
+                        return Err(err.into());
+                    }
+                    connection = self.reconnecting_client().await?;
+                    let $supported = connection.2;
+                    if !($replay) {
+                        return Err(err.into());
+                    }
+                }
+            })*
         }
     };
 }
@@ -109,14 +157,10 @@ impl_agent!(
     remove_container | crate::RemoveContainerRequest | crate::Empty | None,
     exec_process | crate::ExecProcessRequest | crate::Empty | None,
     signal_process | crate::SignalProcessRequest | crate::Empty | None,
-    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | Some(0),
     update_container | crate::UpdateContainerRequest | crate::Empty | None,
     stats_container | crate::ContainerID | crate::StatsContainerResponse | None,
     pause_container | crate::ContainerID | crate::Empty | None,
     resume_container | crate::ContainerID | crate::Empty | None,
-    write_stdin | crate::WriteStreamRequest | crate::WriteStreamResponse | Some(0),
-    read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | Some(0),
-    read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | Some(0),
     close_stdin | crate::CloseStdinRequest | crate::Empty | None,
     tty_win_resize | crate::TtyWinResizeRequest | crate::Empty | None,
     update_interface | crate::UpdateInterfaceRequest | crate::Interface | None,
@@ -125,6 +169,7 @@ impl_agent!(
     list_interfaces | crate::Empty | crate::Interfaces | None,
     list_routes | crate::Empty | crate::Routes | None,
     create_sandbox | crate::CreateSandboxRequest | crate::Empty | None,
+    rebind_sandbox | crate::RebindSandboxRequest | crate::Empty | None,
     destroy_sandbox | crate::Empty | crate::Empty | None,
     reseed_random_dev | crate::ReseedRandomDevRequest | crate::Empty | None,
     set_guest_date_time | crate::SetGuestDateTimeRequest | crate::Empty | None,
@@ -136,11 +181,14 @@ impl_agent!(
     resize_volume | crate::ResizeVolumeRequest | crate::Empty | None,
     online_cpu_mem | crate::OnlineCPUMemRequest | crate::Empty | None,
     get_metrics | crate::Empty | crate::MetricsResponse | None,
-    get_guest_details | crate::GetGuestDetailsRequest | crate::GuestDetailsResponse | None,
     add_swap | crate::AddSwapRequest | crate::Empty | None,
     add_swap_path | crate::AddSwapPathRequest | crate::Empty | None,
     set_policy | crate::SetPolicyRequest | crate::Empty | None,
-    get_diagnostic_data | crate::GetDiagnosticDataRequest | crate::GetDiagnosticDataResponse | None
+    get_diagnostic_data | crate::GetDiagnosticDataRequest | crate::GetDiagnosticDataResponse | None;
+    // Exec IDs can be reused. Only the init exit status survives cleanup.
+    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | req, _supported => req.exec_id.is_empty(),
+    read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | req, supported => supported && req.read_session_id != 0,
+    read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | req, supported => supported && req.read_session_id != 0
 );
 
 #[cfg(test)]

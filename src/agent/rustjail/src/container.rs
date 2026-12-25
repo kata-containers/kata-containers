@@ -257,6 +257,8 @@ pub struct LinuxContainer {
     pub config: Config,
     pub cgroup_manager: Arc<dyn Manager + Send + Sync>,
     pub init_process_pid: pid_t,
+    // An init wait may be retried after its reply was lost on disconnect.
+    pub init_exit_status: Option<i32>,
     pub init_process_start_time: u64,
     pub uid_map_path: String,
     pub gid_map_path: String,
@@ -1220,6 +1222,7 @@ impl BaseContainer for LinuxContainer {
 
         if p.init {
             self.init_process_pid = p.pid;
+            self.init_exit_status = None;
         }
 
         if p.init {
@@ -1736,6 +1739,24 @@ fn setid(uid: Uid, gid: Gid) -> Result<()> {
 }
 
 impl LinuxContainer {
+    // Reassert the freezer invariant for a container restored with the VM.
+    // A restored workload must already be represented as Paused in the checkpointed agent state.
+    pub fn ensure_restored_frozen(&self) -> Result<()> {
+        let status = self.status();
+        if status != ContainerState::Paused {
+            return Err(anyhow!(
+                "restored container {} status is {:?}, expected Paused",
+                self.id,
+                status
+            ));
+        }
+
+        self.cgroup_manager
+            .as_ref()
+            .freeze(FreezerState::Frozen)
+            .with_context(|| format!("freeze restored container {}", self.id))
+    }
+
     pub fn new<T: Into<String> + Display + Clone>(
         id: T,
         base: T,
@@ -1807,6 +1828,7 @@ impl LinuxContainer {
             processes: HashMap::new(),
             created: SystemTime::now(),
             init_process_pid: -1,
+            init_exit_status: None,
             init_process_start_time: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()

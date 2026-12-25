@@ -561,6 +561,27 @@ impl BindWatcher {
             || shared_path == Path::new(WATCH_MOUNT_POINT_PATH_PASSTHROUGH.trim_start_matches('/'))
     }
 
+    // The sandbox has validated unique source and target IDs.
+    pub(crate) async fn rebind_containers(
+        &self,
+        mappings: &[protos::ContainerIDMapping],
+    ) -> Result<()> {
+        let mut entries = self.sandbox_storages.lock().await;
+        for m in mappings {
+            ensure!(
+                m.old_id == m.new_id || !entries.contains_key(&m.new_id),
+                "watchable storage already registered for {}",
+                m.new_id
+            );
+        }
+        for m in mappings {
+            if let Some(storage) = entries.remove(&m.old_id) {
+                entries.insert(m.new_id.clone(), storage);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn remove_container(&self, id: &str) {
         self.sandbox_storages.lock().await.remove(id);
     }
@@ -632,6 +653,27 @@ mod tests {
     use std::fs;
     use std::thread;
     use test_utils::skip_if_not_root;
+
+    #[tokio::test]
+    async fn rebind_watchable_storage_preserves_registration() {
+        let watcher = BindWatcher::new();
+        let mapping = protos::ContainerIDMapping {
+            old_id: "old".into(),
+            new_id: "new".into(),
+            ..Default::default()
+        };
+        let mappings = std::slice::from_ref(&mapping);
+        let mut entries = watcher.sandbox_storages.lock().await;
+        entries.insert("old".into(), SandboxStorages::default());
+        entries.insert("new".into(), SandboxStorages::default());
+        drop(entries);
+        assert!(watcher.rebind_containers(mappings).await.is_err());
+        watcher.remove_container("new").await;
+        watcher.rebind_containers(mappings).await.unwrap();
+        assert!(watcher.sandbox_storages.lock().await.contains_key("new"));
+        watcher.remove_container("new").await;
+        assert!(watcher.sandbox_storages.lock().await.is_empty());
+    }
 
     fn test_watchable_mount_path(rootless_uid: Option<u32>, passthrough: bool) -> PathBuf {
         let path = if passthrough {

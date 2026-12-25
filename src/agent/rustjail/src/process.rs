@@ -23,9 +23,9 @@ use crate::pipestream::PipeStream;
 use awaitgroup::WaitGroup;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::io::{split, ReadHalf, WriteHalf};
-use tokio::sync::Mutex;
+use tokio::io::{split, AsyncReadExt, ReadHalf, WriteHalf};
 use tokio::sync::Notify;
+use tokio::sync::{watch, Mutex};
 
 macro_rules! close_process_stream {
     ($self: ident, $stream:ident, $stream_type: ident) => {
@@ -47,7 +47,72 @@ pub enum StreamType {
     ParentStderr,
 }
 
-type Reader = Arc<Mutex<ReadHalf<PipeStream>>>;
+// Runtime issues one read at a time per stream. A new request supersedes
+// the previous reply, so a retry only needs the last completed read.
+#[derive(Default)]
+struct OutputReplay {
+    session_id: u64,
+    request_id: u64,
+    data: Vec<u8>,
+}
+
+pub struct ProcessOutputReader {
+    reader: ReadHalf<PipeStream>,
+    replay: OutputReplay,
+}
+
+// Keep cached process output out of debug logs.
+impl std::fmt::Debug for ProcessOutputReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.reader.fmt(f)
+    }
+}
+
+impl ProcessOutputReader {
+    fn new(reader: ReadHalf<PipeStream>) -> Self {
+        Self {
+            reader,
+            replay: OutputReplay::default(),
+        }
+    }
+
+    pub fn record_output(&mut self, session_id: u64, request_id: u64, data: &[u8]) {
+        self.replay.session_id = session_id;
+        self.replay.request_id = request_id;
+        self.replay.data.clear();
+        if session_id != 0 {
+            self.replay.data.extend_from_slice(data);
+        }
+    }
+
+    pub async fn read_replayable(
+        &mut self,
+        len: usize,
+        session_id: u64,
+        request_id: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        let last = &self.replay;
+        if session_id != 0 && last.session_id == session_id && last.request_id == request_id {
+            if last.data.len() > len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "retry buffer too small",
+                ));
+            }
+            return Ok(last.data.clone());
+        }
+
+        let mut data = vec![0; len];
+        let count = self.reader.read(&mut data).await?;
+        data.truncate(count);
+
+        // Record the consumed bytes before yielding or returning the reply.
+        self.record_output(session_id, request_id, &data);
+        Ok(data)
+    }
+}
+
+type Reader = Arc<Mutex<ProcessOutputReader>>;
 type Writer = Arc<Mutex<WriteHalf<PipeStream>>>;
 
 #[derive(Debug)]
@@ -104,6 +169,9 @@ pub struct Process {
     writers: HashMap<StreamType, Writer>,
 
     pub proc_io: Option<ProcessIo>,
+
+    // The VM snapshot contains the source shim's in-flight output RPC handlers.
+    output_generation_tx: watch::Sender<u64>,
 }
 
 pub trait ProcessOperations {
@@ -139,6 +207,7 @@ impl Process {
     ) -> Result<Self> {
         let logger = logger.new(o!("subsystem" => "process"));
         let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
+        let (output_generation_tx, _) = watch::channel(0);
 
         let mut p = Process {
             exec_id: String::from(id),
@@ -160,6 +229,7 @@ impl Process {
             oci: ocip.clone(),
             logger: logger.clone(),
             term_exit_notifier: Arc::new(Notify::new()),
+            output_generation_tx,
             readers: HashMap::new(),
             writers: HashMap::new(),
             proc_io,
@@ -197,6 +267,15 @@ impl Process {
     pub fn notify_term_close(&mut self) {
         let notify = self.term_exit_notifier.clone();
         notify.notify_waiters();
+    }
+
+    pub fn subscribe_output_generation(&self) -> watch::Receiver<u64> {
+        self.output_generation_tx.subscribe()
+    }
+
+    pub fn invalidate_output_readers(&self) {
+        self.output_generation_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub async fn close_stdin(&mut self) {
@@ -237,7 +316,7 @@ impl Process {
         let stream = PipeStream::from_fd(fd);
 
         let (reader, writer) = split(stream);
-        let reader = Arc::new(Mutex::new(reader));
+        let reader = Arc::new(Mutex::new(ProcessOutputReader::new(reader)));
         let writer = Arc::new(Mutex::new(writer));
 
         self.readers.insert(stream_type.clone(), reader.clone());

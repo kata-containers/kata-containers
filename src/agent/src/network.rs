@@ -8,7 +8,7 @@ use nix::mount::{self, MsFlags};
 use oci_spec::runtime::{Mount, Spec};
 use slog::Logger;
 use std::fs;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path;
 
 const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
@@ -117,6 +117,50 @@ fn copy_sandbox_files_into(
     Ok(())
 }
 
+// A running container bind-mounts the original bundle inode. Only refresh
+// copies that still contain the old template, preserving workload edits.
+pub fn refresh_sandbox_file(
+    spec: &Spec,
+    bundle: &path::Path,
+    filename: &str,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let target = bundle.join(filename);
+    let destination = path::Path::new("/etc").join(filename);
+
+    if !spec.mounts().iter().flatten().any(|mount| {
+        mount.source().as_ref() == Some(&target)
+            && mount.destination() == &destination
+            && is_bind_mount(mount)
+    }) {
+        return Ok(());
+    }
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&target)
+        .context("open private sandbox file")?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "invalid private sandbox file"
+    );
+
+    if meta.len() == old.len() as u64 {
+        let mut content = vec![0; old.len()];
+        file.read_exact_at(&mut content, 0)?;
+        if content == old.as_bytes() {
+            file.write_all_at(new.as_bytes(), 0)?;
+            file.set_len(new.len() as u64)?;
+        }
+    }
+
+    Ok(())
+}
+
 // Network describes a sandbox network, includings its dns
 // related information.
 #[derive(Debug, Default)]
@@ -131,6 +175,14 @@ impl Network {
 
     pub fn set_dns(&mut self, dns: String) {
         self.dns.push(dns);
+    }
+
+    pub fn dns(&self) -> &[String] {
+        &self.dns
+    }
+
+    pub fn reset_dns(&mut self, dns: Vec<String>) {
+        self.dns = dns;
     }
 }
 
@@ -154,12 +206,7 @@ fn do_setup_guest_dns(logger: Logger, dns_list: &[String], src: &str, dst: &str)
         return Ok(());
     }
 
-    // write DNS to file
-    let content = dns_list
-        .iter()
-        .map(|x| x.trim())
-        .collect::<Vec<&str>>()
-        .join("\n");
+    let content = dns_content(dns_list);
 
     // make sure the src file's parent path exist.
     let file_path = path::Path::new(src);
@@ -182,6 +229,18 @@ fn do_setup_guest_dns(logger: Logger, dns_list: &[String], src: &str, dst: &str)
         .map_err(|err| anyhow!(err).context("failed to setup guest DNS"))?;
 
     Ok(())
+}
+
+pub fn update_guest_dns(content: &str) -> Result<()> {
+    fs::create_dir_all(KATA_GUEST_SANDBOX_DIR)?;
+    fs::write(KATA_GUEST_SANDBOX_DNS_FILE, content).map_err(Into::into)
+}
+
+pub fn dns_content(dns: &[String]) -> String {
+    dns.iter()
+        .map(|entry| entry.trim())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -462,5 +521,29 @@ mod tests {
 
         // umount /etc/resolv.conf
         let _ = mount::umount(dst_filename);
+    }
+
+    #[test]
+    fn refresh_preserves_mounted_inodes_and_workload_edits() {
+        let sandbox = tempdir().unwrap();
+        let bundle = tempdir().unwrap();
+        let mut spec = sandbox_file_mounts(sandbox.path());
+        for name in ["hostname", "resolv.conf"] {
+            fs::write(sandbox.path().join(name), "original").unwrap();
+        }
+        copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).unwrap();
+        let mounted = File::open(bundle.path().join("hostname")).unwrap();
+        let resolver = bundle.path().join("resolv.conf");
+        fs::write(&resolver, "modified").unwrap();
+        for name in ["hostname", "resolv.conf"] {
+            refresh_sandbox_file(&spec, bundle.path(), name, "original", "new").unwrap();
+        }
+        assert_eq!(std::io::read_to_string(mounted).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&resolver).unwrap(), "modified");
+        fs::remove_file(&resolver).unwrap();
+        std::os::unix::fs::symlink(sandbox.path().join("resolv.conf"), &resolver).unwrap();
+        assert!(
+            refresh_sandbox_file(&spec, bundle.path(), "resolv.conf", "original", "new").is_err()
+        );
     }
 }

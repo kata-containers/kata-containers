@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 use std::{thread, time};
 
@@ -47,6 +47,8 @@ use crate::pci;
 use crate::storage::StorageDeviceGeneric;
 use crate::uevent::{Uevent, UeventMatcher};
 use crate::watcher::BindWatcher;
+
+mod restore;
 
 /// Errors that can occur when looking up processes in the sandbox.
 #[derive(Debug, Error)]
@@ -117,12 +119,17 @@ impl StorageState {
 
 pub type PciHostGuestMapping = HashMap<pci::Address, pci::Address>;
 
+// Queued events follow this container instance across ID changes.
+pub type OomContainerId = Arc<RwLock<String>>;
+
 #[derive(Debug)]
 pub struct Sandbox {
     pub logger: Logger,
     pub id: String,
     pub hostname: String,
     pub containers: HashMap<String, LinuxContainer>,
+    creating: HashMap<String, Weak<()>>,
+    pub oom_ids: HashMap<String, OomContainerId>,
     pub network: Network,
     pub mounts: Vec<String>,
     pub container_mounts: HashMap<String, Vec<String>>,
@@ -140,8 +147,8 @@ pub struct Sandbox {
     pub sender: Option<tokio::sync::oneshot::Sender<i32>>,
     pub rtnl: Handle,
     pub hooks: Option<Hooks>,
-    pub event_rx: Arc<Mutex<Receiver<String>>>,
-    pub event_tx: Option<Sender<String>>,
+    pub event_rx: Arc<Mutex<Receiver<OomContainerId>>>,
+    pub event_tx: Option<Sender<OomContainerId>>,
     pub bind_watcher: BindWatcher,
     pub pcimap: HashMap<String, PciHostGuestMapping>,
     pub devcg_info: Arc<RwLock<DevicesCgroupInfo>>,
@@ -152,7 +159,7 @@ impl Sandbox {
     pub fn new(logger: &Logger) -> Result<Self> {
         let fs_type = get_mount_fs_type("/")?;
         let logger = logger.new(o!("subsystem" => "sandbox"));
-        let (tx, rx) = channel::<String>(100);
+        let (tx, rx) = channel(100);
         let event_rx = Arc::new(Mutex::new(rx));
 
         Ok(Sandbox {
@@ -161,6 +168,8 @@ impl Sandbox {
             hostname: String::new(),
             network: Network::new(),
             containers: HashMap::new(),
+            creating: HashMap::new(),
+            oom_ids: HashMap::new(),
             mounts: Vec::new(),
             container_mounts: HashMap::new(),
             container_verity_devices: HashMap::new(),
@@ -328,6 +337,18 @@ impl Sandbox {
         Ok(())
     }
 
+    // Only the create future owns the reservation. Cancellation releases it
+    // without needing to take the sandbox lock in Drop.
+    pub(crate) fn reserve_create(&mut self, cid: &str) -> Result<Arc<()>> {
+        self.creating.retain(|_, token| token.strong_count() != 0);
+        if self.creating.contains_key(cid) {
+            return Err(anyhow!("container {cid} is being created"));
+        }
+        let token = Arc::new(());
+        self.creating.insert(cid.to_owned(), Arc::downgrade(&token));
+        Ok(token)
+    }
+
     pub fn add_container(&mut self, c: LinuxContainer) {
         self.containers.insert(c.id.clone(), c);
     }
@@ -489,7 +510,7 @@ impl Sandbox {
     }
 
     #[instrument]
-    pub async fn run_oom_event_monitor(&self, mut rx: Receiver<String>, container_id: String) {
+    pub async fn run_oom_event_monitor(&mut self, mut rx: Receiver<String>, container_id: String) {
         let logger = self.logger.clone();
         let tx = match self.event_tx.as_ref() {
             Some(v) => v.clone(),
@@ -502,6 +523,11 @@ impl Sandbox {
             }
         };
 
+        let id = self
+            .oom_ids
+            .entry(container_id.clone())
+            .or_insert_with(|| Arc::new(RwLock::new(container_id)))
+            .clone();
         tokio::spawn(async move {
             loop {
                 let event = rx.recv().await;
@@ -510,7 +536,7 @@ impl Sandbox {
                     return;
                 }
                 info!(logger, "got an OOM event {:?}", event);
-                if let Err(e) = tx.send(container_id.clone()).await {
+                if let Err(e) = tx.send(id.clone()).await {
                     error!(logger, "failed to send message: {:?}", e);
                 }
             }
@@ -975,6 +1001,7 @@ mod tests {
         );
 
         let spec = SpecBuilder::default()
+            .process(oci::Process::default())
             .linux(
                 LinuxBuilder::default()
                     .cgroups_path(cgroups_path)

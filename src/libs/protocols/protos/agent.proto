@@ -65,6 +65,7 @@ service AgentService {
 
 	// misc (TODO: some rpcs can be replaced by hyperstart-exec)
 	rpc CreateSandbox(CreateSandboxRequest) returns (google.protobuf.Empty);
+	rpc RebindSandbox(RebindSandboxRequest) returns (google.protobuf.Empty);
 	rpc DestroySandbox(DestroySandboxRequest) returns (google.protobuf.Empty);
 	rpc OnlineCPUMem(OnlineCPUMemRequest) returns (google.protobuf.Empty);
 	rpc ReseedRandomDev(ReseedRandomDevRequest) returns (google.protobuf.Empty);
@@ -275,6 +276,9 @@ message ReadStreamRequest {
 	string container_id = 1;
 	string exec_id = 2;
 	uint32 len = 3;
+	// Reuse both IDs on retry. A zero session keeps legacy pipe reads.
+	fixed64 read_session_id = 4;
+	uint64 read_request_id = 5;
 }
 
 message ReadStreamResponse {
@@ -651,4 +655,17 @@ message MemAgentCompactConfig {
 	optional uint32 compact_order = 6;
 	optional uint64 compact_threshold = 7;
 	optional uint64 compact_force_times = 8;
+}
+
+message ContainerIDMapping {
+	string old_id = 1;
+	string new_id = 2;
+	reserved 3 to 7;
+}
+
+message RebindSandboxRequest {
+	string sandbox_id = 1;
+	repeated ContainerIDMapping containers = 2;
+	string hostname = 3;
+	repeated string dns = 4;
 }
