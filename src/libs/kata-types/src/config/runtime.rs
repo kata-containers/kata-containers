@@ -226,13 +226,17 @@ pub struct Runtime {
     /// which is defined by the cluster admin, and its location is:
     /// ${KubeletRootDir}/pod-resources/kubelet.sock
 
-    /// cold_plug_vfio (see hypervisor config) acts as a feature gate:
+    /// cold_plug_vfio (see hypervisor config) acts as a feature gate for
+    /// hypervisors that require PCIe port topology:
     ///      cold_plug_vfio = "no-port" (default) => no cold plug
     ///      cold_plug_vfio != "no-port" AND pod_resource_api_sock = "" => need
     ///              explicit CDI annotation for cold plug (applies mainly
     ///              to non-k8s cases)
     ///      cold_plug_vfio != "no-port" AND pod_resource_api_sock != "" => kubelet
     ///              based cold plug.
+    /// Hypervisors with a flat PCI root bus (e.g. Dragonball) cold-plug VFIO
+    /// devices directly on the root bus by default and do not require
+    /// cold_plug_vfio to be configured.
     #[serde(default)]
     pub pod_resource_api_sock: String,
 }

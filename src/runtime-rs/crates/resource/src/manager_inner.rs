@@ -667,7 +667,22 @@ impl ResourceManagerInner {
             }
         }
 
+        // Sandbox-level cold-plugged VFIO PCI devices (e.g. GPUs passed via
+        // cold plug) are already present in the guest and have their slot read
+        // back after boot. Add their BDFs so a container's matching /dev/vfio/*
+        // node skips the hot-plug path below.
+        for (bdf, guest_pci_path) in
+            hypervisor::device::device_manager::list_cold_plugged_vfio_bdfs(&self.device_manager)
+                .await
+        {
+            cold_plug_bdfs.entry(bdf).or_insert(guest_pci_path);
+        }
+
         let linux_devices = linux.devices().clone().unwrap_or_default();
+        // A cold-plugged device can appear under several nodes (legacy IOMMU
+        // group and IOMMUFD cdev); the guest only needs one agent entry.
+        let mut seen_cold_plug_bdfs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for d in linux_devices.iter() {
             match d.typ() {
                 LinuxDeviceType::B => {
@@ -765,6 +780,16 @@ impl ResourceManagerInner {
                         .into_iter()
                         .find(|bdf| cold_plug_bdfs.contains_key(bdf));
                     if let Some(host_bdf) = matched_bdf {
+                        if !seen_cold_plug_bdfs.insert(host_bdf.clone()) {
+                            debug!(
+                                sl!(),
+                                "handler_devices: cold-plugged VFIO device already added under \
+                                 another node, skipping duplicate";
+                                "host_bdf" => &host_bdf,
+                                "host_path" => &host_path,
+                            );
+                            continue;
+                        }
                         // unwrap: contains_key above guarantees presence
                         let maybe_guest_path = cold_plug_bdfs.get(&host_bdf).unwrap();
                         if let Some(guest_pci_path) = maybe_guest_path {

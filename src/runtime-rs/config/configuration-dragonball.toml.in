@@ -107,6 +107,9 @@ default_maxvcpus = @DEFMAXVCPUS_DB@
 # As Dragonball VMM does not support PCI hotplug options, it should be set 0.
 default_bridges = @DEF_DGB_BRIDGES@
 
+# Dragonball exposes a flat PCI root bus and cold-plugs VFIO devices (e.g.
+# GPUs) directly on it by default, so cold_plug_vfio does not need to be set.
+
 # Reclaim guest freed memory.
 # Enabling this will result in the VM balloon device having f_reporting=on set.
 # Then the hypervisor will use it to reclaim guest freed memory.
@@ -626,6 +629,11 @@ sandbox_bind_mounts = @DEFBINDMOUNTS@
 # to the hypervisor.
 # (default: /run/kata-containers/dans)
 dan_conf = "@DEFDANCONF@"
+
+# pod_resource_api_sock specifies the unix socket for the Kubelet's PodResource API endpoint.
+# When set, the runtime can cold-plug devices discovered via the Pod Resources API.
+# Path is typically under kubelet root-dir.
+pod_resource_api_sock = ""
 
 # If enabled, the runtime will attempt to use fd passthrough feature for process io.
 # Note: this feature is only supported by the Dragonball hypervisor.

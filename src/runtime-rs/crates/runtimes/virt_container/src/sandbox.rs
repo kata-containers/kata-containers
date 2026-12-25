@@ -736,24 +736,41 @@ impl VirtSandbox {
         }
     }
 
+    /// Resolve the PCIe port to cold-plug VFIO devices onto, or `None` when
+    /// cold-plug is disabled.
+    ///
+    /// Hypervisors with a flat PCI root bus (Dragonball) always attach
+    /// cold-plugged VFIO devices directly to the root bus, so they do not need
+    /// `cold_plug_vfio` to be configured. Other hypervisors rely on root/switch
+    /// port topology: `cold_plug_vfio = "root-port"` enables cold-plug, while
+    /// `"no-port"` or an empty value leaves it disabled.
+    async fn cold_plug_vfio_port(&self) -> Result<Option<PCIePort>> {
+        if self.hypervisor.supports_flat_pci_root() {
+            return Ok(Some(PCIePort::NoPort));
+        }
+
+        let hypervisor_config = self.hypervisor.hypervisor_config().await;
+        let cold_plug_vfio = &hypervisor_config.device_info.cold_plug_vfio;
+        if cold_plug_vfio.is_empty() {
+            return Ok(None);
+        }
+        match cold_plug_vfio.as_str() {
+            "root-port" => Ok(Some(PCIePort::RootPort)),
+            "no-port" => Ok(None),
+            other => Err(anyhow!(
+                "unsupported cold_plug_vfio value {:?}; only \"root-port\" and \"no-port\" are supported",
+                other
+            )),
+        }
+    }
+
     async fn prepare_coldplug_cdi_devices(
         &self,
         sandbox_config: &SandboxConfig,
     ) -> Result<Vec<ResourceConfig>> {
-        let hypervisor_config = self.hypervisor.hypervisor_config().await;
-        let cold_plug_vfio = &hypervisor_config.device_info.cold_plug_vfio;
-        if cold_plug_vfio.is_empty() || cold_plug_vfio == "no-port" {
-            return Ok(Vec::new());
-        }
-
-        let port = match cold_plug_vfio.as_str() {
-            "root-port" => PCIePort::RootPort,
-            other => {
-                return Err(anyhow!(
-                    "unsupported cold_plug_vfio value {:?}; only \"root-port\" is supported",
-                    other
-                ))
-            }
+        let port = match self.cold_plug_vfio_port().await? {
+            Some(p) => p,
+            None => return Ok(Vec::new()),
         };
 
         let config = self.resource_manager.config().await;
@@ -829,26 +846,15 @@ impl VirtSandbox {
     // Fallback cold-plug path for standalone containers (e.g. `ctr --device /dev/vfio/0`).
     // Reads the OCI spec from the bundle and cold-plugs any VFIO char devices found in
     // linux.devices before VM boot, mirroring Go's coldOrHotPlugVFIO().
-    // Returns empty when the pod resources API path already handles devices (K8s) or
-    // when cold_plug_vfio is not configured.
+    // Returns empty when cold-plug is disabled for this hypervisor or when no raw
+    // VFIO devices are requested.
     async fn prepare_coldplug_raw_vfio_devices(
         &self,
         sandbox_config: &SandboxConfig,
     ) -> Result<Vec<ResourceConfig>> {
-        let hypervisor_config = self.hypervisor.hypervisor_config().await;
-        let cold_plug_vfio = &hypervisor_config.device_info.cold_plug_vfio;
-        if cold_plug_vfio.is_empty() || cold_plug_vfio == "no-port" {
-            return Ok(Vec::new());
-        }
-
-        let port = match cold_plug_vfio.as_str() {
-            "root-port" => PCIePort::RootPort,
-            other => {
-                return Err(anyhow!(
-                    "unsupported cold_plug_vfio value {:?}; only \"root-port\" is supported",
-                    other
-                ))
-            }
+        let port = match self.cold_plug_vfio_port().await? {
+            Some(p) => p,
+            None => return Ok(Vec::new()),
         };
 
         let bundle = &sandbox_config.state.bundle;
