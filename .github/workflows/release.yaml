@@ -276,7 +276,7 @@ jobs:
 
   upload-kata-tools-static-tarball:
     name: upload-kata-tools-static-tarball (${{ matrix.arch }})
-    needs: [build-and-push-assets-amd64, build-and-push-assets-s390x]
+    needs: [build-and-push-assets-amd64, build-and-push-assets-arm64, build-and-push-assets-s390x]
     permissions:
       contents: write # needed for the `gh release` commands
     runs-on: ubuntu-24.04
@@ -285,6 +285,7 @@ jobs:
       matrix:
         arch:
           - amd64
+          - arm64
           - s390x
     steps:
       - name: Checkout repository
