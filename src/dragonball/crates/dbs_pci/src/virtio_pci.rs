@@ -34,7 +34,7 @@ use super::pci_common_config::{VirtioPciCommonConfig, VirtioPciCommonConfigState
 use dbs_virtio_devices::{TYPE_BLOCK, TYPE_NET};
 
 use dbs_interrupt::{
-    InterruptNotifier, VirtioInterruptType, VirtioNotifierMsix, VIRTQ_MSI_NO_VECTOR,
+    InterruptIndex, InterruptNotifier, VirtioInterruptType, VirtioNotifierMsix, VIRTQ_MSI_NO_VECTOR,
 };
 
 use crate::ArcMutexBoxDynVirtioDevice;
@@ -319,8 +319,45 @@ pub enum VirtioPciDeviceError {
 
     #[error("failed to upgrade pci device bus since it is already dropped")]
     BusIsDropped,
+
+    #[error("snapshot state does not match device: {0}")]
+    StateMismatch(&'static str),
+
+    #[error("cannot restore onto an already-activated device")]
+    AlreadyActivated,
+
+    #[error("failed to restore virtio queue: {0:?}")]
+    RestoreQueue(#[source] dbs_virtio_devices::Error),
+
+    #[error("failed to restore MSI-X state: {0}")]
+    RestoreMsix(#[source] std::io::Error),
+
+    #[error("failed to restore PCI configuration: {0:?}")]
+    RestoreConfiguration(#[source] crate::Error),
+
+    #[error("failed to replay device activation: {0:?}")]
+    RestoreActivate(#[source] ActivateError),
 }
 pub type Result<T> = std::result::Result<T, VirtioPciDeviceError>;
+
+impl From<VirtioPciDeviceError> for dbs_virtio_devices::Error {
+    fn from(err: VirtioPciDeviceError) -> Self {
+        match err {
+            VirtioPciDeviceError::StateMismatch(_) | VirtioPciDeviceError::AlreadyActivated => {
+                dbs_virtio_devices::Error::InvalidInput
+            }
+            VirtioPciDeviceError::RestoreQueue(e) => e,
+            VirtioPciDeviceError::RestoreMsix(e) => dbs_virtio_devices::Error::IOError(e),
+            VirtioPciDeviceError::RestoreActivate(e) => {
+                dbs_virtio_devices::Error::ActivateError(Box::new(e))
+            }
+            other => {
+                error!("virtio-pci snapshot restore failed: {:?}", other);
+                dbs_virtio_devices::Error::InternalError
+            }
+        }
+    }
+}
 
 pub struct VirtioPciDeviceState<AS: GuestAddressSpace + Clone + 'static, Q: QueueT> {
     vm_as: AS,
@@ -708,6 +745,190 @@ where
             .upgrade()
             .ok_or(VirtioPciDeviceError::BusIsDropped)?
             .bus_id())
+    }
+}
+
+impl<
+        AS: GuestAddressSpace + Clone + 'static + Send + Sync,
+        Q: QueueT + Clone + Send + Sync + 'static,
+        R: 'static + GuestMemoryRegion + Send + Sync,
+    > VirtioPciDevice<AS, Q, R>
+{
+    /// Capture the transport state of this virtio-PCI device for a snapshot.
+    ///
+    /// The virtual machine must be paused when this is called. Locks are taken
+    /// in the order state -> common_config -> msix -> configuration; the
+    /// paused-VM precondition means no guest write can interleave. The ISR is
+    /// read with a plain load, never through `read_bar` (which clears it).
+    pub fn save_state(&self) -> crate::persist::VirtioPciTransportState {
+        let state = self.state();
+        let common_config = self.common_config();
+        let msix = self.msix_state();
+        // Capture per-vector MSI-X pending bits from the interrupt group's
+        // irqfds: a completion that fired while a vector was masked leaves a
+        // pending bit there, not in the table/enable/mask state. The peek is
+        // non-destructive and the VM is paused, so the state is stable. The
+        // intr_mgr guard is released before the configuration lock below.
+        let msix_pending = match (msix.enabled(), self.intr_mgr().get_group()) {
+            (true, Some(group)) => (0..msix.table_entries.len() as InterruptIndex)
+                .map(|idx| group.get_pending_state(idx))
+                .collect(),
+            _ => vec![false; msix.table_entries.len()],
+        };
+        crate::persist::VirtioPciTransportState {
+            common_config: common_config.state(),
+            queues: state.queues.iter().map(|q| q.save_state()).collect(),
+            msix_table: msix.table_entries.clone(),
+            msix_enabled: msix.enabled(),
+            msix_masked: msix.masked(),
+            config_space: self.configuration.lock().unwrap().save_state(),
+            device_activated: self.device_activated.load(Ordering::SeqCst),
+            interrupt_status: self.interrupt_status.load(Ordering::SeqCst) as u32,
+            msix_pending,
+        }
+    }
+
+    /// Restore transport state onto a freshly created, never-activated device
+    /// built from the same configuration and resources, replaying device
+    /// activation if the guest had activated it. Must run before the vCPUs
+    /// resume.
+    ///
+    /// Ordering mirrors the MMIO transport restore: config space and BARs
+    /// first (ioevent registration reads the BAR address), then queues, then
+    /// common configuration (replaced before activation so notifiers share the
+    /// restored MSI-X vector Arcs), then MSI-X (before activation, since
+    /// `set_msg_ctl` resets the interrupt manager), then activation last.
+    pub fn restore_state(&self, state: &crate::persist::VirtioPciTransportState) -> Result<()> {
+        if self.device_activated.load(Ordering::SeqCst)
+            || self.ioevent_registered.load(Ordering::SeqCst)
+        {
+            return Err(VirtioPciDeviceError::AlreadyActivated);
+        }
+
+        // Validate shapes before touching any state. The queue count includes
+        // the control queue (appended last by create_queues). msix_queues must
+        // match it because the guest indexes it by queue_select unchecked.
+        if self.state().queues.len() != state.queues.len() {
+            return Err(VirtioPciDeviceError::StateMismatch("queue count mismatch"));
+        }
+        if state.common_config.msix_queues.len() != state.queues.len() {
+            return Err(VirtioPciDeviceError::StateMismatch(
+                "msix_queues length does not match queue count",
+            ));
+        }
+        if state.msix_table.len() != self.msix_num as usize {
+            return Err(VirtioPciDeviceError::StateMismatch(
+                "MSI-X table size mismatch",
+            ));
+        }
+
+        // Config space + BARs first: activate() registers ioeventfds at
+        // config_bar_addr(), which reads the restored BAR address.
+        self.configuration
+            .lock()
+            .unwrap()
+            .restore_state(&state.config_space)
+            .map_err(VirtioPciDeviceError::RestoreConfiguration)?;
+
+        // BAR-stability guard: the IoManager trap and the bus resource pool are
+        // keyed to the originally allocated settings-BAR range. If the guest
+        // had relocated it, restoring that address would route common-config
+        // and notify accesses into a hole. Refuse loudly rather than corrupt
+        // silently; arbitrary guest BAR reassignment is out of scope.
+        let bar_base = match self.setting_bar_res {
+            Resource::MmioAddressRange { base, .. } => base,
+            _ => return Err(VirtioPciDeviceError::MissingSettingBarResource),
+        };
+        if self.config_bar_addr() != bar_base {
+            return Err(VirtioPciDeviceError::StateMismatch(
+                "guest relocated the settings BAR; restore requires a stable BAR address",
+            ));
+        }
+
+        // Restore queues directly on the QueueT objects. Replaying register
+        // writes would be dropped: with_queue_mut enforces the FEATURES_OK ->
+        // DRIVER_OK window and set_driver_status is additive-only.
+        {
+            let mut dev_state = self.state();
+            for (queue, queue_state) in dev_state.queues.iter_mut().zip(state.queues.iter()) {
+                queue
+                    .restore_state(queue_state)
+                    .map_err(VirtioPciDeviceError::RestoreQueue)?;
+            }
+        }
+
+        // Replace common_config before activation so the notifiers built by
+        // activate() share the restored msix_config/msix_queues Arcs. This also
+        // restores driver_status (including DRIVER_OK) and config_generation.
+        *self.common_config() = VirtioPciCommonConfig::new(state.common_config.clone());
+
+        self.interrupt_status
+            .store(state.interrupt_status as usize, Ordering::SeqCst);
+
+        // MSI-X before activation: set_msg_ctl's false->true path resets and
+        // re-enables the interrupt manager. Doing it after activate() would
+        // reset the group the freshly built notifiers hold.
+        {
+            let mut msix = self.msix_state();
+            msix.restore_table(&state.msix_table)
+                .map_err(VirtioPciDeviceError::RestoreMsix)?;
+            let msg_ctl = (self.msix_num - 1)
+                | if state.msix_masked {
+                    crate::msix::FUNCTION_MASK_MASK
+                } else {
+                    0
+                }
+                | if state.msix_enabled {
+                    crate::msix::MSIX_ENABLE_MASK
+                } else {
+                    0
+                };
+            msix.set_msg_ctl(msg_ctl, &mut self.intr_mgr())
+                .map_err(VirtioPciDeviceError::RestoreMsix)?;
+            // Update the guest-visible MsixCap shadow. MsixCap::write_u8 only
+            // honors the mask/enable byte, so the read-only table-size bits
+            // stay intact.
+            let mut buf = [0u8; 2];
+            LittleEndian::write_u16(&mut buf, msg_ctl);
+            self.configuration
+                .lock()
+                .unwrap()
+                .write_config((self.msix_cap_reg_idx * 4 + 2) as usize, &buf);
+        }
+
+        // Activation last: queues are valid, the BAR address is restored, and
+        // the interrupt group is enabled, so activate() can register ioeventfds
+        // and hand the device its config.
+        if state.device_activated {
+            self.activate()
+                .map_err(VirtioPciDeviceError::RestoreActivate)?;
+            // Re-signal ready queues. A snapshot taken after the guest kicked a
+            // queue but before the device consumed its descriptors leaves
+            // pending work in the restored ring, while the freshly created queue
+            // eventfd is empty and the replayed handler only waits on it. Without
+            // a kick the guest's outstanding request would stall indefinitely.
+            // An extra notification on an already-drained queue is harmless.
+            for queue in self.state().queues.iter() {
+                if queue.queue.ready() {
+                    let _ = queue.eventfd.write(1);
+                }
+            }
+        }
+
+        // Replay MSI-X pending bits captured at save. The freshly created
+        // destination irqfds start empty, so a completion that was pending on a
+        // masked vector would otherwise be lost when the guest unmasks it.
+        // Triggering the vector re-establishes the pending bit (delivered
+        // immediately if the vector is unmasked). The group is enabled by the
+        // MSI-X replay above.
+        if let Some(group) = self.intr_mgr().get_group() {
+            for (idx, pending) in state.msix_pending.iter().enumerate() {
+                if *pending {
+                    let _ = group.trigger(idx as InterruptIndex);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1553,6 +1774,104 @@ pub(crate) mod tests {
         assert_eq!(get_driver_status(&mut d), DEVICE_STATUS_DRIVER_OK);
         assert!(d.is_driver_ready());
         assert!(d.device_activated.load(Ordering::SeqCst));
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn test_virtio_pci_save_restore() {
+        skip_if_kvm_unaccessable!();
+        let mut src: VirtioPciDevice<_, _, _> = get_pci_device();
+
+        // Program MSI-X before activation, like a real guest initializing the
+        // device: table entry 0 (address/data, unmasked), then enable.
+        let mut buf = [0u8; 4];
+        LittleEndian::write_u32(&mut buf, 0xfee0_0000);
+        src.write(IoAddress(0), IoAddress(MSIX_TABLE_BAR_OFFSET), &buf);
+        LittleEndian::write_u32(&mut buf, 0x41);
+        src.write(IoAddress(0), IoAddress(MSIX_TABLE_BAR_OFFSET + 0x8), &buf);
+        LittleEndian::write_u16(&mut buf[..2], crate::msix::MSIX_ENABLE_MASK);
+        src.write_config(src.msix_cap_reg_idx * 4 + 2, &buf[..2]);
+        assert!(src.msix_state().enabled());
+
+        activate_device(&mut src);
+        assert!(src.device_activated.load(Ordering::SeqCst));
+
+        // Simulate a guest kick whose descriptors were not yet consumed: the
+        // restored ring carries pending work but a fresh queue eventfd is empty.
+        src.state().queues[0].queue.set_next_avail(1);
+
+        let saved = src.save_state();
+        // serde round-trip must preserve the state exactly.
+        let json = serde_json::to_string(&saved).unwrap();
+        let saved: crate::persist::VirtioPciTransportState = serde_json::from_str(&json).unwrap();
+
+        // Restore onto a fresh, never-activated device.
+        let dst: VirtioPciDevice<_, _, _> = get_pci_device();
+        dst.restore_state(&saved).unwrap();
+        assert!(dst.device_activated.load(Ordering::SeqCst));
+        assert!(dst.ioevent_registered.load(Ordering::SeqCst));
+        assert!(dst.intr_mgr().get_group().is_some());
+        assert!(dst.msix_state().enabled());
+        // The restored ready queue was re-signaled so the handler processes the
+        // pending descriptor instead of waiting on an empty eventfd.
+        assert_eq!(dst.state().queues[0].eventfd.read().unwrap(), 1);
+        assert_eq!(dst.save_state(), saved);
+
+        // Restoring onto an already-activated device is refused.
+        assert!(matches!(
+            dst.restore_state(&saved),
+            Err(VirtioPciDeviceError::AlreadyActivated)
+        ));
+
+        // A truncated queue list is refused before any state is touched.
+        let fresh: VirtioPciDevice<_, _, _> = get_pci_device();
+        let mut bad = saved.clone();
+        bad.queues.pop();
+        assert!(matches!(
+            fresh.restore_state(&bad),
+            Err(VirtioPciDeviceError::StateMismatch(_))
+        ));
+
+        // A truncated MSI-X table is refused.
+        let fresh2: VirtioPciDevice<_, _, _> = get_pci_device();
+        let mut bad2 = saved.clone();
+        bad2.msix_table.pop();
+        assert!(matches!(
+            fresh2.restore_state(&bad2),
+            Err(VirtioPciDeviceError::StateMismatch(_))
+        ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_virtio_pci_msix_pending_restore() {
+        skip_if_kvm_unaccessable!();
+        let mut src: VirtioPciDevice<_, _, _> = get_pci_device();
+        let mut buf = [0u8; 4];
+        LittleEndian::write_u32(&mut buf, 0xfee0_0000);
+        src.write(IoAddress(0), IoAddress(MSIX_TABLE_BAR_OFFSET), &buf);
+        LittleEndian::write_u32(&mut buf, 0x41);
+        src.write(IoAddress(0), IoAddress(MSIX_TABLE_BAR_OFFSET + 0x8), &buf);
+        LittleEndian::write_u16(&mut buf[..2], crate::msix::MSIX_ENABLE_MASK);
+        src.write_config(src.msix_cap_reg_idx * 4 + 2, &buf[..2]);
+        activate_device(&mut src);
+
+        // Mask vector 0 and trigger it: the completion is pending in the irqfd,
+        // not represented by the table entries or the enable/mask flags.
+        LittleEndian::write_u32(&mut buf, 1);
+        src.write(IoAddress(0), IoAddress(MSIX_TABLE_BAR_OFFSET + 0xc), &buf);
+        assert!(src.msix_state().table_entries[0].masked());
+        src.intr_mgr().get_group().unwrap().trigger(0).unwrap();
+
+        let saved = src.save_state();
+        assert_eq!(saved.msix_pending.len(), saved.msix_table.len());
+        assert!(saved.msix_pending[0]);
+
+        // The pending bit is replayed into the freshly created destination
+        // irqfd, so unmasking after restore delivers the completed interrupt.
+        let dst: VirtioPciDevice<_, _, _> = get_pci_device();
+        dst.restore_state(&saved).unwrap();
+        assert!(dst.intr_mgr().get_group().unwrap().get_pending_state(0));
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

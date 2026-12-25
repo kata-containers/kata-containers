@@ -24,7 +24,7 @@ use vm_memory::{GuestAddressSpace, GuestMemoryRegion};
 use crate::ArcMutexBoxDynVirtioDevice;
 use dbs_virtio_devices::{VirtioQueueConfig, DEVICE_DRIVER_OK, DEVICE_FAILED, DEVICE_FEATURES_OK};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VirtioPciCommonConfigState {
     pub driver_status: u8,
     pub config_generation: u8,
@@ -131,9 +131,8 @@ impl VirtioPciCommonConfig {
         }
     }
 
-    // TODO(fupan): use for live upgrade later
-    #[allow(dead_code)]
-    fn state(&self) -> VirtioPciCommonConfigState {
+    /// Capture the guest-negotiated common configuration state for a snapshot.
+    pub fn state(&self) -> VirtioPciCommonConfigState {
         VirtioPciCommonConfigState {
             driver_status: self.driver_status,
             config_generation: self.config_generation,

@@ -26,8 +26,8 @@ use vm_memory::GuestMemoryRegion;
 use vmm_sys_util::eventfd::{EventFd, EFD_NONBLOCK};
 
 use crate::{
-    ActivateError, ActivateResult, ConfigResult, DbsGuestAddressSpace, Error, Result, VirtioDevice,
-    VirtioDeviceConfig, VirtioDeviceInfo, TYPE_BLOCK,
+    ActivateError, ActivateResult, BackendDirtyLog, ConfigResult, DbsGuestAddressSpace, Error,
+    Result, VirtioDevice, VirtioDeviceConfig, VirtioDeviceInfo, TYPE_BLOCK,
 };
 
 use super::{
@@ -71,6 +71,7 @@ pub struct Block<AS: DbsGuestAddressSpace> {
     kill_evts: Vec<EventFd>,
     evt_senders: Vec<mpsc::Sender<KillEvent>>,
     epoll_threads: Vec<thread::JoinHandle<()>>,
+    backend_dirty_log: Option<Arc<BackendDirtyLog>>,
     phantom: PhantomData<AS>,
 }
 
@@ -146,6 +147,7 @@ impl<AS: DbsGuestAddressSpace> Block<AS> {
             evt_senders: Vec::with_capacity(num_queues),
             kill_evts: Vec::with_capacity(num_queues),
             epoll_threads: Vec::with_capacity(num_queues),
+            backend_dirty_log: None,
         })
     }
 
@@ -159,6 +161,12 @@ impl<AS: DbsGuestAddressSpace> Block<AS> {
         disk_id[..serial.len()].copy_from_slice(serial.as_bytes());
         self.serial = Some(disk_id);
         Ok(())
+    }
+
+    /// Wire the shared backend dirty log before activating the device, so async
+    /// READ DMA ranges are recorded for snapshot dirty tracking.
+    pub fn set_backend_dirty_log(&mut self, log: Arc<BackendDirtyLog>) {
+        self.backend_dirty_log = Some(log);
     }
 
     fn disk_image_id(&self, disk_image: &dyn Ufile) -> Vec<u8> {
@@ -336,6 +344,9 @@ where
                 vm_as: config.vm_as.clone(),
                 queue,
                 kill_evt: kill_evt.try_clone().unwrap(),
+                dirty_log: self.backend_dirty_log.clone(),
+                quiesced: false,
+                quiesce_ack: None,
             });
 
             kill_evts.push(kill_evt.try_clone().unwrap());
@@ -407,6 +418,43 @@ where
         }
 
         self.subscriber_id = None;
+    }
+
+    fn quiesce_io(&self, timeout: std::time::Duration) -> Result<()> {
+        // Not activated: no I/O threads, nothing to drain.
+        if self.evt_senders.is_empty() {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut acks = Vec::with_capacity(self.evt_senders.len());
+        // Broadcast first so all queues drain concurrently.
+        for (sender, kill_evt) in self.evt_senders.iter().zip(self.kill_evts.iter()) {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            match sender.send(KillEvent::Quiesce(ack_tx)) {
+                Ok(()) => {
+                    kill_evt.write(1).map_err(|_| Error::InternalError)?;
+                    acks.push(ack_rx);
+                }
+                Err(_) => {
+                    // Receiver dropped == iothread already exited == no writers.
+                }
+            }
+        }
+        // Wait for every queue against a shared deadline.
+        for ack in acks {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            ack.recv_timeout(remaining)
+                .map_err(|_| Error::QuiesceTimeout)?;
+        }
+        Ok(())
+    }
+
+    fn resume_io(&self) {
+        for (sender, kill_evt) in self.evt_senders.iter().zip(self.kill_evts.iter()) {
+            if sender.send(KillEvent::Resume).is_ok() {
+                let _ = kill_evt.write(1);
+            }
+        }
     }
 
     fn get_resource_requirements(
@@ -1446,6 +1494,9 @@ mod tests {
 
             vm_as: mem,
             queue,
+            dirty_log: None,
+            quiesced: false,
+            quiesce_ack: None,
         }
     }
 
@@ -1453,6 +1504,72 @@ mod tests {
         let mut file = DummyFile::new();
         file.capacity = 0x100000;
         get_block_epoll_handler_with_file(file)
+    }
+
+    #[test]
+    fn test_block_quiesce_resume() {
+        let mut handler = get_block_epoll_handler();
+        // Pair a control channel we can send on, and a kill eventfd we can wake.
+        let (tx, rx) = mpsc::channel();
+        handler.evt_receiver = rx;
+        let kill_evt = EventFd::new(0).unwrap();
+        handler.kill_evt = kill_evt.try_clone().unwrap();
+        let mut helper = EpollHelper::new().unwrap();
+        let ev = epoll::Event::new(epoll::Events::EPOLLIN, KILL_EVENT as u64);
+
+        // Quiesce with no in-flight requests acks immediately and sets the flag.
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(KillEvent::Quiesce(ack_tx)).unwrap();
+        kill_evt.write(1).unwrap();
+        handler.handle_event(&mut helper, &ev);
+        assert!(handler.quiesced);
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        // Resume clears the flag so request processing continues.
+        tx.send(KillEvent::Resume).unwrap();
+        kill_evt.write(1).unwrap();
+        handler.handle_event(&mut helper, &ev);
+        assert!(!handler.quiesced);
+    }
+
+    #[test]
+    fn test_block_marks_read_dma_dirty() {
+        use dbs_utils::BackendDirtyLog;
+        let mut file = DummyFile::new();
+        file.capacity = 0x100000;
+        let mut handler = get_block_epoll_handler_with_file(file);
+        let log = Arc::new(BackendDirtyLog::new());
+        log.set_enabled(true);
+        handler.dirty_log = Some(log.clone());
+
+        let m = &handler.vm_as.clone();
+        let vq = VirtQueue::new(GuestAddress(0), m, 16);
+        vq.avail.ring(0).store(0);
+        vq.avail.idx().store(1);
+        let q = vq.create_queue();
+        vq.dtable(0).set(0x1000, 0x1000, VIRTQ_DESC_F_NEXT, 1);
+        vq.dtable(1)
+            .set(0x2000, 0x1000, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, 2);
+        vq.dtable(2).set(0x3000, 1, VIRTQ_DESC_F_WRITE, 1);
+        m.write_obj::<u32>(VIRTIO_BLK_T_IN, GuestAddress(0x1000))
+            .unwrap();
+        handler.queue = VirtioQueueConfig::new(
+            q,
+            Arc::new(EventFd::new(0).unwrap()),
+            Arc::new(NoopNotifier::new()),
+            0,
+        );
+
+        // The IN request is submitted async; its data buffer GPA is recorded.
+        assert!(!handler.process_queue());
+        assert_eq!(handler.pending_req_map.len(), 1);
+        let (ranges, overflow) = log.drain();
+        assert!(!overflow);
+        assert!(ranges
+            .iter()
+            .any(|r| r.guest_addr == 0x2000 && r.len == 0x1000));
     }
 
     #[test]

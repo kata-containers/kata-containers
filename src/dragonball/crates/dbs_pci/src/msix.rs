@@ -9,6 +9,7 @@ use dbs_interrupt::{
     DeviceInterruptManager, DeviceInterruptMode, InterruptIndex, InterruptManager,
 };
 use log::debug;
+use serde::{Deserialize, Serialize};
 use vm_memory::ByteValued;
 
 use crate::configuration::{PciCapability, PciCapabilityId};
@@ -145,7 +146,7 @@ impl PciCapability for MsixCap {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MsixTableEntry {
     pub msg_addr_lo: u32,
     pub msg_addr_hi: u32,
@@ -190,6 +191,25 @@ impl MsixState {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Load saved MSI-X table contents during restore.
+    ///
+    /// Must be called before MSI-X is (re-)enabled via [`MsixState::set_msg_ctl`],
+    /// which programs the vectors from this table. The vector count is fixed by
+    /// the device's resources, so a length mismatch is refused; restoring onto
+    /// an already-enabled controller is refused because the programming would
+    /// not be committed to KVM. `masked`/`enabled` are left clear so the
+    /// subsequent `set_msg_ctl` replay takes the full false->true path.
+    pub fn restore_table(&mut self, entries: &[MsixTableEntry]) -> std::io::Result<()> {
+        if self.enabled {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if entries.len() != self.table_entries.len() {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        self.table_entries.copy_from_slice(entries);
+        Ok(())
     }
 
     pub fn set_msg_ctl<I: InterruptManager>(
@@ -478,6 +498,32 @@ mod tests {
         config.read_table(0xc, &mut buf);
         config.set_msg_ctl(MSIX_ENABLE_MASK, &mut intr_mgr).unwrap();
         assert!(config.table_entries[0].masked());
+    }
+
+    #[test]
+    fn test_restore_table() {
+        let mut config = MsixState::new(0x10);
+        let mut entries = vec![MsixTableEntry::default(); 0x10];
+        entries[0].msg_addr_lo = 0xfee0_0000;
+        entries[0].msg_data = 0x41;
+        config.restore_table(&entries).unwrap();
+        assert_eq!(config.table_entries[0].msg_addr_lo, 0xfee0_0000);
+        assert_eq!(config.table_entries[0].msg_data, 0x41);
+        assert!(!config.enabled());
+
+        // A wrong vector count is refused.
+        assert!(config.restore_table(&entries[..0x8]).is_err());
+    }
+
+    #[test]
+    fn test_restore_table_refuses_when_enabled() {
+        skip_if_kvm_unaccessable!();
+        let mut intr_mgr = create_interrupt_manager();
+        let mut config = MsixState::new(0x10);
+        config.set_msg_ctl(MSIX_ENABLE_MASK, &mut intr_mgr).unwrap();
+        assert!(config.enabled());
+        let entries = vec![MsixTableEntry::default(); 0x10];
+        assert!(config.restore_table(&entries).is_err());
     }
 
     #[test]
