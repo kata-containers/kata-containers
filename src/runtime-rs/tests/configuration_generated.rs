@@ -75,9 +75,8 @@ fn generate_configs(runtime_dir: &Path, output_dir: &Path, arch: &str) {
     let output = Command::new("make")
         .current_dir(runtime_dir)
         .arg(format!("ARCH={arch}"))
-        // aarch64-options.mk does not set CLHCMD or REMOTE, so those configs
-        // are omitted from CONFIGS unless the names are provided here.
-        .arg("CLHCMD=cloud-hypervisor")
+        // aarch64-options.mk does not set REMOTE, so that config is omitted
+        // from CONFIGS unless the name is provided here.
         .arg("REMOTE=remote")
         .arg(format!("CONFIG_CLH={}", clh.display()))
         .arg(format!("CONFIG_CLH_AZURE={}", clh_azure.display()))
