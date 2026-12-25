@@ -54,6 +54,10 @@ macro_rules! release_index {
     }};
 }
 
+/// The highest block index that maps to a virtio-scsi address: the SCSI ID and
+/// the LUN take eight bits each.
+const MAX_SCSI_BLOCK_INDEX: u64 = u16::MAX as u64;
+
 /// block_index and released_block_index are used to search an available block index
 /// in Sandbox.
 /// pmem_index and released_pmem_index are used to search an available pmem index
@@ -63,12 +67,15 @@ macro_rules! release_index {
 /// @block_index generally default is 0 for <vda>;
 /// @released_pmem_index for pmem devices removed and indexes will released at the same time.
 /// @released_block_index for blk devices removed and indexes will released at the same time.
+/// @next_scsi_index for virtio-scsi, where to carry on in released_block_index once every
+/// index has been used.
 #[derive(Clone, Debug, Default)]
 struct SharedInfo {
     pmem_index: u64,
     block_index: u64,
     released_pmem_index: Vec<u64>,
     released_block_index: Vec<u64>,
+    next_scsi_index: u64,
 }
 
 impl SharedInfo {
@@ -78,12 +85,42 @@ impl SharedInfo {
             block_index: 0,
             released_pmem_index: vec![],
             released_block_index: vec![],
+            next_scsi_index: 0,
         }
     }
 
-    fn declare_device_index(&mut self, is_pmem: bool) -> Result<u64> {
+    fn declare_device_index(&mut self, is_pmem: bool, is_scsi: bool) -> Result<u64> {
         if is_pmem {
             declare_index!(self, pmem_index, released_pmem_index)
+        } else if is_scsi && self.block_index <= MAX_SCSI_BLOCK_INDEX {
+            // A virtio-scsi block index is the address of the disk in the guest,
+            // and the guest forgets an unplugged disk in its own time. Leave the
+            // released indexes alone while there is one that was never used, so
+            // that the address of a disk which has just been unplugged is not
+            // handed out again straight away.
+            let current_index = self.block_index;
+            self.block_index += 1;
+            Ok(current_index)
+        } else if is_scsi {
+            // Every index has been used. Go round the released ones in the same
+            // direction, carrying on after the one that was handed out last.
+            // released_block_index is sorted from the highest to the lowest, and
+            // the other block drivers can leave indexes in it that are too high
+            // for virtio-scsi.
+            let next = self.next_scsi_index;
+            let released = &self.released_block_index;
+            let position = released
+                .iter()
+                .rposition(|index| (next..=MAX_SCSI_BLOCK_INDEX).contains(index))
+                .or_else(|| {
+                    released
+                        .iter()
+                        .rposition(|index| *index <= MAX_SCSI_BLOCK_INDEX)
+                })
+                .ok_or_else(|| anyhow!("no free virtio-scsi block index"))?;
+            let current_index = self.released_block_index.remove(position);
+            self.next_scsi_index = current_index + 1;
+            Ok(current_index)
         } else {
             declare_index!(self, block_index, released_block_index)
         }
@@ -285,9 +322,10 @@ impl DeviceManager {
         &mut self,
         dev_type: &str,
         is_pmem: bool,
+        is_scsi: bool,
     ) -> Result<Option<(u64, String)>> {
         let virt_path = if dev_type == DEVICE_TYPE_BLOCK {
-            let current_index = self.shared_info.declare_device_index(is_pmem)?;
+            let current_index = self.shared_info.declare_device_index(is_pmem, is_scsi)?;
             let drive_name = if is_pmem {
                 format!("pmem{current_index}")
             } else {
@@ -341,7 +379,7 @@ impl DeviceManager {
                     return Ok(device_matched_id);
                 }
 
-                let virt_path = self.get_dev_virt_path(&config.dev_type, false)?;
+                let virt_path = self.get_dev_virt_path(&config.dev_type, false, false)?;
                 let mut vfio_base = config.clone();
                 vfio_base.iommu_group_devnode = PathBuf::from(dev_host_path);
                 vfio_base.virt_path = virt_path;
@@ -475,7 +513,7 @@ impl DeviceManager {
 
         // generate block device index and virt path
         // safe here, Block device always has virt_path.
-        if let Some(virt_path) = self.get_dev_virt_path(DEVICE_TYPE_BLOCK, false)? {
+        if let Some(virt_path) = self.get_dev_virt_path(DEVICE_TYPE_BLOCK, false, false)? {
             vhu_blk_config.index = virt_path.0;
             vhu_blk_config.virt_path = virt_path.1;
         }
@@ -493,6 +531,7 @@ impl DeviceManager {
     ) -> Result<ArcMutexDevice> {
         let mut block_config = config.clone();
         let mut is_pmem = false;
+        let mut is_scsi = false;
 
         match block_config.driver_option.as_str() {
             VIRTIO_BLOCK_MMIO => {
@@ -510,6 +549,7 @@ impl DeviceManager {
             }
             VIRTIO_SCSI => {
                 block_config.driver_option = KATA_SCSI_DEV_TYPE.to_string();
+                is_scsi = true;
             }
             _ => {
                 return Err(anyhow!(
@@ -519,7 +559,7 @@ impl DeviceManager {
             }
         };
 
-        if let Some(virt_path) = self.get_dev_virt_path(DEVICE_TYPE_BLOCK, is_pmem)? {
+        if let Some(virt_path) = self.get_dev_virt_path(DEVICE_TYPE_BLOCK, is_pmem, is_scsi)? {
             block_config.index = virt_path.0;
             block_config.virt_path = virt_path.1;
         }
@@ -710,7 +750,9 @@ pub async fn find_cold_plugged_vfio_ap(
 
 #[cfg(test)]
 mod tests {
-    use super::{do_handle_device, Device, DeviceManager, PCIeTopology};
+    use super::{
+        do_handle_device, Device, DeviceManager, PCIeTopology, SharedInfo, MAX_SCSI_BLOCK_INDEX,
+    };
     use crate::{
         device::{device_manager::get_block_device_info, DeviceConfig, DeviceType},
         qemu::Qemu,
@@ -854,6 +896,40 @@ mod tests {
         assert_eq!(dm.network_queue_pairs(8).await, 8);
         assert_eq!(dm.network_queue_pairs(256).await, 256);
         assert_eq!(dm.network_queue_pairs(512).await, 256);
+    }
+
+    #[tokio::test]
+    async fn test_declare_device_index() {
+        // virtio-scsi does not reuse a released index straight away.
+        let mut scsi = SharedInfo::new().await;
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 0);
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 1);
+        scsi.release_device_index(1, false);
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 2);
+
+        // Once every index has been used, the released ones are used again,
+        // and the one that was released last is not the next one.
+        scsi.block_index = MAX_SCSI_BLOCK_INDEX + 1;
+        scsi.release_device_index(5, false);
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 1);
+        scsi.release_device_index(1, false);
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 5);
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 1);
+
+        // An index that is too high for virtio-scsi is left for the other
+        // block drivers, and there is an error when nothing else is free.
+        scsi.release_device_index(MAX_SCSI_BLOCK_INDEX + 2, false);
+        assert!(scsi.declare_device_index(false, true).is_err());
+        scsi.release_device_index(1, false);
+        assert_eq!(scsi.declare_device_index(false, true).unwrap(), 1);
+        assert_eq!(scsi.released_block_index, vec![MAX_SCSI_BLOCK_INDEX + 2]);
+
+        // The other block drivers use the lowest released index first.
+        let mut blk = SharedInfo::new().await;
+        assert_eq!(blk.declare_device_index(false, false).unwrap(), 0);
+        assert_eq!(blk.declare_device_index(false, false).unwrap(), 1);
+        blk.release_device_index(0, false);
+        assert_eq!(blk.declare_device_index(false, false).unwrap(), 0);
     }
 
     async fn new_device_manager() -> Result<Arc<RwLock<DeviceManager>>> {

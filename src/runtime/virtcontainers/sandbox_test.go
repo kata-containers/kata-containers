@@ -1234,6 +1234,54 @@ func TestContainerProcessIOStream(t *testing.T) {
 	assert.Nil(t, err, "Winsize process failed: %v", err)
 }
 
+func TestAllocateSandboxBlockIndex(t *testing.T) {
+	newSandbox := func(blockDriver string) *Sandbox {
+		return &Sandbox{
+			config: &SandboxConfig{HypervisorConfig: HypervisorConfig{BlockDeviceDriver: blockDriver}},
+			state:  types.SandboxState{BlockIndexMap: make(map[int]struct{})},
+		}
+	}
+	allocate := func(s *Sandbox) int {
+		index, err := s.getAndSetSandboxBlockIndex()
+		assert.NoError(t, err)
+		return index
+	}
+
+	t.Run("virtio-scsi does not reuse a freed index straight away", func(t *testing.T) {
+		s := newSandbox(config.VirtioSCSI)
+		assert.Equal(t, 0, allocate(s))
+		assert.Equal(t, 1, allocate(s))
+		assert.NoError(t, s.unsetSandboxBlockIndex(1))
+		assert.Equal(t, 2, allocate(s))
+
+		// At the end of the range the search wraps around to the lowest free index.
+		s.nextBlockIndex = maxBlockIndex
+		assert.Equal(t, 1, allocate(s))
+		assert.Equal(t, 3, allocate(s))
+	})
+
+	t.Run("virtio-scsi runs out of indexes", func(t *testing.T) {
+		s := newSandbox(config.VirtioSCSI)
+		for i := 0; i < maxBlockIndex; i++ {
+			s.state.BlockIndexMap[i] = struct{}{}
+		}
+		s.nextBlockIndex = 5
+		_, err := s.getAndSetSandboxBlockIndex()
+		assert.Error(t, err)
+
+		assert.NoError(t, s.unsetSandboxBlockIndex(3))
+		assert.Equal(t, 3, allocate(s))
+	})
+
+	t.Run("virtio-blk uses the lowest free index", func(t *testing.T) {
+		s := newSandbox(config.VirtioBlock)
+		assert.Equal(t, 0, allocate(s))
+		assert.Equal(t, 1, allocate(s))
+		assert.NoError(t, s.unsetSandboxBlockIndex(0))
+		assert.Equal(t, 0, allocate(s))
+	})
+}
+
 func TestAttachBlockDevice(t *testing.T) {
 	hypervisor := &mockHypervisor{}
 
