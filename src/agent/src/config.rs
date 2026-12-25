@@ -52,6 +52,7 @@ const MEM_AGENT_MEMCG_EVICTION_PSI_PERCENT_LIMIT: &str =
     "agent.mem_agent_memcg_eviction_psi_percent_limit";
 const MEM_AGENT_MEMCG_EVICTION_RUN_AGING_COUNT_MIN: &str =
     "agent.mem_agent_memcg_eviction_run_aging_count_min";
+const MEM_AGENT_MEMCG_EVICTION_BATCH_PAGES: &str = "agent.mem_agent_memcg_eviction_batch_pages";
 const MEM_AGENT_COMPACT_DISABLE: &str = "agent.mem_agent_compact_disable";
 const MEM_AGENT_COMPACT_PERIOD_SECS: &str = "agent.mem_agent_compact_period_secs";
 const MEM_AGENT_COMPACT_PERIOD_PSI_PERCENT_LIMIT: &str =
@@ -189,6 +190,7 @@ pub struct AgentConfigBuilder {
     pub mem_agent_memcg_period_psi_percent_limit: Option<u8>,
     pub mem_agent_memcg_eviction_psi_percent_limit: Option<u8>,
     pub mem_agent_memcg_eviction_run_aging_count_min: Option<u64>,
+    pub mem_agent_memcg_eviction_batch_pages: Option<u64>,
     pub mem_agent_compact_disable: Option<bool>,
     pub mem_agent_compact_period_secs: Option<u64>,
     pub mem_agent_compact_period_psi_percent_limit: Option<u8>,
@@ -354,6 +356,10 @@ impl FromStr for AgentConfig {
             mem_agent_config_override!(
                 agent_config_builder.mem_agent_memcg_eviction_run_aging_count_min,
                 mac.memcg_config.default.eviction_run_aging_count_min
+            );
+            mem_agent_config_override!(
+                agent_config_builder.mem_agent_memcg_eviction_batch_pages,
+                mac.memcg_config.default.eviction_batch_pages
             );
 
             mem_agent_config_override!(
@@ -606,6 +612,12 @@ impl AgentConfig {
                     param,
                     MEM_AGENT_MEMCG_EVICTION_RUN_AGING_COUNT_MIN,
                     mac.memcg_config.default.eviction_run_aging_count_min,
+                    get_number_value
+                );
+                parse_cmdline_param!(
+                    param,
+                    MEM_AGENT_MEMCG_EVICTION_BATCH_PAGES,
+                    mac.memcg_config.default.eviction_batch_pages,
                     get_number_value
                 );
                 parse_cmdline_param!(
@@ -1371,6 +1383,20 @@ mod tests {
                     memcg_config: mem_agent::memcg::Config {
                         default: mem_agent::memcg::SingleConfig {
                             period_secs: 300,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            TestData {
+                contents: "agent.mem_agent_enable=1\nagent.mem_agent_memcg_eviction_batch_pages=1024",
+                mem_agent: Some(MemAgentConfig {
+                    memcg_config: mem_agent::memcg::Config {
+                        default: mem_agent::memcg::SingleConfig {
+                            eviction_batch_pages: 1024,
                             ..Default::default()
                         },
                         ..Default::default()
