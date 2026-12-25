@@ -105,7 +105,9 @@ impl KataAgent {
         let config = sock::ConnectConfig::new(
             inner.config.dial_timeout_ms as u64,
             inner.config.reconnect_timeout_ms as u64,
+            sock::HandshakeReplayPolicy::PeerClosedBeforeResponse,
         );
+
         let sock =
             sock::new(&inner.socket_address, inner.config.server_port).context("new sock")?;
         info!(sl!(), "try to connect agent server through {:?}", sock);
@@ -121,6 +123,7 @@ impl KataAgent {
         let c = Client::new(stream.into_ttrpc_socket());
         inner.client = Some(c);
         inner.client_fd = client_fd;
+
         Ok(())
     }
 
@@ -129,6 +132,7 @@ impl KataAgent {
         let config = sock::ConnectConfig::new(
             inner.config.dial_timeout_ms as u64,
             inner.config.reconnect_timeout_ms as u64,
+            sock::HandshakeReplayPolicy::PeerClosedBeforeResponse,
         );
         let address = inner.socket_address.clone();
         let port = inner.config.log_port;
@@ -136,7 +140,9 @@ impl KataAgent {
             .log_forwarder
             .start(&address, port, config)
             .await
-            .context("start log forwarder")?;
+            .context("start log forwarder")
+            .context("connect log forwarder")?;
+
         Ok(())
     }
 

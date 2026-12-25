@@ -84,10 +84,15 @@ impl AsyncRead for Stream {
 pub struct ConnectConfig {
     dial_timeout_ms: u64,
     reconnect_timeout_ms: u64,
+    handshake_replay: HandshakeReplayPolicy,
 }
 
 impl ConnectConfig {
-    pub fn new(dial_timeout_ms: u64, reconnect_timeout_ms: u64) -> Self {
+    pub(crate) fn new(
+        dial_timeout_ms: u64,
+        reconnect_timeout_ms: u64,
+        handshake_replay: HandshakeReplayPolicy,
+    ) -> Self {
         // With static sandbox resource sizing enabled by default, tiny CPU
         // allocations can make early guest boot/agent startup exceed 3s on
         // loaded nodes. Keep a reasonable lower bound to avoid premature
@@ -96,8 +101,16 @@ impl ConnectConfig {
         Self {
             dial_timeout_ms,
             reconnect_timeout_ms: reconnect_timeout_ms.max(MIN_RECONNECT_TIMEOUT_MS),
+            handshake_replay,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeReplayPolicy {
+    PeerClosedBeforeResponse,
+    #[cfg(test)]
+    Never,
 }
 
 #[derive(Debug, PartialEq)]
