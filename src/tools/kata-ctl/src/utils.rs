@@ -146,13 +146,15 @@ pub fn get_generic_cpu_details(cpu_info_file: &str) -> Result<(String, String)> 
 
 pub const VHOST_VSOCK_DEVICE: &str = "/dev/vhost-vsock";
 pub fn supports_vsocks(vsock_path: &str) -> Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
+
     let metadata = fs::metadata(vsock_path).map_err(|err| {
         anyhow!(
             "Host system does not support vhost-vsock (try running (`sudo modprobe vhost_vsock`) : {}",
             err
         )
     })?;
-    Ok(metadata.is_file())
+    Ok(metadata.is_file() || metadata.file_type().is_char_device())
 }
 
 #[cfg(test)]
@@ -329,13 +331,16 @@ mod tests {
     }
 
     #[test]
-    fn check_supports_vsocks_valid() {
+    fn check_supports_vsocks_character_device() {
+        assert!(supports_vsocks("/dev/null").unwrap());
+    }
+
+    #[test]
+    fn check_supports_vsocks_regular_file() {
         let dir = tempdir().unwrap();
-        let file_path = dir.path().join("vhost-vsock");
-        let path = file_path.clone();
-        let _file = fs::File::create(file_path).unwrap();
-        let res = supports_vsocks(path.to_str().unwrap()).unwrap();
-        assert!(res);
+        let path = dir.path().join("vhost-vsock");
+        let _file = fs::File::create(&path).unwrap();
+        assert!(supports_vsocks(path.to_str().unwrap()).unwrap());
     }
 
     #[test]
