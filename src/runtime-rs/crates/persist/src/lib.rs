@@ -17,7 +17,7 @@ use std::{
 
 pub const PERSIST_FILE: &str = "state.json";
 use kata_sys_util::validate::verify_id;
-use safe_path::scoped_join;
+use kata_types::path::scoped_join;
 
 /// Save `value` as the state of sandbox `sid`.
 pub fn to_disk<T: serde::Serialize>(value: &T, sid: &str) -> Result<()> {
@@ -30,8 +30,7 @@ pub fn to_disk<T: serde::Serialize>(value: &T, sid: &str) -> Result<()> {
 pub fn to_disk_in<T: serde::Serialize>(root: &Path, value: &T, sid: &str) -> Result<()> {
     verify_id(sid).context("failed to verify sid")?;
     // The state is saved before the shim management server binds its socket
-    // in this directory, possibly before the root exists at all, and
-    // scoped_join() only resolves paths that exist.
+    // in this directory. Create the root before calling scoped_join().
     std::fs::create_dir_all(root)
         .with_context(|| format!("failed to create {}", root.display()))?;
     let unresolved = root.join(sid);
@@ -104,7 +103,7 @@ pub fn state_dir(sid: &str) -> Result<PathBuf> {
 
 pub fn state_dir_in(root: &Path, sid: &str) -> Result<PathBuf> {
     verify_id(sid).context("failed to verify sid")?;
-    Ok(scoped_join(root, sid)?)
+    scoped_join(root, sid)
 }
 
 #[cfg(test)]
