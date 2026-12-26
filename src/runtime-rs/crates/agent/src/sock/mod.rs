@@ -6,6 +6,7 @@
 
 mod hybrid_vsock;
 pub use hybrid_vsock::HybridVsock;
+pub(crate) use hybrid_vsock::Retryable;
 mod vsock;
 pub use vsock::Vsock;
 mod remote;
