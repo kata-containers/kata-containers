@@ -7,7 +7,7 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
 };
 
@@ -73,15 +73,87 @@ async fn connect_helper(uds: &str, port: u32) -> Result<UnixStream> {
         .write_all(format!("connect {port}\n").as_bytes())
         .await
         .context("write all")?;
-    let mut reads = BufReader::new(&mut stream);
-    let mut response = String::new();
-    reads.read_line(&mut response).await.context("read line")?;
-    //info!(sl!(), "get socket resp: {}", response);
-    if !response.contains("OK") {
-        return Err(anyhow!(
-            "handshake error: malformed response code: {:?}",
-            response
-        ));
+    // Do not buffer guest data following the ACK on the same stream.
+    let mut response = [0; 32];
+    for i in 0..response.len() {
+        response[i] = stream.read_u8().await.context("read ACK")?;
+        if response[i] == b'\n' {
+            let mut fields = std::str::from_utf8(&response[..i])?.split_whitespace();
+            if fields.next() == Some("OK")
+                && fields
+                    .next()
+                    .is_some_and(|port| port.parse::<u32>().is_ok())
+                && fields.next().is_none()
+            {
+                return Ok(stream);
+            }
+            return Err(anyhow!("malformed hybrid-vsock ACK"));
+        }
     }
-    Ok(stream)
+    Err(anyhow!("hybrid-vsock ACK too long"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+    use tokio::time::{timeout, Duration};
+
+    async fn accept(listener: &UnixListener) -> UnixStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut command = [0; 13];
+        stream.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, b"connect 1024\n");
+        stream
+    }
+
+    #[tokio::test]
+    async fn fragmented_ack_preserves_guest_data() {
+        let path = std::env::temp_dir().join(format!("kata-ack-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = async {
+            let mut peer = accept(&listener).await;
+            peer.write_all(b"OK 1").await.unwrap();
+            tokio::task::yield_now().await;
+            peer.write_all(b"23\nfirst log\n").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(connect_helper(path.to_str().unwrap(), 1024), server);
+        std::fs::remove_file(path).unwrap();
+        let mut log = [0; 10];
+        result.unwrap().read_exact(&mut log).await.unwrap();
+        assert_eq!(&log, b"first log\n");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_ack() {
+        let path = std::env::temp_dir().join(format!("kata-bad-ack-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        for reply in [
+            "OK\n",
+            "OK nope\n",
+            "OK 42 extra\n",
+            "BROKEN 42\n",
+            "NO 42\n",
+            "OK 12",
+            "OK 4294967296\n",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ] {
+            let server = async {
+                let mut peer = accept(&listener).await;
+                peer.write_all(reply.as_bytes()).await.unwrap();
+                if reply.len() == 32 {
+                    let mut buf = [0];
+                    assert_eq!(peer.read(&mut buf).await.unwrap(), 0);
+                }
+            };
+            let client = connect_helper(path.to_str().unwrap(), 1024);
+            let (result, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err(), "{:?}", reply);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }
