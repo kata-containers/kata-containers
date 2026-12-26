@@ -6,10 +6,11 @@
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use std::io::ErrorKind;
+use std::{io::ErrorKind, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    time::{sleep, timeout_at, Instant},
 };
 
 use super::{ConnectConfig, Sock, Stream};
@@ -41,49 +42,56 @@ impl std::fmt::Display for Retryable {
 #[async_trait]
 impl Sock for HybridVsock {
     async fn connect(&self, config: &ConnectConfig) -> Result<Stream> {
-        let mut last_err = None;
-        let retry_times = 1 + (config.reconnect_timeout_ms / config.dial_timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(config.reconnect_timeout_ms);
+        let interval = Duration::from_millis(config.dial_timeout_ms.max(1));
 
-        for i in 0..retry_times {
-            match connect_helper(&self.uds, self.port).await {
+        loop {
+            match connect_helper(&self.uds, self.port, deadline).await {
                 Ok(stream) => {
                     info!(sl!(), "hybrid vsock: connected to {:?}", self);
                     return Ok(Stream::Unix(stream));
                 }
                 Err(err) if !err.is::<Retryable>() => return Err(err),
                 Err(err) => {
-                    trace!(
-                        sl!(),
-                        "hybrid vsock: failed to connect to {:?}, err {:?}, attempts {}, will retry after {} ms",
-                        self,
-                        err,
-                        i,
-                        config.dial_timeout_ms,
-                    );
-                    last_err = Some(err);
-                    tokio::time::sleep(std::time::Duration::from_millis(config.dial_timeout_ms))
-                        .await;
-                    continue;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        // Leave time for another dial when the guest starts late.
+                        let delay = interval
+                            .min((remaining / 2).max(Duration::from_millis(1)))
+                            .min(remaining);
+                        trace!(
+                            sl!(),
+                            "hybrid vsock: {:?} failed: {:#}, retry in {:?}",
+                            self,
+                            err,
+                            delay
+                        );
+                        sleep(delay).await;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(err
+                            .context(format!("hybrid vsock: timed out connecting to {:?}", self)));
+                    }
                 }
             }
         }
-
-        // Safe to unwrap the last_err, as this line will be unreachable if
-        // no errors occurred.
-        Err(anyhow!(
-            "hybrid vsock: failed to connect to {:?}, err {:?}",
-            self,
-            last_err.unwrap()
-        ))
     }
 }
 
-async fn connect_helper(uds: &str, port: u32) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(uds).await.context(Retryable)?;
+async fn connect_helper(uds: &str, port: u32, deadline: Instant) -> Result<UnixStream> {
+    // No command has been sent, so any dial failure is safe to retry.
+    let mut stream = timeout_at(deadline, UnixStream::connect(uds))
+        .await
+        .context(Retryable)?
+        .context(Retryable)?;
+    // A ready dial can win over an expired Tokio timer. Do not send a late command.
+    if Instant::now() >= deadline {
+        return Err(anyhow!("dial deadline expired").context(Retryable));
+    }
     let command = format!("connect {port}\n");
     let command = command.as_bytes();
     // After a partial write, the command must not be replayed.
-    let written = match stream.write(command).await {
+    let written = match timeout_at(deadline, stream.write(command)).await? {
         Ok(0) => return Err(anyhow!("peer closed before connect").context(Retryable)),
         Ok(n) => n,
         Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
@@ -91,16 +99,17 @@ async fn connect_helper(uds: &str, port: u32) -> Result<UnixStream> {
         }
         Err(e) => return Err(e.into()),
     };
-    stream
-        .write_all(&command[written..])
-        .await
+    timeout_at(deadline, stream.write_all(&command[written..]))
+        .await?
         .context("finish connect")?;
 
     // Do not buffer guest data following the ACK on the same stream.
     let mut response = [0; 32];
     for i in 0..response.len() {
-        response[i] = match stream.read_u8().await {
-            Err(e)
+        // Once any ACK byte arrives, never replay a truncated response.
+        response[i] = match timeout_at(deadline, stream.read_u8()).await {
+            Err(elapsed) if i == 0 => return Err(anyhow!(elapsed).context(Retryable)),
+            Ok(Err(e))
                 if i == 0
                     && matches!(
                         e.kind(),
@@ -109,7 +118,7 @@ async fn connect_helper(uds: &str, port: u32) -> Result<UnixStream> {
             {
                 return Err(anyhow!(e).context(Retryable));
             }
-            result => result.context("read ACK")?,
+            result => result?.context("read ACK")?,
         };
         if response[i] == b'\n' {
             let mut fields = std::str::from_utf8(&response[..i])?.split_whitespace();
@@ -131,7 +140,7 @@ async fn connect_helper(uds: &str, port: u32) -> Result<UnixStream> {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::timeout;
 
     async fn accept(listener: &UnixListener) -> UnixStream {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -151,7 +160,14 @@ mod tests {
             tokio::task::yield_now().await;
             peer.write_all(b"23\nfirst log\n").await.unwrap();
         };
-        let (result, ()) = tokio::join!(connect_helper(path.to_str().unwrap(), 1024), server);
+        let (result, ()) = tokio::join!(
+            connect_helper(
+                path.to_str().unwrap(),
+                1024,
+                Instant::now() + Duration::from_secs(2)
+            ),
+            server
+        );
         std::fs::remove_file(path).unwrap();
         let mut log = [0; 10];
         result.unwrap().read_exact(&mut log).await.unwrap();
@@ -211,6 +227,80 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             let (result, ()) = tokio::join!(sock.connect(&config), server);
             assert!(result.is_err());
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_dial_does_not_send_connect() {
+        let path = std::env::temp_dir().join(format!("kata-expired-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let dial = connect_helper(
+            path.to_str().unwrap(),
+            1024,
+            Instant::now() + Duration::from_millis(100),
+        );
+        tokio::pin!(dial);
+        use std::{
+            future::{poll_fn, Future},
+            task::Poll,
+        };
+        // Start dialing, then withhold the next poll until the deadline passes.
+        poll_fn(|cx| {
+            assert!(dial.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let (mut peer, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(dial.await.unwrap_err().is::<Retryable>());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_ack_obeys_connection_deadline() {
+        let path = std::env::temp_dir().join(format!("kata-stall-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let sock = HybridVsock::new(path.to_str().unwrap(), 1024);
+        let config = ConnectConfig {
+            dial_timeout_ms: 10,
+            reconnect_timeout_ms: 200,
+        };
+        let server = async {
+            let mut peer = accept(&listener).await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        timeout(Duration::from_secs(2), async {
+            let (result, ()) = tokio::join!(sock.connect(&config), server);
+            assert!(result
+                .err()
+                .expect("stalled ACK must time out")
+                .is::<tokio::time::error::Elapsed>());
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_late_listener_within_budget() {
+        let path = std::env::temp_dir().join(format!("kata-late-{}.sock", std::process::id()));
+        let sock = HybridVsock::new(path.to_str().unwrap(), 1024);
+        let config = ConnectConfig {
+            dial_timeout_ms: 500,
+            reconnect_timeout_ms: 400,
+        };
+        let server = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let listener = UnixListener::bind(&path).unwrap();
+            accept(&listener).await.write_all(b"OK 9\n").await.unwrap();
+        };
+        timeout(Duration::from_secs(2), async {
+            let (result, ()) = tokio::join!(sock.connect(&config), server);
+            result.unwrap();
         })
         .await
         .unwrap();
