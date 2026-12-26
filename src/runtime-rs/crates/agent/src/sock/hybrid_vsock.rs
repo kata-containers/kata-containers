@@ -31,7 +31,7 @@ impl HybridVsock {
 }
 
 #[derive(Debug)]
-struct Retryable;
+pub(crate) struct Retryable;
 
 impl std::fmt::Display for Retryable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -41,6 +41,8 @@ impl LogForwarder {
         port: u32,
         config: sock::ConnectConfig,
     ) -> Result<()> {
+        // Dropping a JoinHandle would leave the old task retrying.
+        self.stop();
         let logger = sl!().clone();
         let address = address.to_string();
         let task_handler = tokio::spawn(async move {
@@ -59,29 +61,47 @@ impl LogForwarder {
             };
             info!(logger, "try to connect to agent-log");
 
-            match sock.connect(&config).await {
-                Ok(stream) => {
-                    info!(logger, "connected to agent-log successfully");
-                    let stream = BufReader::new(stream);
-                    let mut lines = stream.lines();
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        match parse_agent_log_level(&l) {
-                            LOG_LEVEL_TRACE => trace!(sl!(), "{}", l),
-                            LOG_LEVEL_DEBUG => debug!(sl!(), "{}", l),
-                            LOG_LEVEL_WARNING => warn!(sl!(), "{}", l),
-                            LOG_LEVEL_ERROR => error!(sl!(), "{}", l),
-                            LOG_LEVEL_CRITICAL => crit!(sl!(), "{}", l),
-                            _ => info!(sl!(), "{}", l),
-                        }
+            // A late log listener may need more time, but it may also be disabled.
+            let mut retries_left = 2;
+            let stream = loop {
+                match sock.connect(&config).await {
+                    Ok(stream) => break stream,
+                    Err(err) if retries_left > 0 && err.is::<sock::Retryable>() => {
+                        retries_left -= 1;
+                        warn!(
+                            logger,
+                            "agent-log connection timed out, retrying: {:#}", err
+                        );
+                    }
+                    Err(err) => {
+                        warn!(logger, "failed to connect agent-log, err: {:?}", err);
+                        return;
                     }
                 }
-                Err(err) => {
-                    warn!(logger, "failed to connect agent-log, err: {:?}", err);
-                }
             };
+
+            info!(logger, "connected to agent-log successfully");
+            let stream = BufReader::new(stream);
+            let mut lines = stream.lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                match parse_agent_log_level(&l) {
+                    LOG_LEVEL_TRACE => trace!(sl!(), "{}", l),
+                    LOG_LEVEL_DEBUG => debug!(sl!(), "{}", l),
+                    LOG_LEVEL_WARNING => warn!(sl!(), "{}", l),
+                    LOG_LEVEL_ERROR => error!(sl!(), "{}", l),
+                    LOG_LEVEL_CRITICAL => crit!(sl!(), "{}", l),
+                    _ => info!(sl!(), "{}", l),
+                }
+            }
         });
         self.task_handler = Some(task_handler);
         Ok(())
+    }
+}
+
+impl Drop for LogForwarder {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -108,6 +128,80 @@ pub fn parse_agent_log_level(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::parse_agent_log_level;
+
+    #[tokio::test]
+    async fn retries_timed_out_log_handshake() {
+        check_timed_out_log_handshake(b"").await;
+    }
+
+    #[tokio::test]
+    async fn retries_when_listener_misses_first_budget() {
+        use std::time::Duration;
+        use tokio::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("kata-late-log-{}.sock", std::process::id()));
+        let mut forwarder = super::LogForwarder::new();
+        let address = format!("hvsock://{}", path.display());
+        let config = crate::sock::ConnectConfig::new(10, 10_000);
+        forwarder.start(&address, 1025, config).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_ack_timeout_is_not_replayed() {
+        check_timed_out_log_handshake(b"OK 4").await;
+    }
+
+    async fn check_timed_out_log_handshake(prefix: &[u8]) {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        use tokio::time::timeout;
+
+        let path = std::env::temp_dir().join(format!(
+            "kata-log-timeout-{}-{}.sock",
+            std::process::id(),
+            prefix.len()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut forwarder = super::LogForwarder::new();
+        let address = format!("hvsock://{}", path.display());
+        let config = crate::sock::ConnectConfig::new(10, 10_000);
+        forwarder.start(&address, 1025, config).await.unwrap();
+
+        timeout(Duration::from_secs(15), async {
+            let mut command = [0; 13];
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, b"connect 1025\n");
+            first.write_all(prefix).await.unwrap();
+            assert_eq!(first.read(&mut command).await.unwrap(), 0);
+
+            if !prefix.is_empty() {
+                forwarder.task_handler.take().unwrap().await.unwrap();
+                assert!(timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err());
+                return;
+            }
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            second.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, b"connect 1025\n");
+            // Stopping during the next handshake must close the new socket.
+            forwarder.stop();
+            assert_eq!(second.read(&mut command).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_parse_agent_log_level() {
