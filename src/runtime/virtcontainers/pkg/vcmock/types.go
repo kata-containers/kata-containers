@@ -66,6 +66,7 @@ type Sandbox struct {
 	ListRoutesFunc           func() ([]*pbTypes.Route, error)
 	UpdateRuntimeMetricsFunc func() error
 	GetAgentMetricsFunc      func(context.Context) (string, error)
+	GetOOMEventFunc          func(context.Context) (string, error)
 	StatsFunc                func() (vc.SandboxStats, error)
 	GetAgentURLFunc          func() (string, error)
 }

@@ -1093,3 +1093,63 @@ func TestLifecycleRPCsWaitForContainerTeardown(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchOOMEventsSynchronizesContainerLookup(t *testing.T) {
+	const iterations = 200
+
+	oomEvents := make(chan string, 1)
+	sandbox := &vcmock.Sandbox{
+		MockID: testSandboxID,
+		GetOOMEventFunc: func(ctx context.Context) (string, error) {
+			id, ok := <-oomEvents
+			if !ok {
+				return "", errors.New("Dead agent")
+			}
+			return id, nil
+		},
+	}
+
+	s, err := newTestService(testSandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.cancel()
+	s.events = make(chan interface{}, iterations)
+	s.sandbox = sandbox
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		watchOOMEvents(context.Background(), s)
+	}()
+
+	mutateDone := make(chan struct{})
+	go func() {
+		defer close(mutateDone)
+		for i := 0; i < iterations; i++ {
+			id := "container"
+			s.mu.Lock()
+			s.containers[id] = &container{
+				id:   id,
+				spec: &specs.Spec{},
+			}
+			s.mu.Unlock()
+
+			s.mu.Lock()
+			delete(s.containers, id)
+			s.mu.Unlock()
+		}
+	}()
+
+	for i := 0; i < iterations; i++ {
+		oomEvents <- "container"
+	}
+	close(oomEvents)
+
+	<-mutateDone
+	select {
+	case <-watchDone:
+	case <-time.After(time.Second):
+		t.Fatal("watchOOMEvents did not exit after Dead agent")
+	}
+}

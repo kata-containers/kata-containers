@@ -250,6 +250,9 @@ func (s *Sandbox) ListRoutes(ctx context.Context) ([]*pbTypes.Route, error) {
 }
 
 func (s *Sandbox) GetOOMEvent(ctx context.Context) (string, error) {
+	if s.GetOOMEventFunc != nil {
+		return s.GetOOMEventFunc(ctx)
+	}
 	return "", nil
 }
 
