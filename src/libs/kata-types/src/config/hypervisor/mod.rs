@@ -372,6 +372,18 @@ impl Default for BlockDeviceInfo {
 }
 
 impl BlockDeviceInfo {
+    /// Disk bandwidth limit and one-time burst in bytes, the unit of the VMM token buckets.
+    ///
+    /// The configuration is in bits. Rounding up keeps a tiny limit from becoming 0, which
+    /// means unlimited.
+    pub fn disk_rate_limiter_bw_bytes(&self) -> (u64, Option<u64>) {
+        (
+            self.disk_rate_limiter_bw_max_rate.div_ceil(8),
+            self.disk_rate_limiter_bw_one_time_burst
+                .map(|burst| burst.div_ceil(8)),
+        )
+    }
+
     /// Adjust the configuration information after loading from configuration file.
     pub fn adjust_config(&mut self) -> Result<()> {
         if self.block_device_driver.is_empty() {
@@ -2067,6 +2079,23 @@ use crate::config::validate_path_pattern;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_disk_rate_limiter_bw_bytes() {
+        let mut info = BlockDeviceInfo::default();
+        assert_eq!(info.disk_rate_limiter_bw_bytes(), (0, None));
+
+        info.disk_rate_limiter_bw_max_rate = 80_000_000;
+        info.disk_rate_limiter_bw_one_time_burst = Some(8_000_000);
+        assert_eq!(
+            info.disk_rate_limiter_bw_bytes(),
+            (10_000_000, Some(1_000_000))
+        );
+
+        // A limit below one byte must not turn into "unlimited".
+        info.disk_rate_limiter_bw_max_rate = 1;
+        assert_eq!(info.disk_rate_limiter_bw_bytes().0, 1);
+    }
 
     #[test]
     fn test_register_plugin() {

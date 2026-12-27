@@ -187,12 +187,11 @@ impl FcInner {
             .get_resource(drive_path, new_drive_id)
             .context("get resource CONTAINER ROOTFS")?;
 
+        let (bw_rate, bw_burst) = self.config.blockdev_info.disk_rate_limiter_bw_bytes();
         let block_rate_limit = RateLimiterConfig::new(
-            self.config.blockdev_info.disk_rate_limiter_bw_max_rate,
+            bw_rate,
             self.config.blockdev_info.disk_rate_limiter_ops_max_rate,
-            self.config
-                .blockdev_info
-                .disk_rate_limiter_bw_one_time_burst,
+            bw_burst,
             self.config
                 .blockdev_info
                 .disk_rate_limiter_ops_one_time_burst,

@@ -330,13 +330,10 @@ impl DragonballInner {
         let jailed_drive = self.get_resource(path, id).context("get resource")?;
         self.cached_block_devices.insert(id.to_string());
 
+        let (bw_rate, bw_burst) = self.config.blockdev_info.disk_rate_limiter_bw_bytes();
         let bandwidth = TokenBucketConfigInfo {
-            size: self.config.blockdev_info.disk_rate_limiter_bw_max_rate,
-            one_time_burst: self
-                .config
-                .blockdev_info
-                .disk_rate_limiter_bw_one_time_burst
-                .unwrap_or(0),
+            size: bw_rate,
+            one_time_burst: bw_burst.unwrap_or(0),
             refill_time: DEFAULT_RATE_LIMITER_REFILL_TIME,
         };
 
