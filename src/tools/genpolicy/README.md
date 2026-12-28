@@ -85,8 +85,17 @@ The nodes' containerd must present image layers the way `genpolicy` models them:
 
 With kata-deploy, set `snapshotter.erofsMergeMode=unmerged`,
 `snapshotter.erofsSnapshotterMode=memory` and `snapshotter.erofsDmverity=true`.
-Its default merged layout and disk-backed writable layer are not supported by
-this verification mode.
+The policy denies kata-deploy's default merged layout and disk-backed writable
+layer by design, because the host could use either to change a container's files
+without the guest noticing:
+
+- Merged layout: containerd presents the merged `fsmeta.erofs` and its layers
+  without dm-verity, even with `dmverity_mode = "on"`, so there is no root hash
+  to bind.
+- Disk-backed writable layer: the host provides the disk that becomes the top
+  layer of the container's root filesystem, so files on it can replace or hide
+  verified image files. With `memory`, the agent creates this layer empty in
+  guest memory instead.
 
 The default `genpolicy-settings.json` describes guest-pulled images, so also
 apply the [`30-host-erofs-dm-verity-drop-in.json`](drop-in-examples/30-host-erofs-dm-verity-drop-in.json)
