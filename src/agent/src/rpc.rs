@@ -1260,6 +1260,8 @@ impl agent_ttrpc::AgentService for AgentService {
             }
         }
 
+        let addresses = crate::netlink::Handle::parse_interface_addresses(&interface)
+            .map_ttrpc_err(|e| format!("update interface: {e:?}"))?;
         let mut sandbox = self.sandbox.lock().await;
 
         #[cfg(not(target_arch = "s390x"))]
@@ -1306,7 +1308,7 @@ impl agent_ttrpc::AgentService for AgentService {
 
         sandbox
             .rtnl
-            .update_interface(&interface)
+            .update_interface(&interface, &addresses)
             .await
             .map_ttrpc_err(|e| format!("update interface: {e:?}"))?;
 

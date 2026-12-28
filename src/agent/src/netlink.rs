@@ -79,7 +79,47 @@ impl Handle {
         Ok(Handle { handle })
     }
 
-    pub async fn update_interface(&mut self, iface: &Interface) -> Result<()> {
+    pub(crate) fn parse_interface_addresses(iface: &Interface) -> Result<Vec<IpNetwork>> {
+        // Get whether the network stack has ipv6 enabled or disabled.
+        let supports_ipv6_all = fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false);
+        let supports_ipv6_default =
+            fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6")
+                .map(|s| s.trim() == "0")
+                .unwrap_or(false);
+        let supports_ipv6 = supports_ipv6_default || supports_ipv6_all;
+
+        // Collect supported addresses before changing the link.
+        let mut ip_addresses = Vec::with_capacity(iface.IPAddresses.len());
+        for ip_address in &iface.IPAddresses {
+            let ip = IpAddr::from_str(ip_address.address())?;
+            // Linux acknowledges 0.0.0.0 without installing a replacement address.
+            if ip == Ipv4Addr::UNSPECIFIED {
+                return Err(anyhow!("unspecified IPv4 address on {}", iface.name));
+            }
+
+            let mask = ip_address.mask().parse::<u8>()?;
+
+            let net = IpNetwork::new(ip, mask)?;
+            if !net.is_ipv4() && !supports_ipv6 {
+                // If we're dealing with an ipv6 address, but the stack does not
+                // support ipv6, skip adding it otherwise it will lead to an
+                // error at the "CreatePodSandbox" time.
+                continue;
+            }
+
+            ip_addresses.push(net);
+        }
+
+        Ok(ip_addresses)
+    }
+
+    pub async fn update_interface(
+        &mut self,
+        iface: &Interface,
+        ip_addresses: &[IpNetwork],
+    ) -> Result<()> {
         // The reliable way to find link is using hardware address
         // as filter. However, hardware filter might not be supported
         // by netlink, we may have to dump link list and then find the
@@ -109,37 +149,14 @@ impl Handle {
             }
         };
 
+        let index = link.index();
         // Bring down interface if it is UP
         if link.is_up() {
-            self.enable_link(link.index(), false).await?;
+            self.enable_link(index, false).await?;
         }
 
-        // Get whether the network stack has ipv6 enabled or disabled.
-        let supports_ipv6_all = fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
-            .map(|s| s.trim() == "0")
-            .unwrap_or(false);
-        let supports_ipv6_default =
-            fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6")
-                .map(|s| s.trim() == "0")
-                .unwrap_or(false);
-        let supports_ipv6 = supports_ipv6_default || supports_ipv6_all;
-
-        // Add new ip addresses from request
-        for ip_address in &iface.IPAddresses {
-            let ip = IpAddr::from_str(ip_address.address())?;
-            let mask = ip_address.mask().parse::<u8>()?;
-
-            let net = IpNetwork::new(ip, mask)?;
-            if !net.is_ipv4() && !supports_ipv6 {
-                // If we're dealing with an ipv6 address, but the stack does not
-                // support ipv6, skip adding it otherwise it will lead to an
-                // error at the "CreatePodSandbox" time.
-                continue;
-            }
-
-            self.add_addresses(link.index(), std::iter::once(net))
-                .await?;
-        }
+        self.add_addresses(index, ip_addresses.iter().copied())
+            .await?;
 
         // we need to update the link's interface name, thus we should rename the existed link whose name
         // is the same with the link's request name, otherwise, it would update the link failed with the
@@ -939,6 +956,7 @@ mod tests {
     // Constants for ARP neighbor tests
     const TEST_DUMMY_INTERFACE: &str = "dummy_for_arp";
     const TEST_ARP_IP: &str = "192.0.2.127";
+    const ADDRESS_LINK: &str = "addr-test";
 
     /// Helper function to check if the result is a netlink EACCES error
     fn is_netlink_permission_error<T>(result: &Result<T>) -> bool {
@@ -1020,7 +1038,7 @@ mod tests {
             ..Default::default()
         };
 
-        let update_result = handle.update_interface(&iface).await;
+        let update_result = update_interface(&mut handle, &iface).await;
         let observed_mac = handle
             .find_link(LinkFilter::Name(LINK_NAME))
             .await
@@ -1415,5 +1433,72 @@ mod tests {
             "expected route not found in `ip -6 route show` output: {}",
             stdout
         );
+    }
+
+    async fn update_interface(handle: &mut Handle, iface: &Interface) -> Result<()> {
+        let addresses = Handle::parse_interface_addresses(iface)?;
+        handle.update_interface(iface, &addresses).await
+    }
+
+    async fn address_test_link() -> Option<(Handle, u32, impl Drop)> {
+        let handle = Handle::new().unwrap();
+        let link = rtnetlink::LinkDummy::new(ADDRESS_LINK).up().build();
+        match handle.handle.link().add(link).execute().await {
+            Ok(()) => {}
+            Err(rtnetlink::Error::NetlinkError(err))
+                if matches!(
+                    -err.raw_code(),
+                    libc::EPERM | libc::EACCES | libc::EOPNOTSUPP
+                ) =>
+            {
+                eprintln!("Skipping test: cannot create dummy link: {err}");
+                return None;
+            }
+            Err(err) => panic!("failed to create {}: {}", ADDRESS_LINK, err),
+        }
+        let cleanup = scopeguard::guard(ADDRESS_LINK, |name| {
+            let _ = Command::new("ip").args(["link", "delete", name]).output();
+        });
+        let index = handle
+            .find_link(LinkFilter::Name(ADDRESS_LINK))
+            .await
+            .unwrap()
+            .index();
+        Some((handle, index, cleanup))
+    }
+
+    fn test_interface(ip: &str) -> Interface {
+        Interface {
+            name: ADDRESS_LINK.into(),
+            hwAddr: "02:00:00:00:00:31".into(),
+            IPAddresses: vec![IPAddress {
+                address: ip.into(),
+                mask: "24".into(),
+                ..Default::default()
+            }],
+            mtu: 1500,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    #[serial(address_updates)]
+    async fn reject_unspecified_ipv4_address() {
+        skip_if_not_root!();
+        let Some((mut handle, index, _link)) = address_test_link().await else {
+            return;
+        };
+        let iface = test_interface("192.0.2.1");
+        update_interface(&mut handle, &iface).await.unwrap();
+        let mut invalid = test_interface("0.0.0.0");
+        invalid.hwAddr = "02:00:00:00:00:32".into();
+        assert!(update_interface(&mut handle, &invalid).await.is_err());
+        let link = handle.find_link(LinkFilter::Index(index)).await.unwrap();
+        assert_eq!(link.address().to_lowercase(), iface.hwAddr);
+        let current = handle
+            .list_addresses(AddressFilter::LinkIndex(index))
+            .await
+            .unwrap();
+        assert!(current.iter().any(|a| a.local() == "192.0.2.1"));
     }
 }
