@@ -459,15 +459,15 @@ pub struct CommonData {
     pub image_layer_verification: ImageLayerVerification,
 
     /// The erofs-utils version of the nodes' `mkfs.erofs`.
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub erofs_utils_version: String,
 
     /// The options containerd's EROFS differ always passes to `mkfs.erofs`.
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub erofs_mkfs_fixed_options: Vec<String>,
 
     /// The `mkfs_options` configured for the nodes' containerd EROFS differ.
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub erofs_mkfs_options: Vec<String>,
 }
 

@@ -189,15 +189,30 @@ impl Settings {
                 }
             }
         }
-        // Guest-pulled images have no host EROFS layers for the declared root hashes to match.
-        if settings.cluster_config.guest_pull
-            && settings.common.image_layer_verification
-                == policy::ImageLayerVerification::HostErofsDmVerity
-        {
-            panic!(
-                "The settings field <common.image_layer_verification> \"host-erofs-dm-verity\" \
-                requires <cluster_config.guest_pull> to be false."
-            );
+        let common = &settings.common;
+        if common.image_layer_verification == policy::ImageLayerVerification::HostErofsDmVerity {
+            // Guest-pulled images have no host EROFS layers for the declared root hashes to match.
+            if settings.cluster_config.guest_pull {
+                panic!(
+                    "The settings field <common.image_layer_verification> \"host-erofs-dm-verity\" \
+                    requires <cluster_config.guest_pull> to be false."
+                );
+            }
+            for (field, missing) in [
+                ("erofs_utils_version", common.erofs_utils_version.is_empty()),
+                (
+                    "erofs_mkfs_fixed_options",
+                    common.erofs_mkfs_fixed_options.is_empty(),
+                ),
+                ("erofs_mkfs_options", common.erofs_mkfs_options.is_empty()),
+            ] {
+                if missing {
+                    panic!(
+                        "The settings field <common.image_layer_verification> \"host-erofs-dm-verity\" \
+                        requires <common.{field}> to be set."
+                    );
+                }
+            }
         }
     }
 }
@@ -238,6 +253,43 @@ mod tests {
             {"op": "replace", "path": "/common/image_layer_verification", "value": "host-erofs-dm-verity"},
             {"op": "replace", "path": "/cluster_config/guest_pull", "value": true}
         ]));
+    }
+
+    #[test]
+    fn settings_without_erofs_fields_keep_working() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "remove", "path": "/common/image_layer_verification"},
+            {"op": "remove", "path": "/common/erofs_utils_version"},
+            {"op": "remove", "path": "/common/erofs_mkfs_fixed_options"},
+            {"op": "remove", "path": "/common/erofs_mkfs_options"}
+        ]));
+        assert_eq!(
+            settings.common.image_layer_verification,
+            policy::ImageLayerVerification::None
+        );
+    }
+
+    #[test]
+    fn host_erofs_dm_verity_needs_each_erofs_field() {
+        for field in [
+            "erofs_utils_version",
+            "erofs_mkfs_fixed_options",
+            "erofs_mkfs_options",
+        ] {
+            let error = std::panic::catch_unwind(|| {
+                load_patched(serde_json::json!([
+                    {"op": "replace", "path": "/common/image_layer_verification", "value": "host-erofs-dm-verity"},
+                    {"op": "replace", "path": "/cluster_config/guest_pull", "value": false},
+                    {"op": "remove", "path": format!("/common/{field}")}
+                ]))
+            })
+            .unwrap_err();
+            let message = error.downcast_ref::<String>().unwrap();
+            assert!(
+                message.contains(&format!("requires <common.{field}> to be set")),
+                "{message}"
+            );
+        }
     }
 
     #[test]
