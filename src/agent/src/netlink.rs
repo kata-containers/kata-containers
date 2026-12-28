@@ -153,7 +153,7 @@ impl Handle {
                 }
 
                 // update the existing interface name with a temporary name, otherwise
-                // it would failed to udpate this interface with an existing name.
+                // it would failed to update this interface with an existing name.
                 let link_name = link.name();
                 let temp_name = link_name.clone() + "_temp";
                 let msg = LinkUnspec::new_with_index(link.index())
@@ -287,7 +287,7 @@ impl Handle {
         Ok(prev_mac)
     }
 
-    /// Retireve available network interfaces.
+    /// Retrieve available network interfaces.
     pub async fn list_interfaces(&self) -> Result<Vec<Interface>> {
         let mut list = Vec::new();
 
