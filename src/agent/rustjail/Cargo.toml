@@ -44,7 +44,7 @@ tokio = { features = [
   "time",
 ], workspace = true }
 tokio-vsock.workspace = true
-zbus = "5"
+zbus = "6.9"
 
 # Local dependencies
 kata-sys-util.workspace = true

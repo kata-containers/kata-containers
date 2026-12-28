@@ -68,6 +68,9 @@ resolver = "2"
 exclude = [
   "src/tools",
 
+  # Third-party crates this repository patches; see each VENDORED.md
+  "src/third_party",
+
   # We are cloning and building rust packages under
   # "tools/packaging/kata-deploy/local-build/build" folder, which may mislead
   # those packages to think they are part of the kata root workspace
@@ -278,7 +281,8 @@ which = "4.3.0"
 codegen-units = 1
 opt-level = "z"
 
-# Until a cgroups-rs release has these changes, also for the crates that
-# depend on it, such as containerd-shim.
+# Until a cgroups-rs release has the upstream changes this was pinned for and
+# builds against zbus 6.9.0 or later, also for the crates that depend on it,
+# such as containerd-shim. See src/third_party/cgroups-rs/VENDORED.md.
 [patch.crates-io]
-cgroups-rs = { git = "https://github.com/kata-containers/cgroups-rs", rev = "a830f86e33acec2f2fba2b8edb17cdc059d33cd2" }
+cgroups-rs = { path = "src/third_party/cgroups-rs" }

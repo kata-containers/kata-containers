@@ -10,7 +10,7 @@ use super::transformer::Transformer;
 use anyhow::Result;
 use oci::{LinuxPids, LinuxResources};
 use oci_spec::runtime as oci;
-use zbus::zvariant::Value;
+use zbus::Variant as Value;
 
 pub struct Pids {}
 

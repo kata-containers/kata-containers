@@ -9,7 +9,7 @@ use super::transformer::Transformer;
 use anyhow::{bail, Result};
 use oci::{LinuxCpu, LinuxResources};
 use oci_spec::runtime as oci;
-use zbus::zvariant::Value;
+use zbus::Variant as Value;
 
 const BASIC_SYSTEMD_VERSION: &str = "242";
 const DEFAULT_CPUQUOTAPERIOD: u64 = 100 * 1000;

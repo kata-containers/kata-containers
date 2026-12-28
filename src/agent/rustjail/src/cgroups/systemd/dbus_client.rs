@@ -10,9 +10,9 @@ use super::common::{
     CgroupHierarchy, Properties, NO_SUCH_UNIT_ERROR, SIGNAL_KILL, SLICE_SUFFIX, UNIT_MODE_REPLACE,
     WHO_ENUM_ALL,
 };
-use super::interface::system::ManagerProxyBlocking as SystemManager;
+use super::interface::system::ManagerProxy as SystemManager;
 use anyhow::{anyhow, Context, Result};
-use zbus::zvariant::Value;
+use zbus::Variant as Value;
 
 pub trait SystemdInterface {
     fn start_unit(&self, pid: i32, parent: &str, cg_hierarchy: &CgroupHierarchy) -> Result<()>;
@@ -35,19 +35,29 @@ impl DBusClient {
         Self { unit_name }
     }
 
-    fn build_proxy(&self) -> Result<SystemManager<'static>> {
-        let connection =
-            zbus::blocking::Connection::system().context("Establishing a D-Bus connection")?;
-        let proxy = SystemManager::new(&connection).context("Building a D-Bus proxy manager")?;
+    /// Runs `call` against systemd's manager on a new system bus connection.
+    ///
+    /// zbus 6 has no blocking API, so the connection is opened, used and
+    /// dropped inside one `zbus::block_on`, which drives it on this thread.
+    fn with_manager<T>(
+        &self,
+        call: impl AsyncFnOnce(SystemManager<'static>) -> Result<T>,
+    ) -> Result<T> {
+        zbus::block_on(async {
+            let connection = zbus::Connection::system()
+                .await
+                .context("Establishing a D-Bus connection")?;
+            let proxy = SystemManager::new(&connection)
+                .await
+                .context("Building a D-Bus proxy manager")?;
 
-        Ok(proxy)
+            call(proxy).await
+        })
     }
 }
 
 impl SystemdInterface for DBusClient {
     fn start_unit(&self, pid: i32, parent: &str, cg_hierarchy: &CgroupHierarchy) -> Result<()> {
-        let proxy = self.build_proxy()?;
-
         // enable CPUAccounting & MemoryAccounting & (Block)IOAccounting by default
         let mut properties: Properties = vec![
             ("CPUAccounting", Value::Bool(true)),
@@ -70,75 +80,79 @@ impl SystemdInterface for DBusClient {
             properties.push(("Delegate", Value::Bool(true)));
         }
 
-        proxy
-            .start_transient_unit(&self.unit_name, UNIT_MODE_REPLACE, &properties, &[])
-            .context(format!("failed to start transient unit {}", self.unit_name))?;
+        self.with_manager(async |proxy| {
+            proxy
+                .start_transient_unit(&self.unit_name, UNIT_MODE_REPLACE, &properties, &[])
+                .await
+                .context(format!("failed to start transient unit {}", self.unit_name))?;
 
-        Ok(())
+            Ok(())
+        })
     }
 
     fn set_properties(&self, properties: &Properties) -> Result<()> {
-        let proxy = self.build_proxy()?;
+        self.with_manager(async |proxy| {
+            proxy
+                .set_unit_properties(&self.unit_name, true, properties)
+                .await
+                .context(format!("failed to set unit {} properties", self.unit_name))?;
 
-        proxy
-            .set_unit_properties(&self.unit_name, true, properties)
-            .context(format!("failed to set unit {} properties", self.unit_name))?;
-
-        Ok(())
+            Ok(())
+        })
     }
 
     fn kill_unit(&self) -> Result<()> {
-        let proxy = self.build_proxy()?;
+        self.with_manager(async |proxy| {
+            proxy
+                .kill_unit(&self.unit_name, WHO_ENUM_ALL, SIGNAL_KILL)
+                .await
+                .or_else(|e| match e {
+                    zbus::Error::MethodError(error_name, _, _)
+                        if error_name.as_str() == NO_SUCH_UNIT_ERROR =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(e),
+                })
+                .context(format!("failed to kill unit {}", self.unit_name))?;
 
-        proxy
-            .kill_unit(&self.unit_name, WHO_ENUM_ALL, SIGNAL_KILL)
-            .or_else(|e| match e {
-                zbus::Error::MethodError(error_name, _, _)
-                    if error_name.as_str() == NO_SUCH_UNIT_ERROR =>
-                {
-                    Ok(())
-                }
-                _ => Err(e),
-            })
-            .context(format!("failed to kill unit {}", self.unit_name))?;
-
-        Ok(())
+            Ok(())
+        })
     }
 
     fn freeze_unit(&self) -> Result<()> {
-        let proxy = self.build_proxy()?;
+        self.with_manager(async |proxy| {
+            proxy
+                .freeze_unit(&self.unit_name)
+                .await
+                .context(format!("failed to freeze unit {}", self.unit_name))?;
 
-        proxy
-            .freeze_unit(&self.unit_name)
-            .context(format!("failed to freeze unit {}", self.unit_name))?;
-
-        Ok(())
+            Ok(())
+        })
     }
 
     fn thaw_unit(&self) -> Result<()> {
-        let proxy = self.build_proxy()?;
+        self.with_manager(async |proxy| {
+            proxy
+                .thaw_unit(&self.unit_name)
+                .await
+                .context(format!("failed to thaw unit {}", self.unit_name))?;
 
-        proxy
-            .thaw_unit(&self.unit_name)
-            .context(format!("failed to thaw unit {}", self.unit_name))?;
-
-        Ok(())
+            Ok(())
+        })
     }
 
     fn get_version(&self) -> Result<String> {
-        let proxy = self.build_proxy()?;
-
-        let systemd_version = proxy
-            .version()
-            .context("failed to get systemd version".to_string())?;
-
-        Ok(systemd_version)
+        self.with_manager(async |proxy| {
+            proxy
+                .version()
+                .await
+                .context("failed to get systemd version")
+        })
     }
 
     fn unit_exists(&self) -> Result<bool> {
-        let proxy = self.build_proxy()?;
-
-        match proxy.get_unit(&self.unit_name) {
+        self.with_manager(async |proxy| match proxy.get_unit(&self.unit_name).await {
             Ok(_) => Ok(true),
             Err(zbus::Error::MethodError(error_name, _, _))
                 if error_name.as_str() == NO_SUCH_UNIT_ERROR =>
@@ -149,18 +163,20 @@ impl SystemdInterface for DBusClient {
                 "failed to check if unit {} exists: {:?}",
                 self.unit_name, e
             ))),
-        }
+        })
     }
 
     fn add_process(&self, pid: i32, subcgroup: &str) -> Result<()> {
-        let proxy = self.build_proxy()?;
-        proxy
-            .attach_processes_to_unit(&self.unit_name, subcgroup, &[pid as u32])
-            .context(format!(
-                "failed to add process into unit {}",
-                self.unit_name
-            ))?;
+        self.with_manager(async |proxy| {
+            proxy
+                .attach_processes_to_unit(&self.unit_name, subcgroup, &[pid as u32])
+                .await
+                .context(format!(
+                    "failed to add process into unit {}",
+                    self.unit_name
+                ))?;
 
-        Ok(())
+            Ok(())
+        })
     }
 }

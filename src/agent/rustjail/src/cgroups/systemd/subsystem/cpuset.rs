@@ -12,7 +12,7 @@ use bit_vec::BitVec;
 use oci::{LinuxCpu, LinuxResources};
 use oci_spec::runtime as oci;
 use std::convert::{TryFrom, TryInto};
-use zbus::zvariant::Value;
+use zbus::Variant as Value;
 
 const BASIC_SYSTEMD_VERSION: &str = "244";
 
