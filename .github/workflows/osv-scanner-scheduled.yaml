@@ -39,7 +39,7 @@ jobs:
           scan-args: |-
             --config=osv-scanner.toml
             --recursive
-            --call-analysis=none
+            --no-call-analysis=all
             ./
 
       - name: Run OSV-Scanner (generate SARIF)
@@ -50,7 +50,7 @@ jobs:
           scan-args: |-
             --config=osv-scanner.toml
             --recursive
-            --call-analysis=none
+            --no-call-analysis=all
             --format=sarif
             --output-file=results.sarif
             ./

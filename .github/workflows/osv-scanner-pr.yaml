@@ -38,7 +38,7 @@ jobs:
           scan-args: |-
             --config=osv-scanner.toml
             --recursive
-            --call-analysis=none
+            --no-call-analysis=all
             --format=json
             --output-file=base-results.json
             ./
@@ -65,7 +65,7 @@ jobs:
           scan-args: |-
             --config=osv-scanner.toml
             --recursive
-            --call-analysis=none
+            --no-call-analysis=all
             --format=json
             --output-file=pr-results.json
             ./
