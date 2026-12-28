@@ -8,15 +8,18 @@ package virtcontainers
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/agent/protocols/grpc"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
+	"github.com/moby/sys/mountinfo"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -258,4 +261,205 @@ func TestShareFileCopyGuestPath(t *testing.T) {
 	expected := "^" + regexp.QuoteMeta(defaultKataGuestSharedDir) +
 		`container-id-[0-9a-f]{16}-resolv\.conf$`
 	assert.Regexp(t, expected, sharedFile.guestPath)
+}
+
+func TestCleanupSandboxShareDir(t *testing.T) {
+	// Point kataHostSharedDir at a temp dir so we never touch the real one.
+	// Resolve the temp root first: on systems where TMPDIR contains a
+	// symlink, t.TempDir() keeps that prefix, while CleanupSandboxShareDir
+	// resolves symlinks in the sandbox path parent before comparing mount
+	// points. Using the resolved root keeps the fake mount paths aligned
+	// with the resolved comparison root (see CodeRabbit review).
+	orig := kataHostSharedDir
+	testHostDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	kataHostSharedDir = func() string { return testHostDir }
+	t.Cleanup(func() { kataHostSharedDir = orig })
+
+	sandboxPath := getSandboxPath("sandbox-id")
+
+	override := func(mountsFn func() ([]*mountinfo.Info, error), unmountFn func(string) error) {
+		t.Helper()
+		origGetMounts := getMounts
+		origUnmount := unmountShareMountPoint
+		getMounts = mountsFn
+		unmountShareMountPoint = unmountFn
+		t.Cleanup(func() {
+			getMounts = origGetMounts
+			unmountShareMountPoint = origUnmount
+		})
+	}
+
+	t.Run("missing dir is a no-op", func(t *testing.T) {
+		assert.NoError(t, CleanupSandboxShareDir("sandbox-missing"))
+	})
+
+	t.Run("empty dir is removed", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(sandboxPath, 0o755))
+		assert.NoError(t, CleanupSandboxShareDir("sandbox-id"))
+		_, err := os.Lstat(sandboxPath)
+		assert.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("mount enumeration failure refuses removal", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(sandboxPath, 0o755))
+		override(func() ([]*mountinfo.Info, error) {
+			return nil, errors.New("injected failure")
+		}, unmountShareMountPoint)
+
+		// Cannot enumerate mounts -> must refuse to remove anything
+		// (fail-safe: deleting without proof would risk recursing into
+		// host data through a surviving bind mount).
+		assert.Error(t, CleanupSandboxShareDir("sandbox-id"))
+		_, err := os.Lstat(sandboxPath)
+		assert.NoError(t, err)
+	})
+
+	t.Run("unmount failure refuses removal", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(sandboxPath, 0o755))
+		override(func() ([]*mountinfo.Info, error) {
+			return []*mountinfo.Info{{Mountpoint: sandboxPath}}, nil
+		}, func(string) error { return errors.New("injected EBUSY") })
+
+		// A mount that cannot be unmounted must abort cleanup and leave
+		// the directory in place.
+		assert.Error(t, CleanupSandboxShareDir("sandbox-id"))
+		_, err := os.Lstat(sandboxPath)
+		assert.NoError(t, err)
+	})
+
+	t.Run("surviving mount after unmount refuses removal", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(sandboxPath, 0o755))
+		override(func() ([]*mountinfo.Info, error) {
+			// The mount stays present on the post-unmount sweep even
+			// though the umount call reported success (e.g. lazy
+			// unmount not yet released).
+			return []*mountinfo.Info{{Mountpoint: sandboxPath}}, nil
+		}, func(string) error {
+			return nil
+		})
+
+		// Refuse to remove anything while a mount remains, even after an
+		// apparently successful unmount, to avoid recursively deleting
+		// host data through a surviving bind mount.
+		assert.Error(t, CleanupSandboxShareDir("sandbox-id"))
+		_, err := os.Lstat(sandboxPath)
+		assert.NoError(t, err)
+	})
+
+	t.Run("mounts unmounted then dir removed", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(sandboxPath, 0o755))
+		unmounted := false
+		override(func() ([]*mountinfo.Info, error) {
+			if !unmounted {
+				return []*mountinfo.Info{{Mountpoint: sandboxPath}}, nil
+			}
+			return nil, nil
+		}, func(string) error {
+			unmounted = true
+			return nil
+		})
+
+		// Sanity: after all mounts are released the directory is removed.
+		assert.NoError(t, CleanupSandboxShareDir("sandbox-id"))
+		_, err := os.Lstat(sandboxPath)
+		assert.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("symlinked host dir matches resolved mount points", func(t *testing.T) {
+		// Simulate a rootless deployment where the sandbox share dir is
+		// reached through a symlink: /proc/self/mountinfo reports the
+		// *resolved* mount point, so cleanup must match against it and not
+		// miss a surviving bind mount.
+		realDir := filepath.Join(testHostDir, "real")
+		require.NoError(t, os.MkdirAll(realDir, 0o755))
+		linkDir := filepath.Join(testHostDir, "link")
+		require.NoError(t, os.Symlink(realDir, linkDir))
+		sandboxRealPath := filepath.Join(realDir, "sandbox-id")
+		require.NoError(t, os.MkdirAll(sandboxRealPath, 0o755))
+		// Point the sandbox path under the symlinked dir.
+		origKataHost := kataHostSharedDir
+		kataHostSharedDir = func() string { return linkDir + "/" }
+		t.Cleanup(func() { kataHostSharedDir = origKataHost })
+
+		// A surviving bind mount on the *resolved* path must be detected and
+		// refuse removal, even though the caller-visible path is a symlink.
+		override(func() ([]*mountinfo.Info, error) {
+			return []*mountinfo.Info{{Mountpoint: sandboxRealPath}}, nil
+		}, unmountShareMountPoint)
+
+		assert.Error(t, CleanupSandboxShareDir("sandbox-id"))
+		if _, err := os.Lstat(linkDir); err != nil {
+			t.Fatalf("symlink was removed: %v", err)
+		}
+		if _, err := os.Lstat(sandboxRealPath); err != nil {
+			t.Fatalf("resolved sandbox dir was removed: %v", err)
+		}
+	})
+
+	t.Run("sandbox id being a symlink refuses cleanup", func(t *testing.T) {
+		// When <sandbox-id> itself is a symlink (e.g. a corrupted rootless
+		// entry), cleanup must refuse entirely: neither the mount scan nor
+		// removal may follow it, since the target may be unrelated host
+		// data (the target could even contain its own mounts, which we must
+		// not detach).
+		sandboxLink := getSandboxPath("sandbox-symlink")
+		require.NoError(t, os.MkdirAll(testHostDir, 0o755))
+		targetDir := filepath.Join(testHostDir, "unrelated-target")
+		require.NoError(t, os.MkdirAll(targetDir, 0o755))
+		require.NoError(t, os.Symlink(targetDir, sandboxLink))
+
+		called := false
+		override(func() ([]*mountinfo.Info, error) {
+			called = true
+			return nil, nil
+		}, unmountShareMountPoint)
+
+		assert.Error(t, CleanupSandboxShareDir("sandbox-symlink"))
+		assert.False(t, called, "mount scan must not run for a symlinked sandbox id")
+		// Neither the link nor its target may be touched.
+		if _, err := os.Lstat(sandboxLink); err != nil {
+			t.Fatalf("symlink entry was removed: %v", err)
+		}
+		if _, err := os.Lstat(targetDir); err != nil {
+			t.Fatalf("symlink target was removed: %v", err)
+		}
+	})
+
+	t.Run("EINVAL on vanished slave mount is tolerated", func(t *testing.T) {
+		// With mount propagation, unmounting a master entry also detaches
+		// its slave copies; a later snapshot entry may already be gone and
+		// unmount(2) then returns EINVAL. Mirror upstream umount_all and
+		// tolerate it -- the fresh re-enumeration still guards removal.
+		require.NoError(t, os.MkdirAll(sandboxPath, 0o755))
+		sawMaster := false
+		override(func() ([]*mountinfo.Info, error) {
+			if !sawMaster {
+				// First enumeration: both the master (mounts/a) and its
+				// slave copy (shared/a) are listed.
+				return []*mountinfo.Info{
+					{Mountpoint: filepath.Join(sandboxPath, "mounts", "a")},
+					{Mountpoint: filepath.Join(sandboxPath, "shared", "a")},
+				}, nil
+			}
+			// Re-enumeration after unmount: the master was detached, so
+			// nothing remains under the sandbox dir.
+			return nil, nil
+		}, func(path string) error {
+			// Tolerate EINVAL on the already-vanished entry; the master
+			// unmount actually succeeds.
+			if strings.HasSuffix(path, "shared/a") {
+				return syscall.EINVAL
+			}
+			sawMaster = true
+			return nil
+		})
+
+		assert.NoError(t, CleanupSandboxShareDir("sandbox-id"))
+		// The directory must have been removed: the vanished slave was
+		// tolerated and no mount remains to guard removal.
+		if _, err := os.Lstat(sandboxPath); !os.IsNotExist(err) {
+			t.Fatalf("dir not removed after EINVAL tolerance: %v", err)
+		}
+	})
 }

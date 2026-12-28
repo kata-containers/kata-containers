@@ -1116,6 +1116,18 @@ func (s *Sandbox) Delete(ctx context.Context) error {
 		s.Logger().WithError(err).Error("failed to cleanup share files")
 	}
 
+	// FilesystemShare.Cleanup() short-circuits on the prepared flag: a
+	// sandbox restored through the shim's delete path (fetchSandbox ->
+	// createSandbox) never had Prepare() called, so prepared is false and
+	// the host share directory may be left behind as a stale entry.
+	// CleanupSandboxShareDir only needs the sandbox ID, is idempotent, and
+	// refuses to remove a directory that still has mount points -- making
+	// it a safe fallback for the restored-sandbox case (mirrors upstream
+	// runtime-rs #14060).
+	if err := CleanupSandboxShareDir(s.id); err != nil {
+		s.Logger().WithError(err).Error("failed to cleanup sandbox share dir")
+	}
+
 	if err := s.cleanupEphemeralDisks(); err != nil {
 		s.Logger().WithError(err).Error("failed to cleanup ephemeral disks")
 	}
