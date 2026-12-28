@@ -1962,28 +1962,28 @@ imports = ["/etc/containerd/conf.d/*.toml", "/opt/kata/containerd/config.d/kata-
         let temp_path = temp_file.path();
         std::fs::write(
             temp_path,
-            "[plugins.\"io.containerd.snapshotter.v1.erofs\"]\nmax_unmerged_layers = 0\nenable_fsverity = true\n",
+            "[plugins.\"io.containerd.snapshotter.v1.erofs\"]\nset_immutable = false\nenable_fsverity = true\n",
         )
         .unwrap();
 
         // Sanity check: value is present before deletion.
         let before = get_toml_value(
             temp_path,
-            ".plugins.\"io.containerd.snapshotter.v1.erofs\".max_unmerged_layers",
+            ".plugins.\"io.containerd.snapshotter.v1.erofs\".set_immutable",
         )
         .unwrap();
-        assert_eq!(before, "0");
+        assert_eq!(before, "false");
 
         delete_toml_value(
             temp_path,
-            ".plugins.\"io.containerd.snapshotter.v1.erofs\".max_unmerged_layers",
+            ".plugins.\"io.containerd.snapshotter.v1.erofs\".set_immutable",
         )
         .unwrap();
 
         // The deleted key is gone, but sibling keys remain.
         let result = get_toml_value(
             temp_path,
-            ".plugins.\"io.containerd.snapshotter.v1.erofs\".max_unmerged_layers",
+            ".plugins.\"io.containerd.snapshotter.v1.erofs\".set_immutable",
         );
         assert!(result.is_err(), "deleted key should no longer be found");
 
@@ -2005,7 +2005,7 @@ imports = ["/etc/containerd/conf.d/*.toml", "/opt/kata/containerd/config.d/kata-
         // Deleting a key that does not exist must succeed and leave the file usable.
         delete_toml_value(
             temp_path,
-            ".plugins.\"io.containerd.snapshotter.v1.erofs\".max_unmerged_layers",
+            ".plugins.\"io.containerd.snapshotter.v1.erofs\".set_immutable",
         )
         .unwrap();
 
@@ -2025,13 +2025,13 @@ imports = ["/etc/containerd/conf.d/*.toml", "/opt/kata/containerd/config.d/kata-
         let temp_path = temp_file.path();
         std::fs::write(
             temp_path,
-            "{{ template \"base\" . }}\n[plugins.\"io.containerd.snapshotter.v1.erofs\"]\nmax_unmerged_layers = 0\n",
+            "{{ template \"base\" . }}\n[plugins.\"io.containerd.snapshotter.v1.erofs\"]\nset_immutable = false\n",
         )
         .unwrap();
 
         delete_toml_value(
             temp_path,
-            ".plugins.\"io.containerd.snapshotter.v1.erofs\".max_unmerged_layers",
+            ".plugins.\"io.containerd.snapshotter.v1.erofs\".set_immutable",
         )
         .unwrap();
 
@@ -2040,10 +2040,7 @@ imports = ["/etc/containerd/conf.d/*.toml", "/opt/kata/containerd/config.d/kata-
             content.starts_with("{{ template \"base\" . }}\n"),
             "non-TOML header must be preserved"
         );
-        assert!(
-            !content.contains("max_unmerged_layers"),
-            "value must be removed"
-        );
+        assert!(!content.contains("set_immutable"), "value must be removed");
     }
 
     #[test]
