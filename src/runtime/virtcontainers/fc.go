@@ -461,9 +461,6 @@ func (fc *firecracker) updateJailedFirecrackerPID() error {
 // and leaves it ready for RestoreVM. It must not reuse StartVM: that method
 // starts Firecracker with --config-file, which boots the guest.
 func (fc *firecracker) StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) (err error) {
-	if fc.config.VirtioMem {
-		return fc.memoryHotplugSnapshotError()
-	}
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "StartVMForRestore", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -1103,9 +1100,6 @@ func (fc *firecracker) fcInitConfiguration(ctx context.Context) (err error) {
 // In the context of firecracker, this will start the hypervisor,
 // for configuration, but not yet start the actual virtual machine
 func (fc *firecracker) StartVM(ctx context.Context, timeout int) error {
-	if fc.config.VirtioMem && (fc.config.BootFromTemplate || fc.config.BootToBeTemplate) {
-		return fc.memoryHotplugSnapshotError()
-	}
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "StartVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -1343,9 +1337,6 @@ func (fc *firecracker) fcPrepareSnapshotFile(hostPath string, sizeBytes int64) e
 // (PauseVM) when this is called, as Firecracker refuses to snapshot a running
 // microVM.
 func (fc *firecracker) SaveVM() error {
-	if fc.config.VirtioMem {
-		return fc.memoryHotplugSnapshotError()
-	}
 	span, _ := katatrace.Trace(context.Background(), fc.Logger(), "SaveVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 
@@ -1454,9 +1445,6 @@ func closeRestoreNetworkFds(fds []*os.File) error {
 // normal guest boot. Paths are resolved with the same jailed-path mapping as
 // SaveVM, so snapshot files staged into a target jail are visible to the API.
 func (fc *firecracker) RestoreVM(ctx context.Context, resume bool) error {
-	if fc.config.VirtioMem {
-		return fc.memoryHotplugSnapshotError()
-	}
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "RestoreVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 

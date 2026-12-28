@@ -45,10 +45,6 @@ func (m *fcMemoryHotplug) lock(ctx context.Context) error {
 
 func (m *fcMemoryHotplug) unlock() { <-m.gate }
 
-func (fc *firecracker) memoryHotplugSnapshotError() error {
-	return fmt.Errorf("Firecracker sandbox %q: snapshot is not supported with virtio-mem enabled", fc.id)
-}
-
 func (fc *firecracker) memoryHotplugRegion(boot uint32) (uint32, error) {
 	max := fc.config.DefaultMaxMemorySize
 	if max > math.MaxUint32 || max < uint64(boot)+fcMemorySlotMiB {

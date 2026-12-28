@@ -89,41 +89,6 @@ func TestFirecrackerMemoryHotplugLoadRefresh(t *testing.T) {
 	}
 }
 
-func TestFirecrackerMemoryHotplugSnapshotRejection(t *testing.T) {
-	fc := &firecracker{
-		config:     HypervisorConfig{VirtioMem: true, BootFromTemplate: true},
-		jailerRoot: t.TempDir(), fcConfig: &types.FcConfig{},
-	}
-	for _, tt := range []struct {
-		name string
-		run  func() error
-	}{
-		{"boot template", func() error { return fc.StartVM(context.Background(), 1) }},
-		{"save", fc.SaveVM},
-		{"launch restore", func() error { return fc.StartVMForRestore(context.Background(), 1, "", "") }},
-		{"restore", func() error { return fc.RestoreVM(context.Background(), true) }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := tt.run(); err == nil || !strings.Contains(err.Error(), "virtio-mem") {
-				t.Fatalf("expected explicit snapshot rejection, got %v", err)
-			}
-		})
-	}
-}
-
-func TestFirecrackerMemoryHotplugRestoreRejectsBeforeSetup(t *testing.T) {
-	// The incomplete config would otherwise fail during sandbox initialization.
-	// Restore must reject the incompatible mode before touching assets or network.
-	_, err := createSandboxFromConfig(context.Background(), SandboxConfig{
-		HypervisorType:   FirecrackerHypervisor,
-		HypervisorConfig: HypervisorConfig{VirtioMem: true},
-		RestoreConfig:    &VMRestoreConfig{},
-	}, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "snapshot is not supported with virtio-mem") {
-		t.Fatalf("expected early restore rejection, got %v", err)
-	}
-}
-
 func TestFirecrackerMemoryHotplugResize(t *testing.T) {
 	for _, tt := range []struct {
 		name                                  string

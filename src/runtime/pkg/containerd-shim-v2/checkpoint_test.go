@@ -304,26 +304,17 @@ func TestCheckpointRejectsUnsupportedHypervisorBeforeSnapshot(t *testing.T) {
 	assert.Empty(t, calls)
 }
 
-func TestCheckpointRejectsFirecrackerVirtioMemBeforePause(t *testing.T) {
-	paused := false
+func TestCheckpointAllowsFirecrackerVirtioMem(t *testing.T) {
 	s, err := checkpointService(t, &vcmock.Sandbox{
 		MockID: testSandboxID,
 		StatusFunc: func() vc.SandboxStatus {
 			return vc.SandboxStatus{Hypervisor: vc.FirecrackerHypervisor, HypervisorConfig: vc.HypervisorConfig{VirtioMem: true}}
 		},
-		PauseFunc: func() error {
-			paused = true
-			return errors.New("unexpected pause")
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.Checkpoint(context.Background(), checkpointRequest(t, t.TempDir(), t.TempDir()))
-	if assert.Error(t, err) {
-		assert.Contains(t, err.Error(), "virtio-mem")
-	}
-	assert.False(t, paused)
+	assert.NoError(t, s.ensureCheckpointBackendSupported())
 }
 
 func TestCheckpointAllowsFirecrackerVirtioMemDisabledBySandbox(t *testing.T) {
