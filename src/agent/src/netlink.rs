@@ -14,7 +14,7 @@ use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::neighbour::NeighbourFlags;
 use netlink_packet_route::route::{RouteHeader, RouteProtocol, RouteScope, RouteType};
 use netlink_packet_route::{
-    address::{AddressAttribute, AddressMessage},
+    address::{AddressAttribute, AddressHeaderFlags, AddressMessage},
     route::RouteMetric,
 };
 use netlink_packet_route::{
@@ -24,11 +24,13 @@ use netlink_packet_route::{
 use nix::errno::Errno;
 use protocols::types::{ARPNeighbor, IPAddress, IPFamily, Interface, Route};
 use rtnetlink::{new_connection, IpVersion, LinkUnspec, RouteMessageBuilder};
+use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
+use std::os::unix::fs::MetadataExt;
 use std::str::{self, FromStr};
 
 /// Search criteria to use when looking for a link in `find_link`.
@@ -63,12 +65,22 @@ pub enum AddressFilter {
     IpAddress(IpAddr),
 }
 
+#[derive(Debug, Default)]
+struct LinkAddresses {
+    // A new interface can reuse the ifindex of a deleted one.
+    // Track its sysfs inode to avoid applying stale address state
+    // to the replacement interface.
+    inode: u64,
+    managed: Vec<IpNetwork>,
+}
+
 /// A high level wrapper for netlink (and `rtnetlink` crate) for use by the Agent's RPC.
 /// It is expected to be consumed by the `AgentService`, so it operates with protobuf
 /// structures directly for convenience.
 #[derive(Debug)]
 pub struct Handle {
     handle: rtnetlink::Handle,
+    addresses: HashMap<u32, LinkAddresses>,
 }
 
 impl Handle {
@@ -76,7 +88,10 @@ impl Handle {
         let (conn, handle, _) = new_connection()?;
         tokio::spawn(conn);
 
-        Ok(Handle { handle })
+        Ok(Handle {
+            handle,
+            addresses: HashMap::new(),
+        })
     }
 
     pub(crate) fn parse_interface_addresses(iface: &Interface) -> Result<Vec<IpNetwork>> {
@@ -150,19 +165,34 @@ impl Handle {
         };
 
         let index = link.index();
+        let name = link.name();
+        let update_addresses = !ip_addresses.is_empty() || self.addresses.contains_key(&index);
+        if update_addresses {
+            let inode =
+                fs::metadata(format!("{}/{}", crate::linux_abi::SYSFS_NET_PATH, name))?.ino();
+            let state = self.addresses.entry(index).or_default();
+            if state.inode != inode {
+                *state = LinkAddresses {
+                    inode,
+                    ..Default::default()
+                };
+            }
+        }
+
         // Bring down interface if it is UP
         if link.is_up() {
             self.enable_link(index, false).await?;
         }
 
-        self.add_addresses(index, ip_addresses.iter().copied())
-            .await?;
+        if update_addresses {
+            self.set_addresses(index, ip_addresses).await?;
+        }
 
         // we need to update the link's interface name, thus we should rename the existed link whose name
         // is the same with the link's request name, otherwise, it would update the link failed with the
         // name conflicted.
         let mut new_link = None;
-        if link.name() != iface.name {
+        if name != iface.name {
             if let Ok(link) = self.find_link(LinkFilter::Name(iface.name.as_str())).await {
                 // Bring down interface if it is UP
                 if link.is_up() {
@@ -688,6 +718,73 @@ impl Handle {
         Ok(())
     }
 
+    async fn set_addresses(&mut self, index: u32, desired: &[IpNetwork]) -> Result<()> {
+        let state = self.addresses.entry(index).or_default();
+        if desired.is_empty() {
+            return Ok(());
+        }
+
+        let stale: Vec<_> = state
+            .managed
+            .iter()
+            .copied()
+            .filter(|ip| !desired.contains(ip))
+            .collect();
+
+        // Install the replacement before touching the old primary. Remember
+        // each successful add so a partial update can be retried.
+        for &net in desired {
+            self.add_addresses(index, [net]).await?;
+            let managed = &mut self.addresses.entry(index).or_default().managed;
+            if !managed.contains(&net) {
+                managed.push(net);
+            }
+        }
+
+        if stale.is_empty() {
+            return Ok(());
+        }
+
+        let mut current = self.list_addresses(AddressFilter::LinkIndex(index)).await?;
+        for &net in &stale {
+            let state = self.addresses.entry(index).or_default();
+            if let Some(pos) = current
+                .iter()
+                .position(|a| a.managed_network() == Some(net))
+            {
+                let address = current.remove(pos);
+                // Deleting an IPv4 primary can also remove guest aliases.
+                if net.is_ipv4()
+                    && !address.is_secondary()
+                    && current.iter().any(|a| {
+                        a.is_secondary()
+                            && a.prefix() == net.prefix()
+                            && a.peer_ip().is_some_and(|peer| net.contains(peer))
+                    })
+                {
+                    continue;
+                }
+                self.handle
+                    .address()
+                    .del(address.0)
+                    .execute()
+                    .await
+                    .context("delete stale interface address")?;
+            }
+
+            state.managed.retain(|ip| *ip != net);
+
+            // IPv6 replace can acknowledge a prefix change but keep the old prefix.
+            if net.is_ipv6() {
+                if let Some(&new) = desired.iter().find(|ip| ip.ip() == net.ip()) {
+                    self.add_addresses(index, [new]).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn add_arp_neighbors<I>(&mut self, list: I) -> Result<()>
     where
         I: IntoIterator<Item = ARPNeighbor>,
@@ -893,28 +990,41 @@ impl TryFrom<Address> for IPAddress {
 }
 
 impl Address {
+    fn peer_ip(&self) -> Option<IpAddr> {
+        self.0.attributes.iter().find_map(|attr| match attr {
+            AddressAttribute::Address(ip) => Some(*ip),
+            _ => None,
+        })
+    }
+
+    fn network(&self) -> Option<IpNetwork> {
+        let local = self.0.attributes.iter().find_map(|attr| match attr {
+            AddressAttribute::Local(ip) => Some(*ip),
+            _ => None,
+        });
+        IpNetwork::new(local.or_else(|| self.peer_ip())?, self.prefix()).ok()
+    }
+
+    // Agent-created addresses have no distinct peer.
+    fn managed_network(&self) -> Option<IpNetwork> {
+        let net = self.network()?;
+        (self.peer_ip().unwrap_or(net.ip()) == net.ip()).then_some(net)
+    }
+
+    fn is_secondary(&self) -> bool {
+        self.0.header.flags.contains(AddressHeaderFlags::Secondary)
+    }
+
     fn is_ipv6(&self) -> bool {
         u8::from(self.0.header.family) == libc::AF_INET6 as u8
     }
 
-    #[allow(dead_code)]
     fn prefix(&self) -> u8 {
         self.0.header.prefix_len
     }
 
     fn address(&self) -> String {
-        use AddressAttribute as Nla;
-        self.0
-            .attributes
-            .iter()
-            .find_map(|n| {
-                if let Nla::Address(data) = n {
-                    Some(data.to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default()
+        self.peer_ip().map(|ip| ip.to_string()).unwrap_or_default()
     }
 
     fn local(&self) -> String {
@@ -1481,24 +1591,80 @@ mod tests {
         }
     }
 
+    async fn assert_ipv4(handle: &Handle, index: u32, primary: &[&str], secondary: &[&str]) {
+        let addresses = handle
+            .list_addresses(AddressFilter::LinkIndex(index))
+            .await
+            .unwrap();
+        for (is_secondary, expected) in [(false, primary), (true, secondary)] {
+            let mut ips: Vec<_> = addresses
+                .iter()
+                .filter(|a| !a.is_ipv6() && a.is_secondary() == is_secondary)
+                .map(|a| {
+                    let local = a.local();
+                    let peer = a.address();
+                    if local == peer {
+                        format!("{local}/{}", a.prefix())
+                    } else {
+                        format!("{local} peer {peer}/{}", a.prefix())
+                    }
+                })
+                .collect();
+            ips.sort();
+            assert_eq!(ips, expected, "secondary = {}", is_secondary);
+        }
+    }
+
     #[tokio::test]
     #[serial(address_updates)]
-    async fn reject_unspecified_ipv4_address() {
+    async fn replace_managed_ipv4_address() {
         skip_if_not_root!();
         let Some((mut handle, index, _link)) = address_test_link().await else {
             return;
         };
-        let iface = test_interface("192.0.2.1");
+        let mut iface = test_interface("192.0.2.1");
         update_interface(&mut handle, &iface).await.unwrap();
         let mut invalid = test_interface("0.0.0.0");
         invalid.hwAddr = "02:00:00:00:00:32".into();
         assert!(update_interface(&mut handle, &invalid).await.is_err());
         let link = handle.find_link(LinkFilter::Index(index)).await.unwrap();
         assert_eq!(link.address().to_lowercase(), iface.hwAddr);
-        let current = handle
-            .list_addresses(AddressFilter::LinkIndex(index))
-            .await
-            .unwrap();
-        assert!(current.iter().any(|a| a.local() == "192.0.2.1"));
+        assert_ipv4(&handle, index, &["192.0.2.1/24"], &[]).await;
+
+        iface.IPAddresses.clear();
+        update_interface(&mut handle, &iface).await.unwrap();
+        assert_ipv4(&handle, index, &["192.0.2.1/24"], &[]).await;
+
+        // The same address on a replacement link belongs to the guest.
+        handle.handle.link().del(index).execute().await.unwrap();
+        let mut link = rtnetlink::LinkDummy::new(ADDRESS_LINK).up().build();
+        link.header.index = index;
+        handle.handle.link().add(link).execute().await.unwrap();
+        let guest = "192.0.2.1/24".parse().unwrap();
+        handle.add_addresses(index, [guest]).await.unwrap();
+        let replacement = test_interface("198.51.100.1");
+        update_interface(&mut handle, &replacement).await.unwrap();
+        assert_ipv4(&handle, index, &["192.0.2.1/24", "198.51.100.1/24"], &[]).await;
+    }
+
+    #[tokio::test]
+    #[serial(address_updates)]
+    async fn preserve_guest_peer_addresses() {
+        skip_if_not_root!();
+        let Some((mut handle, index, _link)) = address_test_link().await else {
+            return;
+        };
+        let add_peer = |local, peer| {
+            let args = ["addr", "add", local, "peer", peer, "dev", ADDRESS_LINK];
+            assert!(Command::new("ip").args(args).status().unwrap().success());
+        };
+        // Match the managed address even when the guest peer comes first.
+        add_peer("192.0.2.1", "198.51.100.1/24");
+        let old = "192.0.2.1/24".parse().unwrap();
+        let new = "203.0.113.2/24".parse().unwrap();
+        handle.set_addresses(index, &[old]).await.unwrap();
+        handle.set_addresses(index, &[new]).await.unwrap();
+        let primary = ["192.0.2.1 peer 198.51.100.1/24", "203.0.113.2/24"];
+        assert_ipv4(&handle, index, &primary, &[]).await;
     }
 }
