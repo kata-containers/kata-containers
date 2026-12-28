@@ -109,6 +109,10 @@ containerd, as shown by `containerd config dump | grep -E 'sandbox(_image)? ='`.
 
 Limitations:
 
+- Only `runtime-rs` is supported. The Go runtime does not send the dm-verity
+  options that the policy requires, so the policy denies its pods.
+- Only amd64 nodes are supported. `genpolicy` always reads the amd64 variant of a
+  multi-architecture image, so the policy denies pods on other nodes.
 - Only host-pulled images are supported: `genpolicy` refuses settings that also
   set `cluster_config.guest_pull` to true.
 - Only gzip-compressed layers are supported. The policy must declare every layer
