@@ -26,7 +26,8 @@ they read images through whatever snapshotter containerd already uses, and ask
 nothing of the host beyond hardware virtualization:
 
 - `qemu` and `qemu-runtime-rs` — QEMU (amd64, arm64, s390x, ppc64le)
-- `clh` and `clh-runtime-rs` — Cloud Hypervisor (amd64)
+- `clh` — Cloud Hypervisor (amd64)
+- `clh-runtime-rs` — Cloud Hypervisor (amd64, arm64)
 - `clh-azure`, `clh-azure-runtime-rs` and `openvmm-azure-runtime-rs` — Microsoft
   Hypervisor (mshv) hosts (amd64)
 - `dragonball` — Dragonball (amd64)
@@ -44,6 +45,25 @@ actually start a pod on a node of a supported architecture.
     architecture to the class itself through the shim's
     `runtimeClass.nodeSelector`, for example
     `--set-string shims.clh.runtimeClass.nodeSelector.kubernetes\.io/arch=amd64`.
+
+!!! warning "`clh-runtime-rs` on arm64 needs ACPI for a block device"
+
+    On arm64, Cloud Hypervisor boots the guest with a device tree unless the
+    kernel command line asks for ACPI. In a device tree guest the agent does not
+    find a block device that is hot plugged for a container, for example a block
+    volume, and the container does not start. To boot the guest with ACPI, add
+    `acpi=on acpi=nospcr` to the kernel parameters of the shim.
+
+    A `kernel_params` value in a drop-in replaces the value of the shim, so keep
+    the parameters that the shim already has:
+
+    ```yaml
+    shims:
+      clh-runtime-rs:
+        dropIn: |
+          [hypervisor.clh]
+          kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1 acpi=on acpi=nospcr"
+    ```
 
 !!! important "The hardware- and snapshotter-specific shims are not in `values.yaml`"
 
