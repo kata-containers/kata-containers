@@ -99,6 +99,8 @@ fn build_time(options: &[String]) -> Result<u64> {
         };
         time = Some(
             value
+                // mkfs.erofs reads a leading 0 as octal or hex.
+                .filter(|v| *v == "0" || v.starts_with(|c| matches!(c, '1'..='9')))
                 .and_then(|v| v.parse().ok())
                 .ok_or_else(|| anyhow!("invalid mkfs.erofs build time after {option:?}"))?,
         );
@@ -368,6 +370,9 @@ mod tests {
         assert!(time(&["--mkfs-time"]).is_err());
         assert!(time(&["-Tx"]).is_err());
         assert!(time(&["-T"]).is_err());
+        for ambiguous in ["-T010", "-T+010", "-T0x10"] {
+            assert!(time(&[ambiguous]).is_err(), "{ambiguous}");
+        }
     }
 
     #[test]
