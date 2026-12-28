@@ -32,6 +32,31 @@ const FS_TYPE_HUGETLB: &str = "hugetlbfs";
 const FS_GID_EQ: &str = "fsgid=";
 const SYS_FS_HUGEPAGES_PREFIX: &str = "/sys/kernel/mm/hugepages";
 
+// Mount options may arrive as individual entries ("noexec", "mode=1777")
+// or as a single comma-separated entry ("noexec,nosuid,mode=1777"), as
+// produced for the sandbox /dev/shm. Expand them so that each option can
+// be handled on its own.
+fn expand_mount_options(options: &[String]) -> Vec<String> {
+    options
+        .iter()
+        .flat_map(|option| option.split(','))
+        .map(str::trim)
+        .filter(|option| !option.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+// "fsgid" is a Kata-specific option used to set the mount point group; it
+// is not a valid mount option for the filesystem itself. Remove only that
+// option and preserve everything else (noexec, nosuid, nodev, mode, size,
+// ...) so it reaches the mount syscall.
+fn mount_options_without_fsgid(options: &[String]) -> Vec<String> {
+    expand_mount_options(options)
+        .into_iter()
+        .filter(|option| option != KATA_MOUNT_OPTION_FS_GID && !option.starts_with(FS_GID_EQ))
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct EphemeralHandler {}
 
@@ -59,11 +84,11 @@ impl StorageHandler for EphemeralHandler {
                 .context("allocate hugepages")?;
             Default::default()
         } else if !storage.options.is_empty() {
-            // By now we only support one option field: "fsGroup" which
-            // isn't an valid mount option, thus we should remove it when
-            // do mount.
-            let opts = parse_options(&storage.options);
-            storage.options = Default::default();
+            // Extract "fsgid" for the ownership handling below, but keep
+            // the remaining mount options instead of dropping them all.
+            let expanded_options = expand_mount_options(&storage.options);
+            let opts = parse_options(&expanded_options);
+            storage.options = mount_options_without_fsgid(&storage.options).into();
             opts
         } else {
             Default::default()
@@ -72,7 +97,6 @@ impl StorageHandler for EphemeralHandler {
         let mount = mount_storage(ctx.logger, &storage)?;
         set_ownership(ctx.logger, &storage)?;
 
-        // ephemeral_storage didn't support mount options except fsGroup.
         if let Some(fsgid) = opts.get(KATA_MOUNT_OPTION_FS_GID) {
             let gid = fsgid.parse::<u32>()?;
 
@@ -204,14 +228,13 @@ pub async fn update_ephemeral_mounts(
                 if storage.options.is_empty() {
                     continue;
                 } else {
-                    // assume that fsGid has already been set
+                    // assume that fsGid has already been set; remove it
+                    // wherever it appears, including inside a
+                    // comma-separated option entry, and keep the rest
                     let mount_path = Path::new(&storage.mount_point);
                     let src_path = Path::new(&storage.source);
-                    let opts: Vec<&String> = storage
-                        .options
-                        .iter()
-                        .filter(|&opt| !opt.starts_with(FS_GID_EQ))
-                        .collect();
+                    let mount_options = mount_options_without_fsgid(&storage.options);
+                    let opts: Vec<&String> = mount_options.iter().collect();
                     let (flags, options) = parse_mount_options(&opts)?;
 
                     info!(logger, "mounting storage";
@@ -246,6 +269,49 @@ pub async fn update_ephemeral_mounts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mount_options_without_fsgid() {
+        let cases: Vec<(Vec<&str>, Vec<&str>)> = vec![
+            // Composite entry, as produced for the sandbox /dev/shm
+            (
+                vec!["noexec,nosuid,nodev,mode=1777,size=65536k"],
+                vec!["noexec", "nosuid", "nodev", "mode=1777", "size=65536k"],
+            ),
+            // fsgid inside a composite entry
+            (
+                vec!["fsgid=1234,noexec", "nosuid,mode=1777"],
+                vec!["noexec", "nosuid", "mode=1777"],
+            ),
+            (
+                vec!["mode=1777,fsgid=1234,size=65536k,nodev"],
+                vec!["mode=1777", "size=65536k", "nodev"],
+            ),
+            // Individual entries
+            (
+                vec!["noexec", "fsgid=1234", "size=1g"],
+                vec!["noexec", "size=1g"],
+            ),
+            (vec!["fsgid=1234"], vec![]),
+            (vec!["fsgid", "noexec"], vec!["noexec"]),
+            // Empty segments are dropped
+            (vec!["", ",", "noexec,,nosuid,"], vec!["noexec", "nosuid"]),
+        ];
+
+        for (input, expected) in cases {
+            let input: Vec<String> = input.into_iter().map(ToOwned::to_owned).collect();
+            assert_eq!(mount_options_without_fsgid(&input), expected);
+        }
+
+        // fsgid must still be extractable from a composite entry
+        let expanded = expand_mount_options(&["noexec,fsgid=1234,mode=1777".to_string()]);
+        assert_eq!(
+            parse_options(&expanded)
+                .get(KATA_MOUNT_OPTION_FS_GID)
+                .map(String::as_str),
+            Some("1234")
+        );
+    }
 
     #[tokio::test]
     async fn test_ephemeral_mount_rollback_on_invalid_fsgid() {
