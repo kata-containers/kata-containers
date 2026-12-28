@@ -17,6 +17,7 @@ members = [
   "src/libs/safe-path",
   "src/libs/shim-interface",
   "src/libs/test-utils",
+  "src/libs/yakuza-deploy",
 
   # kata-agent
   "src/agent",
@@ -141,6 +142,7 @@ runtime-spec = { path = "src/libs/runtime-spec" }
 safe-path = { path = "src/libs/safe-path" }
 shim-interface = { path = "src/libs/shim-interface" }
 test-utils = { path = "src/libs/test-utils" }
+yakuza-deploy = { path = "src/libs/yakuza-deploy" }
 
 # Local dependencies from `src/agent`
 kata-agent-policy = { path = "src/agent/policy" }
@@ -177,6 +179,7 @@ devicemapper = { git = "https://github.com/stratis-storage/devicemapper-rs", rev
 epoll = "=4.3.1"
 flate2 = "1.1.5"
 fuse-backend-rs = "0.14.0"
+ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3.30"
 go-flag = "0.1.0"
 gpt = "4.1.0"

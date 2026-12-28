@@ -295,6 +295,9 @@ jobs:
         run: |
           set -euo pipefail
           rustup component add clippy
+          cargo clippy --locked -p yakuza-deploy --all-targets -- -D warnings
+          cargo test --locked -p yakuza-deploy
+          src/yakuza/toolchain/test-guest-grant.sh
           cargo clippy --locked -p runtimes --features yakuza-admission --all-targets -- -D warnings
           ignored=()
           if [[ "$RATTLE" == success ]]; then

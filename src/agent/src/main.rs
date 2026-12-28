@@ -64,6 +64,8 @@ mod verdict_gate;
 mod version;
 mod vsock;
 mod watcher;
+#[cfg(feature = "yakuza-admission")]
+mod yakuza_admission;
 
 use config::GuestComponentsProcs;
 use mount::{cgroups_mount, general_mount, mount_debugfs};
@@ -463,6 +465,9 @@ async fn start_sandbox(
 
         tasks.push(debug_console_task);
     }
+
+    #[cfg(feature = "yakuza-admission")]
+    yakuza_admission::load(logger);
 
     // Initialize unique sandbox structure.
     let s = Sandbox::new(logger).context("Failed to create sandbox")?;

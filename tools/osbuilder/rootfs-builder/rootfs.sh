@@ -46,6 +46,9 @@ source "${lib_file}"
 # A gated guest judges what a request asks for by its policy, so it gets one, and a strict one.
 YAKUZA_VERDICT=${YAKUZA_VERDICT:-no}
 YAKUZA_VERDICTD=${YAKUZA_VERDICTD:-""}
+# A gated guest may also create containers only for a deploy that its owner signed.
+YAKUZA_ADMISSION=${YAKUZA_ADMISSION:-no}
+YAKUZA_OWNER=${YAKUZA_OWNER:-""}
 default_policy_file="${script_dir}/../../../src/kata-opa/allow-all.rego"
 if [[ "${YAKUZA_VERDICT}" == "yes" ]]; then
 	AGENT_POLICY="yes"
@@ -213,6 +216,14 @@ YAKUZA_VERDICT      When set to "yes", make a gated guest: the agent asks the Ya
 
 YAKUZA_VERDICTD     Path to the verdict server to install, built statically from
                     src/yakuza/verdictd. Required when YAKUZA_VERDICT is "yes".
+                    Default value: <not set>
+
+YAKUZA_ADMISSION    When set to "yes", the agent creates containers only for a deploy that the
+                    owner named by YAKUZA_OWNER signed. Needs YAKUZA_VERDICT="yes".
+                    Default value: no
+
+YAKUZA_OWNER        Path to the owner file: one line with the authority and the ed25519 public
+                    key, each as 64 hexadecimal digits. Required when YAKUZA_ADMISSION is "yes".
                     Default value: <not set>
 
 ARCH                Target architecture (according to \`uname -m\`).
@@ -439,6 +450,19 @@ check_env_variables()
 		[[ -f "${YAKUZA_VERDICTD}" ]] || die "YAKUZA_VERDICT needs YAKUZA_VERDICTD, the path to a built verdict server"
 	fi
 
+	[[ "${YAKUZA_ADMISSION}" == "yes" ]] || [[ "${YAKUZA_ADMISSION}" == "no" ]] || die "YAKUZA_ADMISSION(${YAKUZA_ADMISSION}) is invalid (must be yes or no)"
+
+	if [[ "${YAKUZA_ADMISSION}" == "yes" ]]; then
+		[[ "${YAKUZA_VERDICT}" == "yes" ]] || die "YAKUZA_ADMISSION needs YAKUZA_VERDICT=yes"
+		[[ -f "${YAKUZA_OWNER}" ]] || die "YAKUZA_ADMISSION needs YAKUZA_OWNER, the path to the owner file"
+		# The agent takes one line and at most one newline after it, so the image gets no other.
+		local owner_text
+		# The "x" keeps the newlines that a command substitution would drop.
+		owner_text="$(cat "${YAKUZA_OWNER}" && echo x)" || die "could not read ${YAKUZA_OWNER}"
+		[[ "${owner_text%x}" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$'\n'?$ ]] ||
+			die "${YAKUZA_OWNER} is not one line of an authority and a public key"
+	fi
+
 	[[ -n "${OSBUILDER_VERSION}" ]] || die "need osbuilder version"
 }
 
@@ -654,6 +678,13 @@ build_rootfs_distro()
 			engine_run_args+=" -v ${verdictd}:${verdictd}:ro"
 		fi
 
+		if [[ "${YAKUZA_ADMISSION}" == "yes" ]]; then
+			local owner
+			owner="$(readlink -f -v "${YAKUZA_OWNER}")"
+			engine_run_args+=" --env YAKUZA_OWNER=${owner}"
+			engine_run_args+=" -v ${owner}:${owner}:ro"
+		fi
+
 		# Install yq to /usr/local/bin inside the container instead of relying on
 		# a host GOPATH bind-mount (ci/install_yq.sh).
 		engine_run_args+=" --env INSTALL_IN_GOPATH=false"
@@ -704,6 +735,7 @@ build_rootfs_distro()
 			--env HOME="/root" \
 			--env AGENT_POLICY="${AGENT_POLICY}" \
 			--env YAKUZA_VERDICT="${YAKUZA_VERDICT}" \
+			--env YAKUZA_ADMISSION="${YAKUZA_ADMISSION}" \
 			--env CONFIDENTIAL_GUEST="${CONFIDENTIAL_GUEST}" \
 			--env NVIDIA_GPU_STACK="${NVIDIA_GPU_STACK}" \
 			--env KBUILD_SIGN_PIN="${KBUILD_SIGN_PIN}" \
@@ -872,8 +904,8 @@ EOF
 			fi
 		fi
 		make clean
-		make LIBC="${LIBC}" INIT="${AGENT_INIT}" SECCOMP="${SECCOMP}" AGENT_POLICY="${AGENT_POLICY}" YAKUZA_VERDICT="${YAKUZA_VERDICT}"
-		make install DESTDIR="${ROOTFS_DIR}" LIBC="${LIBC}" INIT="${AGENT_INIT}" YAKUZA_VERDICT="${YAKUZA_VERDICT}"
+		make LIBC="${LIBC}" INIT="${AGENT_INIT}" SECCOMP="${SECCOMP}" AGENT_POLICY="${AGENT_POLICY}" YAKUZA_VERDICT="${YAKUZA_VERDICT}" YAKUZA_ADMISSION="${YAKUZA_ADMISSION}"
+		make install DESTDIR="${ROOTFS_DIR}" LIBC="${LIBC}" INIT="${AGENT_INIT}" YAKUZA_VERDICT="${YAKUZA_VERDICT}" YAKUZA_ADMISSION="${YAKUZA_ADMISSION}"
 		if [[ "${SECCOMP}" == "yes" ]]; then
 			rm -rf "${libseccomp_install_dir}" "${gperf_install_dir}"
 		fi
@@ -899,6 +931,13 @@ EOF
 		install -D -o root -g root -m 0755 "${YAKUZA_VERDICTD}" -T "${ROOTFS_DIR}/usr/bin/yakuza-verdictd"
 		install -D -o root -g root -m 0644 "${script_dir}/../../../src/yakuza/policy/methods" \
 			-T "${ROOTFS_DIR}/etc/yakuza/policy"
+	fi
+
+	if [[ "${YAKUZA_ADMISSION}" == "yes" ]]; then
+		info "Install the owner that deploy admission answers to"
+		grep -q "/etc/yakuza/admission/owner" "${AGENT_DEST}" || \
+			die "${AGENT_DEST} was not built with YAKUZA_ADMISSION=yes"
+		install -D -o root -g root -m 0444 "${YAKUZA_OWNER}" -T "${ROOTFS_DIR}/etc/yakuza/admission/owner"
 	fi
 
 	if [[ "${AGENT_INIT}" == "yes" ]]; then

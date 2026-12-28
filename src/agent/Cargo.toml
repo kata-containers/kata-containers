@@ -90,6 +90,11 @@ async-compression = { features = ["gzip", "tokio"], version = "0.4.22" }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 
+# Deploy admission
+ed25519-dalek = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+yakuza-deploy = { workspace = true, optional = true }
+
 container-device-interface.workspace = true
 
 rustix = { features = ["mount"], version = "0.38.44" }
@@ -115,3 +120,5 @@ seccomp = ["rustjail/seccomp"]
 # Ask the Yakuza verdict server before every AgentService request. The verdict covers the kind of
 # request; agent-policy, which this turns on, checks what the request asks for.
 yakuza-verdict = ["agent-policy", "rustjail/refuse-links"]
+# Create a container only for a deploy that the owner signed. See src/yakuza_admission.rs.
+yakuza-admission = ["yakuza-verdict", "dep:ed25519-dalek", "dep:hex", "dep:yakuza-deploy"]

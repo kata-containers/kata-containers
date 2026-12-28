@@ -261,6 +261,18 @@ pub struct AgentService {
 }
 
 impl AgentService {
+    #[cfg(feature = "yakuza-admission")]
+    async fn admit_container(
+        &self,
+        req: &protocols::agent::CreateContainerRequest,
+    ) -> ttrpc::Result<()> {
+        let sandbox_id = self.sandbox.lock().await.id.clone();
+        // A request without a spec has no annotations, so it is refused too.
+        let annotations = req.OCI.get_or_default().Annotations.clone();
+        crate::yakuza_admission::admit(&sandbox_id, &req.container_id, &annotations)
+            .map_err(|why| ttrpc_error(ttrpc::Code::PERMISSION_DENIED, format!("{why:#}")))
+    }
+
     #[instrument]
     async fn do_create_container(
         &self,
@@ -959,6 +971,8 @@ impl agent_ttrpc::AgentService for AgentService {
     ) -> ttrpc::Result<Empty> {
         trace_rpc_call!(ctx, "create_container", req);
         let policy_state = is_allowed_stateful(&req).await?;
+        #[cfg(feature = "yakuza-admission")]
+        self.admit_container(&req).await?;
         self.do_create_container(req).await.map_ttrpc_err(same)?;
         policy_state.commit().await?;
         Ok(Empty::new())

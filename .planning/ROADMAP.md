@@ -161,7 +161,9 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   read left in place has to age out within that bound. Written (`YAKUZA_ADMISSION=yes`) and tested
   without a virtual machine; not yet tried on a real host
 - [ ] 10-04: Guest: the agent refuses containers without an admission, so a changed runtime cannot
-  skip the check
+  skip the check. Written (`YAKUZA_ADMISSION=yes` with `YAKUZA_VERDICT=yes`) as the owner's
+  signature of the deploy, and tested without a virtual machine; not yet tried in a real guest. The
+  guest does not learn of a revocation, and cannot see what an image holds
 
 #### Phase 11: Threshold secret release
 **Goal**: No single verifier can release a workload's secrets

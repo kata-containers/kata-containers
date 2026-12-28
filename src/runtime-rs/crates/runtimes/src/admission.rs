@@ -4,18 +4,11 @@
 //! the chains admit what it would run, runs in it only the images that admission names, and stops
 //! it once the statements no longer admit it.
 //!
-//! What would run is named by the pod annotation [`DEPLOY_ANNOTATION`]:
-//!
-//! ```text
-//! yakuza-deploy-v1
-//! docker.io/library/nginx@sha256:<64 hexadecimal digits>
-//! ```
-//!
-//! The deploy that the owner grants or revokes is the SHA-256 of these lines, each ended by one
-//! newline. The rule is decided by `admission_verify`, over files that a separate reader fetches
-//! from the chains. A file older than [`MAX_AGE`] counts for nothing, so a reader that stops
-//! closes the gate. The files are trusted as they are, so each of them, and every directory above
-//! it, has to be one that only root or the shim's own user can write.
+//! What would run is named by a pod annotation, which [`yakuza_deploy`] reads. The rule is decided
+//! by `admission_verify`, over files that a separate reader fetches from the chains. A file older
+//! than [`MAX_AGE`] counts for nothing, so a reader that stops closes the gate. The files are
+//! trusted as they are, so each of them, and every directory above it, has to be
+//! one that only root or the shim's own user can write.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -29,18 +22,9 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use kata_types::annotations::cri_containerd;
 use nix::unistd::geteuid;
-use sha2::{Digest, Sha256};
 use tokio::{process::Command, time};
-
-/// The pod annotation that holds a deploy's manifest. containerd hands it to the shim where the
-/// runtime's `pod_annotations` include `io.katacontainers.*`.
-const DEPLOY_ANNOTATION: &str = "io.katacontainers.yakuza.deploy";
-/// Set by containerd's CRI plugin on each container, after the pod's own annotations.
-const IMAGE_ANNOTATION: &str = "io.kubernetes.cri.image-name";
-const HEADER: &str = "yakuza-deploy-v1";
-const LONGEST_MANIFEST: usize = 16 * 1024;
+use yakuza_deploy::{is_id, Deploy};
 
 /// How old a file of statements may be, from when its read began.
 const MAX_AGE: Duration = Duration::from_secs(300);
@@ -190,53 +174,6 @@ fn said(output: &Output) -> String {
         .join("; ")
 }
 
-/// Whether a text is 32 bytes as 64 lowercase hexadecimal digits.
-fn is_id(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Whether a line is `<name>@sha256:<digest>`: an image that can be only one thing.
-fn is_pinned(line: &str) -> bool {
-    line.split_once("@sha256:").is_some_and(|(name, digest)| {
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b'@') && is_id(digest)
-    })
-}
-
-/// What a deploy's manifest names.
-#[derive(Debug)]
-struct Deploy {
-    id: String,
-    images: BTreeSet<String>,
-}
-
-impl Deploy {
-    fn from_manifest(manifest: &str) -> Result<Deploy> {
-        ensure!(
-            manifest.len() <= LONGEST_MANIFEST,
-            "the deploy manifest is over {LONGEST_MANIFEST} bytes"
-        );
-        let body = manifest.strip_suffix('\n').unwrap_or(manifest);
-        let mut lines = body.split('\n');
-        ensure!(
-            lines.next() == Some(HEADER),
-            "the deploy manifest does not start with {HEADER}"
-        );
-        let mut images = BTreeSet::new();
-        for line in lines {
-            ensure!(
-                is_pinned(line),
-                "the deploy manifest has a line that is not an image pinned by its sha256 digest"
-            );
-            images.insert(line.to_string());
-        }
-        ensure!(!images.is_empty(), "the deploy manifest names no image");
-        Ok(Deploy {
-            id: hex::encode(Sha256::digest(format!("{body}\n"))),
-            images,
-        })
-    }
-}
-
 /// The gate of one sandbox.
 pub(crate) struct Gate {
     host: Host,
@@ -246,12 +183,9 @@ pub(crate) struct Gate {
 impl Gate {
     /// Admits the sandbox of a pod with these annotations, or says why not.
     pub(crate) async fn open(host: Host, annotations: &HashMap<String, String>) -> Result<Gate> {
-        let manifest = annotations
-            .get(DEPLOY_ANNOTATION)
-            .with_context(|| format!("the pod has no {DEPLOY_ANNOTATION} annotation"))?;
         let gate = Gate {
             host,
-            deploy: Deploy::from_manifest(manifest)?,
+            deploy: Deploy::from_annotations(annotations)?,
         };
         gate.check().await?;
         Ok(gate)
@@ -259,30 +193,17 @@ impl Gate {
 
     /// Succeeds only while the deploy is still admitted.
     pub(crate) async fn check(&self) -> Result<()> {
-        self.host.admit(&self.deploy.id).await
+        self.host.admit(self.deploy.id()).await
     }
 
-    /// Admits one container of the sandbox. The sandbox's own container runs the image that
-    /// containerd is configured with; every other one has to run an image the deploy names.
+    /// Admits one container of the sandbox: the deploy has to cover it and still be admitted.
     pub(crate) async fn admit_container(
         &self,
         sandbox_id: &str,
         container_id: &str,
         annotations: &HashMap<String, String>,
     ) -> Result<()> {
-        let is_sandbox = container_id == sandbox_id
-            && annotations
-                .get(cri_containerd::CONTAINER_TYPE_LABEL_KEY)
-                .is_some_and(|kind| kind == cri_containerd::SANDBOX);
-        if !is_sandbox {
-            let image = annotations.get(IMAGE_ANNOTATION).with_context(|| {
-                format!("the container has no {IMAGE_ANNOTATION} annotation to say what it runs")
-            })?;
-            ensure!(
-                self.deploy.images.contains(image),
-                "image {image:?} is not in the deploy manifest"
-            );
-        }
+        self.deploy.covers(sandbox_id, container_id, annotations)?;
         self.check().await
     }
 }
@@ -318,6 +239,9 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    use kata_types::annotations::cri_containerd;
+    use yakuza_deploy::{DEPLOY_ANNOTATION, IMAGE_ANNOTATION};
+
     use super::*;
 
     const OWNER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -325,7 +249,7 @@ mod tests {
     const OTHER: &str = "docker.io/library/redis@sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
     fn manifest() -> String {
-        format!("{HEADER}\n{NGINX}\n")
+        format!("yakuza-deploy-v1\n{NGINX}\n")
     }
 
     fn pod(manifest: &str) -> HashMap<String, String> {
@@ -386,40 +310,6 @@ mod tests {
         fs::read_to_string(directory.join("asked")).unwrap()
     }
 
-    #[test]
-    fn a_manifest_names_one_deploy_however_its_end_is_written() {
-        let deploy = Deploy::from_manifest(&manifest()).unwrap();
-        // printf 'yakuza-deploy-v1\n<nginx>\n' | sha256sum
-        assert_eq!(deploy.id, hex::encode(Sha256::digest(manifest())));
-        assert!(is_id(&deploy.id));
-        let bare = Deploy::from_manifest(manifest().trim_end()).unwrap();
-        assert_eq!(bare.id, deploy.id);
-        let more = Deploy::from_manifest(&format!("{HEADER}\n{NGINX}\n{OTHER}\n")).unwrap();
-        assert_ne!(more.id, deploy.id);
-    }
-
-    #[test]
-    fn a_manifest_that_could_mean_two_things_is_refused() {
-        let digest = "2".repeat(64);
-        for bad in [
-            String::new(),
-            format!("{HEADER}\n"),
-            format!("yakuza-deploy-v2\n{NGINX}\n"),
-            format!("{HEADER}\nnginx:latest\n"),
-            format!("{HEADER}\nnginx@sha256:{}\n", "2".repeat(63)),
-            format!("{HEADER}\nnginx@sha256:{}\n", "A".repeat(64)),
-            format!("{HEADER}\n@sha256:{digest}\n"),
-            format!("{HEADER}\nnginx@latest@sha256:{digest}\n"),
-            format!("{HEADER}\n {NGINX}\n"),
-            format!("{HEADER}\n{NGINX}\r\n"),
-            format!("{HEADER}\n\n{NGINX}\n"),
-            format!("{HEADER}\n{NGINX}\n\n"),
-            format!("{HEADER}\n{}\n", "x".repeat(LONGEST_MANIFEST)),
-        ] {
-            assert!(Deploy::from_manifest(&bad).is_err(), "{:?}", bad);
-        }
-    }
-
     #[tokio::test]
     async fn a_sandbox_opens_only_on_the_checkers_yes() {
         let scratch = tempfile::tempdir().unwrap();
@@ -439,7 +329,10 @@ mod tests {
         let chains = format!("--solana {0}/solana --icp {0}/icp", directory.display());
         assert_eq!(
             asked(directory),
-            format!("check {OWNER} {} {chains} --max-age 300\n", gate.deploy.id)
+            format!(
+                "check {OWNER} {} {chains} --max-age 300\n",
+                gate.deploy.id()
+            )
         );
 
         // A witness is asked once it has a file.
@@ -629,7 +522,7 @@ mod tests {
             statements: directory.to_path_buf(),
         };
         mode(directory, 0o700);
-        let id = Deploy::from_manifest(&manifest()).unwrap().id;
+        let id = Deploy::from_manifest(&manifest()).unwrap().id().to_string();
         let grant = format!("yakuza-grant-v1 {OWNER} {id}\n");
         put(directory.join("authority"), OWNER);
         put(directory.join("solana"), &grant);

@@ -467,8 +467,44 @@ Run the reads on a timer, for example every minute, each with its file above as 
   cluster has to stop pods choosing another runtime.
 - Whoever can write the files above decides what is admitted, and can keep an old grant looking
   fresh.
-- A changed shim can skip all of this. Having the guest agent refuse such containers is the next
-  part of roadmap Phase 10.
+- A changed shim can skip all of this. A guest built to check for itself, below, narrows that.
+
+### The gate in the guest
+
+A guest image built with `YAKUZA_ADMISSION=yes` and `YAKUZA_VERDICT=yes` (cargo feature
+`yakuza-admission` of the agent) creates a container only for a deploy that the owner signed. The
+guest cannot reach a chain, so the owner signs each deploy once more, for the guest. It has been
+tested without a virtual machine: **no container has been refused inside a real guest yet.**
+
+The image holds one line, `<authority> <public key>`, in `/etc/yakuza/admission/owner`, given to
+the image builder as `YAKUZA_OWNER`. The key is the owner's, the one that the Solana statements are
+signed with, and signing happens on the owner's machine:
+
+```sh
+guest_grant/guest-grant.sh public <keypair-file>                        # <public key>
+guest_grant/guest-grant.sh sign <keypair-file> <authority> <deploy>     # <signature>
+```
+
+The pod carries the signature beside its manifest:
+
+```yaml
+metadata:
+  annotations:
+    io.katacontainers.yakuza.guest-grant: <signature, 128 hexadecimal digits>
+```
+
+- The agent refuses every container, the sandbox's own included, unless the pod has the manifest
+  and the owner's signature of it. A container other than the sandbox's own has to run an image
+  that the manifest names. One guest runs one deploy.
+- Without a good owner file the agent creates no container.
+- **The guest does not learn of a revocation.** A signature does not expire, and the guest's clock
+  is the host's to set, so a changed shim can use a signature again after the deploy is revoked.
+  Stopping a revoked deploy stays with the gate on the host.
+- **The guest cannot see what an image holds.** It reads the image's name from the annotation that
+  the runtime passes on, so a changed shim can name one image and supply other files.
+- Only the signature is checked, not the statements on the chains.
+- All of this holds only where the guest that boots is the gated image. Nothing yet proves that to
+  the owner: that needs attestation on TEE hardware.
 
 ## What is proved
 

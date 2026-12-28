@@ -49,6 +49,16 @@ ifeq ($(YAKUZA_VERDICT),yes)
     override EXTRA_RUSTFEATURES += yakuza-verdict
 endif
 
+##VAR YAKUZA_ADMISSION=yes|no define if agent creates containers only for a deploy the owner signed
+YAKUZA_ADMISSION ?= no
+
+# Enable Yakuza's deploy admission in the guest. It turns the verdict gate on too.
+ifeq ($(YAKUZA_ADMISSION),yes)
+    override EXTRA_RUSTFEATURES += yakuza-admission
+else ifneq ($(YAKUZA_ADMISSION),no)
+    $(error YAKUZA_ADMISSION is "$(YAKUZA_ADMISSION)": it must be yes or no)
+endif
+
 ##VAR INIT_DATA=yes|no define if agent enables the init data feature
 INIT_DATA ?= yes
 

@@ -1,0 +1,13 @@
+[package]
+authors = ["The Kata Containers community <kata-dev@lists.katacontainers.io>"]
+description = "What a Yakuza deploy is, for the host gate and the guest gate"
+edition = "2021"
+license = "Apache-2.0"
+name = "yakuza-deploy"
+version = "0.1.0"
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+kata-types = { workspace = true }
+sha2 = { workspace = true }

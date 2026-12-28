@@ -65,3 +65,9 @@ jobs:
           RUST_BACKTRACE: "1"
           RUST_LIB_BACKTRACE: "0"
         run: sudo -E PATH="$PATH" make test YAKUZA_VERDICT=yes
+      - name: Run the agent's tests with deploy admission
+        working-directory: src/agent
+        env:
+          RUST_BACKTRACE: "1"
+          RUST_LIB_BACKTRACE: "0"
+        run: sudo -E PATH="$PATH" make test YAKUZA_VERDICT=yes YAKUZA_ADMISSION=yes
