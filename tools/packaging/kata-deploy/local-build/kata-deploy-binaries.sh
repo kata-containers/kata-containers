@@ -404,7 +404,7 @@ get_latest_coco_guest_components_artefact_and_builder_image_version() {
 }
 
 get_coco_extension_oci_arch() {
-	arch_to_golang "$(uname -m)"
+	arch_to_golang
 }
 
 # Multi-arch scratch OCI container image from guest-components' "Publish OCI

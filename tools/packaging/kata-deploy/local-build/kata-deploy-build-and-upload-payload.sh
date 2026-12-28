@@ -14,6 +14,9 @@ set -o errtrace
 SCRIPT_DIR="$(cd "$(dirname "${0}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 
+# shellcheck source=tools/packaging/scripts/lib.sh
+source "${REPO_ROOT}/tools/packaging/scripts/lib.sh"
+
 REGISTRY="${1:-"quay.io/kata-containers/kata-deploy"}"
 TAG="${2:-}"
 ARTIFACTS_BUILD_DIR="${3:-${REPO_ROOT}/tools/packaging/kata-deploy/local-build/build}"
@@ -44,9 +47,7 @@ fi
 
 pushd "${REPO_ROOT}"
 
-arch=$(uname -m)
-[[ "${arch}" = "x86_64" ]] && arch="amd64"
-[[ "${arch}" = "aarch64" ]] && arch="arm64"
+arch=$(arch_to_golang)
 # Disable provenance and SBOM so each tag is a single image manifest. quay.io rejects
 # pushing multi-arch manifest lists that include attestation manifests ("manifest invalid").
 PLATFORM="linux/${arch}"

@@ -21,7 +21,7 @@ project="kata-containers"
 # shellcheck source=/dev/null
 source "${script_dir}/../scripts/lib.sh"
 
-ARCH=${ARCH:-$(arch_to_golang "$(uname -m)")}
+ARCH=${ARCH:-$(arch_to_golang)}
 
 get_kata_version() {
 	cat "${script_dir}/../../../VERSION"

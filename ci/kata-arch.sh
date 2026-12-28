@@ -29,15 +29,19 @@ Options:
 EOF
 }
 
+function die() {
+	echo >&2 "ERROR: ${script_name}: $*"
+	exit 1
+}
+
 # Convert architecture to the name used by golang
 function arch_to_golang() {
 	local -r arch="$1"
 
 	case "${arch}" in
-		aarch64) echo "arm64";;
-		ppc64le) echo "${arch}";;
+		aarch64|arm64) echo "arm64";;
 		x86_64) echo "amd64";;
-		s390x) echo "s390x";;
+		ppc64le|riscv64|s390x) echo "${arch}";;
 		*) die "unsupported architecture: ${arch}";;
 	esac
 }
