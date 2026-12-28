@@ -2460,7 +2460,7 @@ func (q *qemu) hotplugBlockDevice(ctx context.Context, drive *config.BlockDrive,
 // retry when an earlier device_del timed out and the guest finished the unplug
 // afterwards, and the retry still has the bridge slot and backend to release.
 func (q *qemu) qmpDeviceDel(ctx context.Context, devID string) error {
-	err := q.qmpMonitorCh.qmp.ExecuteDeviceDel(ctx, devID)
+	err := q.qmpMonitorCh.qmp.ExecuteDeviceDelWithQOMValidation(ctx, devID)
 	if govmmQemu.IsDeviceNotFound(err) {
 		q.Logger().WithField("dev-id", devID).Info("Device already removed from QEMU")
 		return nil
