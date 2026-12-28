@@ -902,7 +902,7 @@ the specific expected version of each component is present.
 
 ## References
 
-- [Kata Containers architecture](../architecture)
+- [Kata Containers architecture](architecture/README.md)
 - [dm-verity documentation](https://docs.kernel.org/admin-guide/device-mapper/verity.html)
 - [EROFS filesystem](https://docs.kernel.org/filesystems/erofs.html)
 - [systemd-sysext](https://www.freedesktop.org/software/systemd/man/latest/systemd-sysext.html)
