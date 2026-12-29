@@ -231,3 +231,84 @@ fn a_trailing_newline_after_a_number_adds_it_once() {
     assert!(policy(b"42\n").is_none());
     assert!(policy(b"42\n\n").is_none());
 }
+
+#[test]
+fn fuzz_every_frame_of_three_bytes_is_total() {
+    // The whole space of frames at the parser's own length: every version
+    // byte and every method number. Each reply must be the one the frame
+    // rule gives, and no input may abort.
+    let listed = [0, 41];
+    let mut allowed = 0u32;
+    for version in 0..256u32 {
+        for high in 0..256u32 {
+            for low in 0..256u32 {
+                let frame = [version as u8, high as u8, low as u8];
+                let method = high * 256 + low;
+                let expected: u8 = if version == u32::from(VERSION) && (method == 0 || method == 41) {
+                    1
+                } else {
+                    0
+                };
+                assert!(answer(&listed, &frame) == expected);
+                assert!(answer(&[], &frame) == 0);
+                allowed += u32::from(expected);
+            }
+        }
+    }
+    assert!(allowed == 2);
+}
+
+#[test]
+fn fuzz_every_shorter_frame_is_denied() {
+    // Every frame of one or two bytes, and the empty frame: all denied,
+    // none aborts.
+    let listed = [0, 41];
+    assert!(answer(&listed, &[]) == 0);
+    for first in 0..256u32 {
+        assert!(answer(&listed, &[first as u8]) == 0);
+        for second in 0..256u32 {
+            assert!(answer(&listed, &[first as u8, second as u8]) == 0);
+        }
+    }
+}
+
+#[test]
+fn fuzz_random_frames_and_policies_are_total() {
+    // A fixed stream (splitmix64 on a counter), so the same inputs are
+    // tried on every run and any failure replays from the same seed.
+    let mut state = 0x243F6A8885A308D3u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    };
+    let alphabet: &[u8] = b"0123456789\n#ab -\r";
+    for _round in 0..50_000u32 {
+        // A frame of a random length, most of them not three bytes.
+        let length = (next() % 81) as usize;
+        let mut frame = Vec::new();
+        for _ in 0..length {
+            frame.push(next() as u8);
+        }
+        // The reply is one byte, and it is 1 only for a well-formed frame.
+        let reply = answer(&[0, 41], &frame);
+        assert!(reply == 0 || reply == 1);
+        if reply == 1 {
+            assert!(frame.len() == 3 && frame[0] == VERSION);
+        }
+        // A policy text over the bytes the file format uses, plus noise:
+        // whatever it reads as, every method it names is a real one.
+        let text_length = (next() % 65) as usize;
+        let mut text = Vec::new();
+        for _ in 0..text_length {
+            text.push(alphabet[(next() % (alphabet.len() as u64)) as usize]);
+        }
+        if let Some(methods) = policy(&text) {
+            for method in methods {
+                assert!(method < METHOD_COUNT);
+            }
+        }
+    }
+}
