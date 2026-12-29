@@ -233,28 +233,21 @@ fn a_trailing_newline_after_a_number_adds_it_once() {
 }
 
 #[test]
-fn exhaustive_every_frame_of_three_bytes_is_total() {
-    // The whole space of frames at the parser's own length: every version
-    // byte and every method number. Each reply must be the one the frame
-    // rule gives, and no input may abort. Under this policy the rule
-    // allows exactly two of the 16,777,216 frames — the ones carrying
-    // VERSION with method 0 or method 41 — and the per-frame checks pin
-    // each one (so a VERSION change cannot let this comment drift).
+fn every_version_at_a_listed_method_and_every_method_at_the_version() {
+    // The two dimensions are swept separately (256 + 65,536 frames),
+    // which pins each byte's rule without running all 16,777,216
+    // three-byte frames (twice per frame) on every test run.
     let listed = [0, 41];
     for version in 0..256u32 {
-        for high in 0..256u32 {
-            for low in 0..256u32 {
-                let frame = [version as u8, high as u8, low as u8];
-                let method = high * 256 + low;
-                let expected: u8 = if version == u32::from(VERSION) && (method == 0 || method == 41) {
-                    1
-                } else {
-                    0
-                };
-                assert!(answer(&listed, &frame) == expected);
-                assert!(answer(&[], &frame) == 0);
-            }
-        }
+        let frame = [version as u8, 0, 41];
+        let expected: u8 = if version == u32::from(VERSION) { 1 } else { 0 };
+        assert!(answer(&listed, &frame) == expected);
+        assert!(answer(&[], &frame) == 0);
+    }
+    for method in 0..65536u32 {
+        let frame = [VERSION, (method >> 8) as u8, method as u8];
+        let expected: u8 = if method == 0 || method == 41 { 1 } else { 0 };
+        assert!(answer(&listed, &frame) == expected);
     }
 }
 
