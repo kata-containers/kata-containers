@@ -3,20 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-//! Reconstruction of the EROFS layer image that containerd's differ builds on
-//! the host, so that genpolicy can predict its dm-verity root hash.
+//! Rebuilds the EROFS image containerd creates for an image layer, to get its dm-verity root
+//! hash.
 //!
-//! The host side is `plugins/diff/erofs` in containerd. For each image layer it
-//! decompresses the registry blob and pipes the tar into `mkfs.erofs`, then
-//! formats the result with dm-verity. Because every input to `mkfs.erofs` is
-//! pinned -- build timestamp, tar ordering, and the filesystem UUID -- the
-//! resulting image is a pure function of the layer content, and we can rebuild
-//! it here and hash it.
-//!
-//! This is deliberately an exact reproduction of containerd's command line
-//! rather than an equivalent one: any divergence produces a different root hash
-//! and therefore a policy that denies every pod, so the argv is treated as an
-//! interface and asserted on in the tests below.
+//! containerd's EROFS differ (`plugins/diff/erofs`) pipes the decompressed layer into
+//! `mkfs.erofs`. This file runs the same command, which gives the same image for the same
+//! erofs-utils version. Any difference changes the root hash, and the policy denies the pod.
 
 use anyhow::{anyhow, bail, Result};
 use log::{debug, info};
@@ -35,19 +27,16 @@ pub struct Mkfs {
     pub options: Vec<String>,
 }
 
-/// Namespace UUID used by containerd when deriving a layer's filesystem UUID.
-/// This is RFC 4122's standard URL namespace.
+/// The standard URL namespace (RFC 4122), which containerd derives layer UUIDs from.
 const UUID_NAMESPACE_URL: [u8; 16] = [
     0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
 ];
 
-/// Derive the filesystem UUID containerd assigns to a layer's EROFS image.
+/// The filesystem UUID containerd gives a layer's EROFS image:
+/// `uuid.NewSHA1(uuid.NameSpaceURL, []byte("erofs:blobs/"+desc.Digest))`.
 ///
-/// containerd computes `uuid.NewSHA1(uuid.NameSpaceURL, []byte("erofs:blobs/"+desc.Digest))`,
-/// a version 5 UUID over the layer's digest as listed in the image manifest, i.e.
-/// the digest of the layer blob, compressed or not. This is not the diff_id: two
-/// images sharing a layer's uncompressed content but compressing it differently
-/// get different UUIDs and therefore different root hashes.
+/// `layer_digest` is the digest in the image manifest, not the diff_id, so the same content
+/// compressed differently has a different UUID and root hash.
 pub fn layer_uuid(layer_digest: &str) -> String {
     let mut hasher = sha1::Sha1::new();
     hasher.update(UUID_NAMESPACE_URL);
@@ -56,7 +45,7 @@ pub fn layer_uuid(layer_digest: &str) -> String {
 
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
-    // RFC 4122: set the version to 5 and the variant to RFC 4122.
+    // Set UUID version 5 and the RFC 4122 variant.
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
 
@@ -71,11 +60,9 @@ pub fn layer_uuid(layer_digest: &str) -> String {
     )
 }
 
-/// Build the exact `mkfs.erofs` argument list containerd uses for `layer_digest`,
-/// excluding the program name.
+/// The `mkfs.erofs` arguments containerd uses for a layer.
 ///
-/// `options` are containerd's fixed options followed by the differ's configured
-/// `mkfs_options`. containerd appends its own `-U` after them, so they must not set one.
+/// containerd adds its own `-U` after `options`, so they must not set one.
 pub fn mkfs_args(options: &[String], image_path: &Path, layer_digest: &str) -> Result<Vec<String>> {
     if let Some(uuid) = options.iter().find(|o| o.starts_with("-U")) {
         bail!("the mkfs.erofs options must not set the UUID, but have {uuid:?}");
@@ -110,11 +97,10 @@ fn build_time(options: &[String]) -> Result<u64> {
     })
 }
 
-/// The root directory entry containerd's `mkfs.erofs` makes up for a layer whose tar has none.
+/// The root directory entry to add to a layer whose tar has none.
 ///
-/// `mkfs.erofs` gives such a root mode 0777 and the build time, and since erofs-utils 1.9
-/// the uid and gid of its caller, which is root for containerd. Adding this entry to such
-/// a layer builds the same image whoever runs `genpolicy`.
+/// It matches the root `mkfs.erofs` creates when run as root, as containerd does. Since
+/// erofs-utils 1.9 that root is owned by the caller, so `genpolicy` would otherwise need root.
 fn root_entry_header(mtime: u64) -> tar::Header {
     let mut header = tar::Header::new_gnu();
     header.as_old_mut().name[..2].copy_from_slice(b"./");
@@ -147,8 +133,7 @@ fn has_root_entry(tar_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Fail unless `mkfs.erofs` is from erofs-utils `expected`: other versions can build different
-/// images for some layers.
+/// Fail unless `mkfs.erofs` has the `expected` version, as others can build different images.
 pub fn check_version(expected: &str) -> Result<()> {
     let output = Command::new("mkfs.erofs")
         .arg("-V")
@@ -174,10 +159,7 @@ fn parse_version(output: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Build the EROFS image for a decompressed layer tarball and return its path.
-///
-/// `mkfs.erofs` reads the tar from a pipe, exactly as containerd's differ feeds
-/// it from the decompressing reader.
+/// Build the EROFS image of a decompressed layer and return its path.
 pub fn build_layer_image(
     decompressed_tar: &Path,
     layer_digest: &str,
@@ -228,8 +210,7 @@ pub fn build_layer_image(
     Ok(image_path)
 }
 
-/// Derive the dm-verity root hash the host will compute for an image layer, and the byte offset
-/// of its hash area.
+/// The dm-verity root hash of a layer's EROFS image, and the byte offset of its hash area.
 pub fn layer_root_hash(
     decompressed_tar: &Path,
     layer_digest: &str,
@@ -270,9 +251,7 @@ mod tests {
         .to_vec()
     }
 
-    /// Golden UUID, cross-checked against Python's
-    /// `uuid.uuid5(uuid.NAMESPACE_URL, "erofs:blobs/sha256:deadbeef")`, which is
-    /// the same construction as Go's `uuid.NewSHA1(uuid.NameSpaceURL, ...)`.
+    /// Expected value from Python's `uuid.uuid5(uuid.NAMESPACE_URL, "erofs:blobs/sha256:deadbeef")`.
     #[test]
     fn layer_uuid_matches_containerd() {
         assert_eq!(
@@ -281,9 +260,6 @@ mod tests {
         );
     }
 
-    /// A version 5 UUID must carry the version nibble and the RFC 4122 variant
-    /// bits; getting these wrong yields a UUID mkfs.erofs would still accept but
-    /// that differs from containerd's, silently breaking every derived hash.
     #[test]
     fn layer_uuid_is_version_5() {
         let u = layer_uuid("sha256:abc123");
@@ -295,11 +271,7 @@ mod tests {
         );
     }
 
-    /// Observed golden vector: containerd 2.3.3 (commit aad11006) pulling
-    /// `docker.io/library/alpine:3.20` through the erofs differ produced an image
-    /// whose `Filesystem UUID` was exactly this value for that layer digest.
-    /// This pins the derivation to real, measured containerd behaviour rather
-    /// than to our reading of its source.
+    /// The UUID containerd 2.3.3 gave this layer of `docker.io/library/alpine:3.20`.
     #[test]
     fn layer_uuid_matches_observed_containerd_artifact() {
         assert_eq!(
@@ -308,15 +280,11 @@ mod tests {
         );
     }
 
-    /// Different layers must get different UUIDs, otherwise two layers with the
-    /// same content would be indistinguishable in the image.
     #[test]
     fn layer_uuid_is_per_layer() {
         assert_ne!(layer_uuid("sha256:aaa"), layer_uuid("sha256:bbb"));
     }
 
-    /// The argv is an interface with containerd: it must reproduce the differ's
-    /// command line exactly, with the layer's `-U` after the configured options.
     #[test]
     fn mkfs_args_reproduce_containerd_command_line() {
         let args = mkfs_args(
@@ -343,7 +311,6 @@ mod tests {
         );
     }
 
-    /// containerd's `-U` would override a configured one, so the layer's UUID must be the only one.
     #[test]
     fn mkfs_args_reject_a_configured_uuid() {
         for uuid in [vec!["-U", "x"], vec!["-Ux"]] {
@@ -419,8 +386,6 @@ mod tests {
         assert!(!has_root_entry(write_tar(&["etc/", "./etc/x/"]).path()).unwrap());
     }
 
-    /// The added entry must read back as the root that `mkfs.erofs` makes up when running as
-    /// root: a directory owned by 0:0, mode 0777, at the build time.
     #[test]
     fn root_entry_matches_the_root_mkfs_makes_up() {
         let mut bytes = root_entry_header(1234).as_bytes().to_vec();
@@ -438,14 +403,10 @@ mod tests {
         assert!(entries.next().is_none());
     }
 
-    /// End-to-end verification against a real containerd artifact.
-    ///
-    /// Set `KATA_TEST_EROFS_TAR` to a decompressed layer tar, `KATA_TEST_EROFS_DIGEST`
-    /// to that layer's digest from the image manifest and `KATA_TEST_EROFS_ROOTHASH` to the
-    /// `roothash` containerd wrote into the `.dmverity` sidecar for the same layer.
-    /// The test then proves that genpolicy, on its own, arrives at the hash the
-    /// host will present at runtime. Skipped when the variables are unset because
-    /// it needs a live erofs-utils and a real image.
+    /// Compares with the root hash of a real containerd layer. Skipped unless these are set:
+    /// - `KATA_TEST_EROFS_TAR`: the decompressed layer tar
+    /// - `KATA_TEST_EROFS_DIGEST`: the layer's digest in the image manifest
+    /// - `KATA_TEST_EROFS_ROOTHASH`: the `roothash` in the layer's `.dmverity` file
     #[test]
     fn layer_root_hash_matches_containerd_sidecar() {
         let (tar, digest, expected) = match (
