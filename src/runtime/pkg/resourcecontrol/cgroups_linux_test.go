@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	cgroupsv2 "github.com/containerd/cgroups/v2"
+	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +45,7 @@ func TestEvacuateSelfFromCgroupV2(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(mountpoint, "cgroup.procs"), nil, 0o644))
 			require.NoError(t, os.WriteFile(filepath.Join(scopePath, "cgroup.procs"), []byte(tt.scopeProcs), 0o644))
 
-			cg, err := cgroupsv2.LoadManager(mountpoint, "/scope")
+			cg, err := cgroupsv2.Load("/scope", cgroupsv2.WithMountpoint(mountpoint))
 			require.NoError(t, err)
 			require.NoError(t, evacuateSelfFromCgroupV2(mountpoint, cg, 1234))
 
@@ -63,7 +63,7 @@ func TestEvacuateSelfFromCgroupV2MissingScope(t *testing.T) {
 	mountpoint := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, "cgroup.procs"), nil, 0o644))
 
-	cg, err := cgroupsv2.LoadManager(mountpoint, "/missing-scope")
+	cg, err := cgroupsv2.Load("/missing-scope", cgroupsv2.WithMountpoint(mountpoint))
 	require.NoError(t, err)
 	require.NoError(t, evacuateSelfFromCgroupV2(mountpoint, cg, 1234))
 }
@@ -71,7 +71,7 @@ func TestEvacuateSelfFromCgroupV2MissingScope(t *testing.T) {
 func TestDeleteCgroupV2AfterSystemd(t *testing.T) {
 	t.Run("scope already removed", func(t *testing.T) {
 		mountpoint := t.TempDir()
-		cg, err := cgroupsv2.LoadManager(mountpoint, "/removed-scope")
+		cg, err := cgroupsv2.Load("/removed-scope", cgroupsv2.WithMountpoint(mountpoint))
 		require.NoError(t, err)
 		require.NoError(t, deleteCgroupV2AfterSystemd(cg))
 	})
@@ -82,7 +82,7 @@ func TestDeleteCgroupV2AfterSystemd(t *testing.T) {
 		require.NoError(t, os.Mkdir(scopePath, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(scopePath, "cgroup.procs"), []byte("1234\n"), 0o644))
 
-		cg, err := cgroupsv2.LoadManager(mountpoint, "/scope")
+		cg, err := cgroupsv2.Load("/scope", cgroupsv2.WithMountpoint(mountpoint))
 		require.NoError(t, err)
 		require.Error(t, deleteCgroupV2AfterSystemd(cg))
 	})

@@ -8,6 +8,7 @@ package containerdshim
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,7 @@ import (
 	eventstypes "github.com/containerd/containerd/api/events"
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
+	containerdtypes "github.com/containerd/containerd/api/types"
 	runcoptions "github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/containerd/api/types/task"
 	cdruntime "github.com/containerd/containerd/v2/core/runtime"
@@ -69,6 +71,20 @@ const (
 	chSize      = 128
 	exitCode255 = 255
 
+	// shimVersion is the version reported in the BootstrapResult. For
+	// containerd >= 2.2 it gates supportSandboxAPIVersion (core/runtime/
+	// v2/shim_manager.go): shims reporting >= 3 are assumed to serve the
+	// v3 task service and the sandbox API with streaming I/O, so
+	// containerd reuses the sandbox shim's connection for containers
+	// without invoking "shim start", and relies on the sandbox API
+	// instead of the shim-binary "delete" for cleanup. This shim serves
+	// containerd.task.v2.Task and none of that, so it must report 2 —
+	// the same value the legacy JSON path reports to CRI-O and
+	// containerd <= 2.2, and what the pre-migration shim reported. Bump
+	// only when the shim actually serves the v3 task service and the
+	// sandbox API.
+	shimVersion = 2
+
 	checkpointConfigDumpFile = "config.dump"
 	checkpointSpecDumpFile   = "spec.dump"
 	checkpointStatusDumpFile = "status.dump"
@@ -105,6 +121,34 @@ type checkpointContainerdStatus struct {
 	Pid        uint32 `json:"Pid"`
 	Reason     string `json:"Reason"`
 	Message    string `json:"Message"`
+}
+
+func init() {
+	registry.Register(&plugin.Registration{
+		Type: plugins.TTRPCPlugin,
+		ID:   "task",
+		Requires: []plugin.Type{
+			plugins.EventPlugin,
+			plugins.InternalPlugin,
+		},
+		InitFn: func(ic *plugin.InitContext) (any, error) {
+			pp, err := ic.GetByID(plugins.EventPlugin, "publisher")
+			if err != nil {
+				return nil, err
+			}
+			ss, err := ic.GetByID(plugins.InternalPlugin, "shutdown")
+			if err != nil {
+				return nil, err
+			}
+			// The SDK only sets Opts.BundlePath for the "delete" action, so
+			// the sandbox ID has to come from the "-id" flag it registers.
+			idFlag := flag.Lookup("id")
+			if idFlag == nil || idFlag.Value.String() == "" {
+				return nil, fmt.Errorf("shim id flag is not set")
+			}
+			return New(ic.Context, idFlag.Value.String(), pp.(cdshim.Publisher), ss.(shutdown.Service).Shutdown)
+		},
+	})
 }
 
 var (
@@ -519,108 +563,6 @@ func setupMntNs() error {
 	}
 
 	return nil
-}
-
-// StartShim is a binary call that starts a kata shimv2 service which will
-// implement the ShimV2 APIs such as create/start/update etc containers.
-func (s *service) StartShim(ctx context.Context, opts cdshim.StartOpts) (_ string, retErr error) {
-	bundlePath, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-
-	address, err := getAddress(ctx, bundlePath, opts.Address, opts.ID)
-	if err != nil {
-		return "", err
-	}
-	if address != "" {
-		if err := cdshim.WriteAddress("address", address); err != nil {
-			return "", err
-		}
-		return address, nil
-	}
-
-	cmd, err := newCommand(ctx, opts.ID, opts.ContainerdBinary, opts.Address)
-	if err != nil {
-		return "", err
-	}
-
-	address, err = cdshim.SocketAddress(ctx, opts.Address, opts.ID)
-	if err != nil {
-		return "", err
-	}
-
-	socket, err := cdshim.NewSocket(address)
-
-	if err != nil {
-		if !cdshim.SocketEaddrinuse(err) {
-			return "", err
-		}
-		if err := cdshim.RemoveSocket(address); err != nil {
-			return "", errors.Wrap(err, "remove already used socket")
-		}
-		if socket, err = cdshim.NewSocket(address); err != nil {
-			return "", err
-		}
-	}
-
-	defer func() {
-		if retErr != nil {
-			socket.Close()
-			_ = cdshim.RemoveSocket(address)
-		}
-	}()
-
-	f, err := socket.File()
-	if err != nil {
-		return "", err
-	}
-
-	cmd.ExtraFiles = append(cmd.ExtraFiles, f)
-
-	goruntime.LockOSThread()
-	if os.Getenv("SCHED_CORE") != "" {
-		if err := utils.Create(utils.ProcessGroup); err != nil {
-			return "", errors.Wrap(err, "enable sched core support")
-		}
-	}
-
-	if err := setupMntNs(); err != nil {
-		return "", err
-	}
-
-	shimLog.WithFields(logrus.Fields{
-		"phase":   "start-process",
-		"sandbox": opts.ID,
-		"address": address,
-	}).Info("starting kata shim child process")
-	if err := cmd.Start(); err != nil {
-		shimLog.WithError(err).WithField("phase", "start-process").Error("failed to start kata shim child process")
-		return "", err
-	}
-
-	shimLog.WithFields(logrus.Fields{
-		"phase":   "start-process",
-		"sandbox": opts.ID,
-		"pid":     cmd.Process.Pid,
-		"address": address,
-	}).Info("kata shim child process started")
-
-	goruntime.UnlockOSThread()
-
-	defer func() {
-		if retErr != nil {
-			cmd.Process.Kill()
-		}
-	}()
-
-	if err = cdshim.WritePidFile("shim.pid", cmd.Process.Pid); err != nil {
-		return "", err
-	}
-	if err = cdshim.WriteAddress("address", address); err != nil {
-		return "", err
-	}
-	return address, nil
 }
 
 func (s *service) send(evt interface{}) {
@@ -1733,13 +1675,13 @@ func (s *service) writeCheckpointStatusDump(checkpointPath, containerID string) 
 	return writeCheckpointJSONFile(checkpointPath, checkpointStatusDumpFile, dump)
 }
 
-func checkpointContainerState(state types.StateString) criruntime.ContainerState {
+func checkpointContainerState(state vctypes.StateString) criruntime.ContainerState {
 	switch state {
-	case types.StateRunning:
+	case vctypes.StateRunning:
 		return criruntime.ContainerState_CONTAINER_RUNNING
-	case types.StateStopped:
+	case vctypes.StateStopped:
 		return criruntime.ContainerState_CONTAINER_EXITED
-	case types.StateReady:
+	case vctypes.StateReady:
 		return criruntime.ContainerState_CONTAINER_CREATED
 	default:
 		return criruntime.ContainerState_CONTAINER_UNKNOWN
@@ -1758,7 +1700,7 @@ func (s *service) writeContainerdStatusFile(checkpointPath, containerID string) 
 	if !status.StartTime.IsZero() {
 		containerdStatus.StartedAt = status.StartTime.UnixNano()
 	}
-	if status.State.State == types.StateStopped {
+	if status.State.State == vctypes.StateStopped {
 		containerdStatus.FinishedAt = time.Now().UnixNano()
 	}
 

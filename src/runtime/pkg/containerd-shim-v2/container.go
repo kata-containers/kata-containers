@@ -43,6 +43,11 @@ type container struct {
 	restored           bool
 	guestProcessID     string
 	guestInitExecToken string
+
+	// teardownMu is held by wait() from publishing the exit of the init
+	// process until StopContainer has finished, and taken by Delete, so
+	// Delete never acts on a container that is still being stopped.
+	teardownMu sync.Mutex
 }
 
 func (c *container) initProcessID() string {

@@ -338,7 +338,7 @@ type kataAgent struct {
 	dialTimout uint32
 
 	keepConn bool
-	dead     bool
+	dead     atomic.Bool
 	stopped  atomic.Bool
 
 	// clientGen numbers the client builds: the initial connect is
@@ -2682,7 +2682,7 @@ func (k *kataAgent) connect(ctx context.Context) error {
 	if err := dialCtx.Err(); err != nil {
 		return err
 	}
-	if k.dead {
+	if k.dead.Load() {
 		return errors.New("Dead agent")
 	}
 	if k.client != nil {
@@ -2751,7 +2751,7 @@ func (k *kataAgent) reconnectAtGen(ctx context.Context, failedGen uint64) error 
 	}
 
 	k.Lock()
-	k.dead = false
+	k.dead.Store(false)
 	k.Unlock()
 
 	if err := k.connect(ctx); err != nil {

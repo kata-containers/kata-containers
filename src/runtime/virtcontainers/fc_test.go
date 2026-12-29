@@ -196,14 +196,14 @@ func TestFCStageRestoreDriveLayout(t *testing.T) {
 	fc := firecracker{jailed: true, jailerRoot: jailerRoot, fcConfig: &types.FcConfig{}}
 
 	assert.NoError(fc.stageRestoreDriveLayout(context.Background()))
-	for i := 0; i < fcDiskPoolSize; i++ {
+	for i := 0; i < FirecrackerDiskPoolSize; i++ {
 		path := filepath.Join(jailerRoot, fcDriveIndexToID(i))
 		info, err := os.Stat(path)
 		assert.NoError(err)
 		assert.True(info.Mode().IsRegular())
 	}
-	assert.Len(fc.fcConfig.Drives, fcDiskPoolSize)
-	assert.Equal("/drive_7", *fc.fcConfig.Drives[fcDiskPoolSize-1].PathOnHost)
+	assert.Len(fc.fcConfig.Drives, FirecrackerDiskPoolSize)
+	assert.Equal("/drive_7", *fc.fcConfig.Drives[FirecrackerDiskPoolSize-1].PathOnHost)
 }
 
 func TestFCStageRestoreDriveLayoutForUnjailedTarget(t *testing.T) {
@@ -212,14 +212,14 @@ func TestFCStageRestoreDriveLayoutForUnjailedTarget(t *testing.T) {
 	fc := firecracker{jailerRoot: jailerRoot, fcConfig: &types.FcConfig{}}
 
 	assert.NoError(fc.stageRestoreDriveLayout(context.Background()))
-	for i := 0; i < fcDiskPoolSize; i++ {
+	for i := 0; i < FirecrackerDiskPoolSize; i++ {
 		path := filepath.Join(jailerRoot, fcDriveIndexToID(i))
 		info, err := os.Stat(path)
 		assert.NoError(err)
 		assert.True(info.Mode().IsRegular())
 	}
-	assert.Len(fc.fcConfig.Drives, fcDiskPoolSize)
-	assert.Equal(filepath.Join(jailerRoot, "drive_7"), *fc.fcConfig.Drives[fcDiskPoolSize-1].PathOnHost)
+	assert.Len(fc.fcConfig.Drives, FirecrackerDiskPoolSize)
+	assert.Equal(filepath.Join(jailerRoot, "drive_7"), *fc.fcConfig.Drives[FirecrackerDiskPoolSize-1].PathOnHost)
 }
 
 func TestFCStageRestoreRootfsRejectsMissingImage(t *testing.T) {

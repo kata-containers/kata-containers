@@ -320,7 +320,7 @@ func (c *LinuxCgroup) Delete() error {
 	}
 }
 
-func evacuateSelfFromCgroupV2(mountpoint string, cg *cgroupsv2.Manager, pid uint64) error {
+func evacuateSelfFromCgroupV2(mountpoint string, cg *cgroup2.Manager, pid uint64) error {
 	procs, err := cg.Procs(true)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -333,7 +333,7 @@ func evacuateSelfFromCgroupV2(mountpoint string, cg *cgroupsv2.Manager, pid uint
 		if proc != pid {
 			continue
 		}
-		rootCg, err := cgroupsv2.LoadManager(mountpoint, "/")
+		rootCg, err := cgroup2.Load("/", cgroup2.WithMountpoint(mountpoint))
 		if err != nil {
 			return err
 		}
@@ -343,7 +343,7 @@ func evacuateSelfFromCgroupV2(mountpoint string, cg *cgroupsv2.Manager, pid uint
 	return nil
 }
 
-func deleteCgroupV2AfterSystemd(cg *cgroupsv2.Manager) error {
+func deleteCgroupV2AfterSystemd(cg *cgroup2.Manager) error {
 	if err := cg.Delete(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

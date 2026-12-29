@@ -142,7 +142,7 @@ func getAddress(ctx context.Context, bundlePath, address, id string) (string, er
 			"sandbox":       sandboxID,
 			"address":       address,
 		}).Info("routing workload shim to sandbox TTRPC address")
-		address, err := cdshim.SocketAddress(ctx, address, sandboxID)
+		address, err := cdshim.SocketAddress(ctx, address, sandboxID, false)
 		if err != nil {
 			return "", err
 		}

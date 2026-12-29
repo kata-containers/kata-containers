@@ -590,14 +590,14 @@ func (fc *firecracker) stageRestoreRootfsDiffs() error {
 	return nil
 }
 
-// validFcDriveID reports whether id names one of the fcDiskPoolSize drive
+// validFcDriveID reports whether id names one of the FirecrackerDiskPoolSize drive
 // placeholders (drive_0 .. drive_<N-1>).
 func validFcDriveID(id string) bool {
 	if !strings.HasPrefix(id, "drive_") {
 		return false
 	}
 	n, err := strconv.Atoi(strings.TrimPrefix(id, "drive_"))
-	return err == nil && n >= 0 && n < fcDiskPoolSize
+	return err == nil && n >= 0 && n < FirecrackerDiskPoolSize
 }
 
 func (fc *firecracker) launchRestoreTarget(ctx context.Context, timeout int) error {
