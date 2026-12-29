@@ -60,6 +60,7 @@ mod storage;
 mod uevent;
 mod util;
 mod version;
+mod vsock;
 mod watcher;
 
 use config::GuestComponentsProcs;
@@ -69,10 +70,10 @@ use signal::setup_signal_handler;
 use slog::{debug, error, info, o, warn, Logger};
 use uevent::watch_uevents;
 
-use futures::future::join_all;
+use futures::{future::join_all, StreamExt};
 use rustjail::pipestream::PipeStream;
 use tokio::{
-    io::AsyncWrite,
+    io::{AsyncWrite, BufReader},
     sync::{
         watch::{channel, Receiver},
         Mutex,
@@ -82,6 +83,8 @@ use tokio::{
 
 mod rpc;
 mod tracer;
+
+const LOG_SHUTDOWN_FLUSH_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
 
 #[cfg(feature = "agent-policy")]
 mod policy;
@@ -162,8 +165,9 @@ fn announce(logger: &Logger, config: &AgentConfig) {
 // Create a thread to handle reading from the logger pipe. The thread will
 // output to the vsock port specified, or stdout.
 async fn create_logger_task(rfd: RawFd, vsock_port: u32, shutdown: Receiver<bool>) -> Result<()> {
-    let mut reader = PipeStream::from_fd(rfd);
-    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = if vsock_port > 0 {
+    let reader = PipeStream::from_fd(rfd);
+    if vsock_port > 0 {
+        let mut reader = BufReader::new(reader);
         let listenfd = socket::socket(
             AddressFamily::Vsock,
             SockType::Stream,
@@ -175,11 +179,25 @@ async fn create_logger_task(rfd: RawFd, vsock_port: u32, shutdown: Receiver<bool
         socket::bind(listenfd.as_raw_fd(), &addr)?;
         socket::listen(&listenfd, nix::sys::socket::Backlog::new(1).unwrap())?;
 
-        Box::new(util::get_vsock_stream(listenfd.into_raw_fd()).await?)
-    } else {
-        Box::new(tokio::io::stdout())
-    };
+        let incoming = util::get_vsock_incoming(listenfd.into_raw_fd());
+        let mut incoming = incoming.filter_map(|result| {
+            futures::future::ready(match result {
+                Ok(stream) => match stream.peer_addr() {
+                    Ok(peer) if is_host_vsock_peer(&peer) => Some(Ok(stream)),
+                    Ok(peer) => {
+                        eprintln!("WARN: dropping unauthorized guest log connection from {peer:?}");
+                        None
+                    }
+                    Err(err) => Some(Err(err)),
+                },
+                Err(err) => Some(Err(err)),
+            })
+        });
+        return util::forward_vsock_logs(&mut reader, &mut incoming, shutdown).await;
+    }
 
+    let mut reader = reader;
+    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(tokio::io::stdout());
     let _ = util::interruptable_io_copier(&mut reader, &mut writer, shutdown).await;
 
     Ok(())
@@ -235,13 +253,26 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         shutdown_rx.clone(),
     ));
 
-    tasks.push(log_handle);
+    let mut log_handle = if log_vport > 0 {
+        Some(log_handle)
+    } else {
+        tasks.push(log_handle);
+        None
+    };
 
     let writer = unsafe { File::from_raw_fd(wfd.into_raw_fd()) };
 
     // Recreate a logger with the log level get from "/proc/cmdline".
     let (logger, logger_async_guard) =
         logging::create_logger(NAME, "agent", config.log_level, writer);
+
+    // Wake the vsock logger before waiting for its pipe writer to stop. Keep
+    // the existing shutdown order for the stdout logger.
+    let log_shutdown = (log_vport > 0).then(|| {
+        scopeguard::guard(shutdown_tx.clone(), |shutdown| {
+            let _ = shutdown.send(true);
+        })
+    });
 
     announce(&logger, config);
 
@@ -286,7 +317,44 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         slog_scope::set_global_logger(slog::Logger::root(slog::Discard, o!()));
     global_logger_guard2.cancel_reset();
 
-    drop(logger_async_guard);
+    let mut log_shutdown = log_shutdown;
+    let logger_error = if log_vport > 0 {
+        let mut flush_task = tokio::task::spawn_blocking(move || drop(logger_async_guard));
+        let flush_result =
+            match tokio::time::timeout(LOG_SHUTDOWN_FLUSH_TIMEOUT, &mut flush_task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    drop(log_shutdown.take());
+                    flush_task.await
+                }
+            };
+
+        let log_handle = log_handle.as_mut().expect("missing vsock logger task");
+        let log_result = if log_shutdown.is_some() {
+            match tokio::time::timeout(LOG_SHUTDOWN_FLUSH_TIMEOUT, &mut *log_handle).await {
+                Ok(result) => result,
+                Err(_) => {
+                    drop(log_shutdown.take());
+                    log_handle.await
+                }
+            }
+        } else {
+            log_handle.await
+        };
+
+        match (flush_result, log_result) {
+            (Err(err), _) => Some(anyhow!("logger flush task failed: {err}")),
+            (_, Err(err)) => Some(anyhow!("logger forwarding task failed: {err}")),
+            (_, Ok(Err(err))) => Some(err),
+            _ => None,
+        }
+    } else {
+        drop(logger_async_guard);
+        None
+    };
+
+    // Wake a vsock logger that may still be waiting for another client.
+    drop(log_shutdown.take());
 
     drop(ttrpc_log_guard);
 
@@ -316,7 +384,9 @@ async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::erro
         }
     }
 
-    if wait_errors.is_empty() {
+    if let Some(err) = logger_error {
+        Err(err.into())
+    } else if wait_errors.is_empty() {
         Ok(())
     } else {
         Err(anyhow!("wait all tasks failed: {:#?}", wait_errors).into())
@@ -836,6 +906,7 @@ fn reset_sigpipe() {
 }
 
 use crate::config::AgentConfig;
+use crate::vsock::is_host_vsock_peer;
 use std::os::unix::io::RawFd;
 
 #[cfg(feature = "agent-policy")]

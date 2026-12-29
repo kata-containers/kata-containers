@@ -80,7 +80,7 @@ assets:
         OpenVMM is a modular, cross-platform Virtual Machine Monitor written
         in Rust
       url: "https://github.com/microsoft/openvmm"
-      version: "d8c1f25a35d85d7cd2ea762a2a7b2e7328a6fc9d"
+      version: "openvmm-v0.6.0"
 
     firecracker:
       description: "Firecracker micro-VMM"
@@ -231,7 +231,7 @@ externals:
     # "oci://ghcr.io/nvidia/nvrc/nvrc-pr" and version to its head sha
     # (published by adding the "publish-nvrc-from-pr" label there). The
     # check-nvrc-is-released static check blocks merging that.
-    version: "v0.1.9"
+    version: "v0.1.10"
     url: "https://github.com/NVIDIA/nvrc/releases/download/"
 
   nvidia:
@@ -464,12 +464,12 @@ languages:
     description: "Google's 'go' language"
     notes: "'version' is the default minimum version used by this project."
     # When updating this, also update in go.mod files.
-    version: "1.26.11"
+    version: "1.26.12"
     meta:
       description: |
         'newest-version' is the latest version known to work when
         building Kata
-      newest-version: "1.26.11"
+      newest-version: "1.26.12"
 
   rust:
     description: "Rust language"

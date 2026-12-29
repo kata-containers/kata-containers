@@ -32,6 +32,11 @@ spec:
         secretKeyRef:
           name: envfrom
           key: ENVFROMSEC2
+    - name: TEST_VAR5
+      valueFrom:
+        fieldRef:
+          apiVersion: v1
+          fieldPath: metadata.name
     envFrom:
     - configMapRef:
         name: envfrom

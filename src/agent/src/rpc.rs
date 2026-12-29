@@ -92,6 +92,7 @@ use crate::sandbox::{Sandbox, SandboxError};
 use crate::storage::{add_storages, update_ephemeral_mounts, STORAGE_HANDLERS};
 use crate::util;
 use crate::version::{AGENT_VERSION, API_VERSION};
+use crate::vsock;
 use crate::AGENT_CONFIG;
 use crate::{confidential_data_hub, linux_abi::*};
 #[cfg(feature = "devicemapper")]
@@ -2112,8 +2113,12 @@ pub async fn start(
     let health_service = Box::new(HealthService {});
     let hservice = health_ttrpc::create_health(Arc::new(*health_service));
 
+    let listener = vsock::create_listener(server_address)
+        .await
+        .context("creating listener")?;
+
     let server = TtrpcServer::new()
-        .bind(server_address)?
+        .add_listener(listener)
         .register_service(aservice)
         .register_service(hservice);
 

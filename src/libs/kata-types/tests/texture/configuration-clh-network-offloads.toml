@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Perry Wald
+#
+# SPDX-License-Identifier: Apache-2.0
+
+[hypervisor.clh]
+path = "/usr/bin/lsns"
+ctlpath = "/usr/bin/"
+kernel = "/usr/bin/../bin/zcmp"
+image = "/usr/bin/./tabs"
+enable_network_offloads = true

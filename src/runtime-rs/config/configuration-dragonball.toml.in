@@ -170,6 +170,11 @@ disable_nesting_checks = false
 # Default false
 disable_vhost_net = false
 
+# Include one eth0 in the VM template. Requires disable_vhost_net = true.
+# Each restored sandbox must supply one eth0 with its own TAP and guest MAC
+# and the default virtio-net queue size (256). Recreate the template after changes.
+preplug_network = false
+
 #
 # Default entropy source.
 # The path to a host source of entropy (including a real hardware RNG)
@@ -343,16 +348,12 @@ enable_tracing = false
 debug_console_enabled = false
 
 # Sleep between agent connection retries, in milliseconds.
-# (default: 10)
+# Hybrid-vsock caps the delay at half the remaining budget, rounded
+# up to at least 1 ms without exceeding the remaining time.
 dial_timeout_ms = 10
 
-# Overall time budget for establishing the agent connection, in milliseconds.
-# Retry times = reconnect_timeout_ms / dial_timeout_ms (default: 300)
-# If you find pod cannot connect to the agent when starting, please
-# consider increasing this value to increase the retry times.
-# You'd better not change the value of dial_timeout_ms, unless you have an
-# idea of what you are doing.
-# (default: 3000)
+# Total budget for dialing, handshakes and retries, in milliseconds.
+# The runtime enforces a minimum of 10000 ms.
 reconnect_timeout_ms = 3000
 
 # Create Container Request Timeout

@@ -69,6 +69,8 @@ spec:
                     (allow container_t etc_t (file (append create open read write setattr unlink lock getattr)))
 
                     ;; Use both full paths otherwise the default /var/opt policy is longer and takes precedence
+                    ;; RHCOS 10 defaults the install tree to usr_t, which kata-deploy cannot write.
+                    (filecon "/opt/kata(/.*)?" any (system_u object_r var_t ((s0) (s0))))
                     (filecon "/opt/kata/bin(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
                     (filecon "/opt/kata/runtime-rs/bin(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
                     (filecon "/opt/kata/share/kata-.*(/.*)?(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
@@ -76,6 +78,7 @@ spec:
                     (filecon "/opt/kata/share/tdvf(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
                     (filecon "/opt/kata/libexec(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
 
+                    (filecon "/var/opt/kata(/.*)?" any (system_u object_r var_t ((s0) (s0))))
                     (filecon "/var/opt/kata/bin(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
                     (filecon "/var/opt/kata/runtime-rs/bin(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
                     (filecon "/var/opt/kata/share/kata-.*(/.*)?(/.*)?" any (system_u object_r qemu_exec_t ((s0) (s0))))
@@ -86,6 +89,8 @@ spec:
               EOF
                 semodule -i /tmp/kata_opt_fix.cil || { echo "Error installing SELinux CIL policy"; exit 1; }
                 rm -f /tmp/kata_opt_fix.cil
+                # Label the install root before kata-deploy creates its contents.
+                mkdir -p /opt/kata || { echo "Failed to create /opt/kata"; exit 1; }
                 for PTH in "/opt/kata" "/var/opt/kata"; do
                   if [ -e "$PTH" ]; then
                     restorecon -v -R "$PTH" || { echo "Failed to relable $PTH"; exit 1; }

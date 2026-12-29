@@ -1,0 +1,22 @@
+[
+    {
+        "op": "replace",
+        "path": "/allow_unsafe_variables/node-name",
+        "value": true
+    },
+    {
+        "op": "replace",
+        "path": "/allow_unsafe_variables/pod-uid",
+        "value": true
+    },
+    {
+        "op": "replace",
+        "path": "/allow_unsafe_variables/resource-field",
+        "value": true
+    },
+    {
+        "op": "replace",
+        "path": "/allow_unsafe_variables/missing-annotation",
+        "value": true
+    }
+]

@@ -70,7 +70,7 @@ impl Dragonball {
 
 #[async_trait]
 impl Hypervisor for Dragonball {
-    #[instrument]
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -82,7 +82,7 @@ impl Hypervisor for Dragonball {
         inner.prepare_vm(id, netns, selinux_label).await
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         let ret = inner.start_vm(timeout).await;
@@ -280,6 +280,7 @@ pub(crate) fn build_dragonball_network_config(
     let virtio_config = DragonballVirtioConfig {
         iface_id: nconfig.virt_iface_name.clone(),
         host_dev_name: nconfig.host_dev_name.clone(),
+        preplugged: hconfig.restores_preplugged_network(),
         // TODO(justxuewei): rx_rate_limiter is not supported, see:
         // https://github.com/kata-containers/kata-containers/issues/8327.
         rx_rate_limiter: None,

@@ -25,6 +25,24 @@ use std::collections::BTreeMap;
 const UNRESOLVED_SOURCE_HINT: &str = "could not be resolved; check that it is passed \
 with --config-file or as another document in the input YAML";
 
+/// Returns the substitution placeholder for a value genpolicy cannot
+/// resolve, refusing to generate a policy unless the user opted in.
+fn unsafe_variable(
+    allow_unsafe_variables: &BTreeMap<String, bool>,
+    name: &str,
+    used_by: &str,
+) -> String {
+    if allow_unsafe_variables.get(name) != Some(&true) {
+        panic!(
+            "genpolicy cannot determine the value of {used_by} ({name}), so the generated \
+             policy would accept any value the host supplies for it. \
+             See src/tools/genpolicy/drop-in-examples/README.md#unsafe-variables."
+        );
+    }
+
+    format!("$({name})")
+}
+
 /// See Reference / Kubernetes API / Workload Resources / Pod.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pod {
@@ -793,6 +811,7 @@ impl Container {
         self.registry = registry::get_container(config, &self.image).await.unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_env_variables(
         &self,
         dest_env: &mut Vec<String>,
@@ -801,6 +820,7 @@ impl Container {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) {
         if let Some(source_env) = &self.env {
             for env_variable in source_env {
@@ -810,6 +830,7 @@ impl Container {
                     namespace,
                     resource,
                     service_account_name,
+                    allow_unsafe_variables,
                 );
                 let src_string = format!("{}={value}", env_variable.name);
 
@@ -943,6 +964,7 @@ impl EnvFromSource {
 }
 
 impl EnvVar {
+    #[allow(clippy::too_many_arguments)]
     pub fn get_value(
         &self,
         config_maps: &Vec<config_map::ConfigMap>,
@@ -950,6 +972,7 @@ impl EnvVar {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> String {
         // When neither `value` nor `valueFrom` were specified, the default value is an empty string:
         // https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#environment-variables
@@ -962,11 +985,13 @@ impl EnvVar {
                 namespace,
                 resource,
                 service_account_name,
+                allow_unsafe_variables,
             )
             .unwrap_or_default()
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_value_from(
         &self,
         config_maps: &Vec<config_map::ConfigMap>,
@@ -974,6 +999,7 @@ impl EnvVar {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> Option<String> {
         if let Some(value_from) = &self.valueFrom {
             if let Some(key_ref) = &value_from.configMapKeyRef {
@@ -1002,16 +1028,22 @@ impl EnvVar {
                 }));
             }
 
-            if let Some(value) =
-                self.get_value_from_field_ref(value_from, namespace, resource, service_account_name)
-            {
+            if let Some(value) = self.get_value_from_field_ref(
+                value_from,
+                namespace,
+                resource,
+                service_account_name,
+                allow_unsafe_variables,
+            ) {
                 return Some(value);
             }
 
             if value_from.resourceFieldRef.is_some() {
-                // TODO: should resource fields such as "limits.cpu" or "limits.memory"
-                // be handled in a different way?
-                return Some("$(resource-field)".to_string());
+                return Some(unsafe_variable(
+                    allow_unsafe_variables,
+                    "resource-field",
+                    &self.name,
+                ));
             }
 
             panic!("Couldn't get the value of env var: {}", self.name);
@@ -1026,9 +1058,11 @@ impl EnvVar {
         namespace: &str,
         resource: &dyn yaml::K8sResource,
         service_account_name: &str,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> Option<String> {
         if let Some(field_ref) = &value_from.fieldRef {
             let path: &str = &field_ref.fieldPath;
+            let unsafe_value;
             let v = match path {
                 "metadata.name" => "$(sandbox-name)",
                 "metadata.namespace" => {
@@ -1038,13 +1072,21 @@ impl EnvVar {
                         namespace
                     }
                 }
-                "metadata.uid" => "$(pod-uid)",
                 "status.hostIP" => "$(host-ip)",
                 "status.podIP" => "$(pod-ip)",
-                "spec.nodeName" => "$(node-name)",
                 "spec.serviceAccountName" => service_account_name,
+                "metadata.uid" => {
+                    unsafe_value = unsafe_variable(allow_unsafe_variables, "pod-uid", &self.name);
+                    &unsafe_value
+                }
+                "spec.nodeName" => {
+                    unsafe_value = unsafe_variable(allow_unsafe_variables, "node-name", &self.name);
+                    &unsafe_value
+                }
                 _ => {
-                    if let Some(value) = self.get_annotation_value(path, resource) {
+                    if let Some(value) =
+                        self.get_annotation_value(path, resource, allow_unsafe_variables)
+                    {
                         &value.to_string()
                     } else if let Some(value) = self.get_label_value(path, resource) {
                         &value.to_string()
@@ -1066,6 +1108,7 @@ impl EnvVar {
         &self,
         reference: &str,
         resource: &dyn yaml::K8sResource,
+        allow_unsafe_variables: &BTreeMap<String, bool>,
     ) -> Option<String> {
         let prefix = "metadata.annotations['";
         let suffix = "']";
@@ -1078,15 +1121,15 @@ impl EnvVar {
                 if let Some(value) = annotations.get(&annotation) {
                     return Some(value.clone());
                 } else {
-                    warn!(
-                        "Can't find the value of annotation {}. Allowing any value.",
-                        annotation
-                    );
+                    warn!("Can't find the value of annotation {}.", annotation);
                 }
             }
 
-            // TODO: should missing annotations be handled differently?
-            return Some("$(todo-annotation)".to_string());
+            return Some(unsafe_variable(
+                allow_unsafe_variables,
+                "missing-annotation",
+                &self.name,
+            ));
         }
         None
     }
@@ -1370,10 +1413,12 @@ impl Container {
             .and_then(|context| context.runAsGroup)
     }
 
-    // Count NVIDIA passthrough GPU requests using an explicit allowlist of resource keys.
-    pub fn get_nvidia_pgpu_count(&self, pgpu_resource_keys: &[String]) -> Option<usize> {
+    pub fn get_nvidia_pgpu_count(
+        &self,
+        gpu_resource_counts: &BTreeMap<String, usize>,
+    ) -> Option<usize> {
         let limits = self.resources.as_ref()?.limits.as_ref()?;
-        sum_limits_by_keys(limits, pgpu_resource_keys)
+        sum_gpu_limits(limits, gpu_resource_counts)
     }
 }
 
@@ -1426,19 +1471,18 @@ pub async fn add_pause_container(containers: &mut Vec<Container>, config: &Confi
     debug!("pause container added.");
 }
 
-fn sum_limits_by_keys(limits: &BTreeMap<String, String>, keys: &[String]) -> Option<usize> {
-    if keys.is_empty() {
-        return None;
-    }
-
+fn sum_gpu_limits(
+    limits: &BTreeMap<String, String>,
+    gpu_resource_counts: &BTreeMap<String, usize>,
+) -> Option<usize> {
     let mut total: usize = 0;
     let mut matched_any = false;
 
-    for key in keys {
-        if let Some(v) = limits.get(key) {
+    for (key, value) in limits {
+        if let Some(&weight) = gpu_resource_counts.get(key) {
             matched_any = true;
-            let n = v.parse::<usize>().ok()?;
-            total = total.saturating_add(n);
+            let count = value.parse::<usize>().ok()?.checked_mul(weight)?;
+            total = total.checked_add(count)?;
         }
     }
 
@@ -1572,43 +1616,60 @@ mod tests {
             .collect()
     }
 
+    fn ones(keys: &[&str]) -> BTreeMap<String, usize> {
+        keys.iter().map(|k| ((*k).to_owned(), 1)).collect()
+    }
+
     #[test]
-    fn sum_limits_none_when_keys_empty() {
+    #[should_panic(expected = "MY_VAR (node-name)")]
+    fn unsafe_variable_refuses_when_disabled() {
+        let allow = BTreeMap::from([("node-name".to_string(), false)]);
+        unsafe_variable(&allow, "node-name", "MY_VAR");
+    }
+
+    #[test]
+    #[should_panic(expected = "MY_VAR (node-name)")]
+    fn unsafe_variable_refuses_when_missing() {
+        unsafe_variable(&BTreeMap::new(), "node-name", "MY_VAR");
+    }
+
+    #[test]
+    fn unsafe_variable_substitutes_when_enabled() {
+        let allow = BTreeMap::from([("node-name".to_string(), true)]);
+        assert_eq!(
+            unsafe_variable(&allow, "node-name", "MY_VAR"),
+            "$(node-name)"
+        );
+    }
+
+    #[test]
+    fn sum_limits_none_when_counts_empty() {
         let limits = make_limits(&[("nvidia.com/pgpu", "2")]);
-        assert_eq!(sum_limits_by_keys(&limits, &[]), None);
+        assert_eq!(sum_gpu_limits(&limits, &BTreeMap::new()), None);
     }
 
     #[test]
     fn sum_limits_none_when_no_match() {
         let limits = make_limits(&[("nvidia.com/pgpu", "2")]);
-        let keys = vec!["vendor.com/gpu".to_string()];
-        assert_eq!(sum_limits_by_keys(&limits, &keys), None);
+        assert_eq!(sum_gpu_limits(&limits, &ones(&["vendor.com/gpu"])), None);
     }
 
     #[test]
     fn sum_limits_sums_matching_keys() {
         let limits = make_limits(&[("nvidia.com/pgpu", "2"), ("nvidia.com/gpu_model", "1")]);
-        let keys = vec![
-            "nvidia.com/pgpu".to_string(),
-            "nvidia.com/gpu_model".to_string(),
-        ];
-        assert_eq!(sum_limits_by_keys(&limits, &keys), Some(3));
+        let counts = ones(&["nvidia.com/pgpu", "nvidia.com/gpu_model"]);
+        assert_eq!(sum_gpu_limits(&limits, &counts), Some(3));
     }
 
     #[test]
     fn sum_limits_none_on_parse_failure() {
         let limits = make_limits(&[("nvidia.com/pgpu", "two")]);
-        let keys = vec!["nvidia.com/pgpu".to_string()];
-        assert_eq!(sum_limits_by_keys(&limits, &keys), None);
+        assert_eq!(sum_gpu_limits(&limits, &ones(&["nvidia.com/pgpu"])), None);
     }
 
     #[test]
-    fn get_nvidia_pgpu_count_uses_allowlist_keys() {
+    fn get_nvidia_pgpu_count_uses_configured_keys() {
         let limits = make_limits(&[("nvidia.com/pgpu", "1"), ("nvidia.com/GH100", "2")]);
-        let keys = vec![
-            "nvidia.com/pgpu".to_string(),
-            "nvidia.com/GH100".to_string(),
-        ];
         let c = Container {
             resources: Some(ResourceRequirements {
                 requests: None,
@@ -1617,7 +1678,67 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(c.get_nvidia_pgpu_count(&keys), Some(3));
+        let counts = ones(&["nvidia.com/pgpu", "nvidia.com/GH100"]);
+        assert_eq!(c.get_nvidia_pgpu_count(&counts), Some(3));
+    }
+
+    #[test]
+    fn get_nvidia_pgpu_count_with_default_settings() {
+        let settings: serde_json::Value =
+            serde_json::from_str(include_str!("../genpolicy-settings.json")).unwrap();
+        let nvidia: policy::VfioNvidiaDevices =
+            serde_json::from_value(settings["devices"]["vfio"]["nvidia"].clone()).unwrap();
+
+        for (entries, expected) in [
+            (vec![("nvidia.com/gpu", "2")], Some(2)),
+            (vec![("nvidia.com/pgpu", "1")], Some(1)),
+            (
+                vec![("nvidia.com/gpu", "1"), ("nvidia.com/pgpu", "2")],
+                Some(3),
+            ),
+            (vec![("other.com/gpu", "1")], None),
+            (vec![("nvidia.com/gpu", "invalid")], None),
+            (vec![("nvidia.com/gpu", "-1")], None),
+            (vec![("nvidia.com/gpu", "0")], Some(0)),
+            (vec![("nvidia.com/nvlink-2gpu", "1")], Some(2)),
+            (vec![("nvidia.com/nvlink-4gpu", "1")], Some(4)),
+            (vec![("nvidia.com/nvlink-8gpu", "1")], Some(8)),
+            (vec![("nvidia.com/nvlink-4gpu", "2")], Some(8)),
+            (
+                vec![("nvidia.com/gpu", "1"), ("nvidia.com/nvlink-2gpu", "2")],
+                Some(5),
+            ),
+            (vec![("nvidia.com/nvlink-16gpu", "1")], None),
+            (vec![("other.com/nvlink-8gpu", "1")], None),
+        ] {
+            let container = Container {
+                resources: Some(ResourceRequirements {
+                    requests: None,
+                    limits: Some(make_limits(&entries)),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                container.get_nvidia_pgpu_count(&nvidia.gpu_resource_counts),
+                expected,
+                "{entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sum_limits_none_on_overflow() {
+        let counts = BTreeMap::from([
+            ("nvidia.com/gpu".to_string(), 1),
+            ("vendor.com/gpu-octet".to_string(), 8),
+        ]);
+        let max = usize::MAX.to_string();
+
+        let limits = make_limits(&[("vendor.com/gpu-octet", &max)]);
+        assert_eq!(sum_gpu_limits(&limits, &counts), None);
+
+        let limits = make_limits(&[("nvidia.com/gpu", &max), ("vendor.com/gpu-octet", "1")]);
+        assert_eq!(sum_gpu_limits(&limits, &counts), None);
     }
 
     #[test]

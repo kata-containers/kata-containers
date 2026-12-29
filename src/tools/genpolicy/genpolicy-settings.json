@@ -8,7 +8,7 @@
             {
                 "destination": "/dev/shm",
                 "type_": "bind",
-                "source": "/run/kata-containers/sandbox/shm",
+                "source": "^/run/kata-containers/sandbox/shm$",
                 "options": [
                     "rbind"
                 ]
@@ -107,7 +107,7 @@
             {
                 "destination": "/dev/shm",
                 "type_": "bind",
-                "source": "/run/kata-containers/sandbox/shm",
+                "source": "^/run/kata-containers/sandbox/shm$",
                 "options": [
                     "rbind"
                 ]
@@ -232,10 +232,14 @@
             "nvidia": {
                 "gpu_anno_value_regex": "^nvidia\\.com/gpu=[0-9]+$",
                 "gpu_gk_device_type": "vfio-pci-gk",
-                "pgpu_resource_keys": [
-                    "nvidia.com/gpu",
-                    "nvidia.com/pgpu"
-                ]
+                "pgpu_resource_keys": [],
+                "gpu_resource_counts": {
+                    "nvidia.com/gpu": 1,
+                    "nvidia.com/pgpu": 1,
+                    "nvidia.com/nvlink-2gpu": 2,
+                    "nvidia.com/nvlink-4gpu": 4,
+                    "nvidia.com/nvlink-8gpu": 8
+                }
             }
         }
     },
@@ -249,6 +253,12 @@
         "/var/run/secrets/kubernetes.io/serviceaccount",
         "/var/run/secrets/azure/tokens"
     ],
+    "allow_unsafe_variables": {
+        "node-name": false,
+        "pod-uid": false,
+        "resource-field": false,
+        "missing-annotation": false
+    },
     "sandbox": {
         "storages": [
             {

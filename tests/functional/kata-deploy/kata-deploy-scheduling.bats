@@ -224,7 +224,7 @@ affinity:
             - key: app
               operator: In
               values:
-                - gpu-operator
+                - test-workload
         topologyKey: kubernetes.io/hostname
 EOF
 
@@ -238,7 +238,7 @@ EOF
 	echo "${ds}" | grep -q "node.cloud/reserved"
 	echo "${ds}" | grep -q "platform-team"
 	echo "${ds}" | grep -q "podAntiAffinity:"
-	echo "${ds}" | grep -q "gpu-operator"
+	echo "${ds}" | grep -q "test-workload"
 }
 
 @test "Helm template: NFD enabled merges virtualization nodeAffinity with user nodeAffinity" {
@@ -303,7 +303,7 @@ affinity:
             - key: app
               operator: In
               values:
-                - gpu-operator
+                - test-workload
         topologyKey: kubernetes.io/hostname
 EOF
 
@@ -314,7 +314,7 @@ EOF
 	ds=$(extract_kata_deploy_ds)
 
 	echo "${ds}" | grep -q "podAntiAffinity:"
-	echo "${ds}" | grep -q "gpu-operator"
+	echo "${ds}" | grep -q "test-workload"
 	echo "${ds}" | grep -q "platform-team"
 	echo "${ds}" | grep -q "feature.node.kubernetes.io/cpu-cpuid.VMX"
 }
@@ -744,6 +744,28 @@ EOF
 		--show-only templates/kata-deploy-install-job.yaml)
 
 	echo "${rendered}" | grep -q -- '--wait-for-nodes-secs=0'
+}
+
+@test "Helm template (job mode): scoped waves never clean other installed nodes" {
+	local nodes rendered cleanup
+	# Each wave can be a single node or a batch, and rollback can revisit an
+	# earlier wave. None of those lists describes the release's full membership.
+	for nodes in '{worker-1}' '{worker-2}' '{worker-1,worker-2}'; do
+		rendered=$(helm template kata-deploy "${CHART_PATH}" \
+			--set deploymentMode=job \
+			--set "job.nodes=${nodes}" \
+			--show-only templates/kata-deploy-install-job.yaml)
+		echo "${rendered}" | grep -q -- '--nodes='
+		refute_match "${rendered}" '--cleanup-job-template='
+	done
+
+	# Scoped installs must not narrow a later full release uninstall.
+	cleanup=$(helm template kata-deploy "${CHART_PATH}" \
+		--set deploymentMode=job \
+		--set 'job.nodes={worker-1}' \
+		--show-only templates/kata-deploy-cleanup-job.yaml)
+	echo "${cleanup}" | grep -q -- '--node-selector=katacontainers.io/kata-runtime'
+	refute_match "${cleanup}" '--nodes='
 }
 
 @test "Helm template (job mode): named nodes and uninstall never wait" {

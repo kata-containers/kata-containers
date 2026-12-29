@@ -9,9 +9,9 @@
             "io.katacontainers.pkg.oci.container_type": "pod_sandbox",
             "io.kubernetes.cri.container-type": "sandbox",
             "io.kubernetes.cri.sandbox-id": "0000000000000000000000000000000000000000000000000000000000000000",
-            "io.kubernetes.cri.sandbox-log-directory": "/var/log/pods/default_dummysfx_00000000-0000-0000-0000-000000000000",
+            "io.kubernetes.cri.sandbox-log-directory": "/var/log/pods/my-namespace_dummysfx_00000000-0000-0000-0000-000000000000",
             "io.kubernetes.cri.sandbox-name": "dummysfx",
-            "io.kubernetes.cri.sandbox-namespace": "default",
+            "io.kubernetes.cri.sandbox-namespace": "my-namespace",
             "nerdctl/network-namespace": "/var/run/netns/cni-00000000-0000-0000-0000-000000000000"
           },
           "Linux": {
@@ -132,6 +132,7 @@
           },
           "Version": "1.1.0"
         },
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "storages": [
           {
             "driver": "image_guest_pull",
@@ -161,7 +162,7 @@
         {
           "op": "replace",
           "path": "/OCI/Annotations/io.kubernetes.cri.sandbox-log-directory",
-          "value": "/var/log/pods/default_xyzdummy_00000000-0000-0000-0000-000000000000"
+          "value": "/var/log/pods/my-namespace_xyzdummy_00000000-0000-0000-0000-000000000000"
         },
         {
           "op": "replace",

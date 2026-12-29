@@ -7,13 +7,12 @@
 use crate::health_check::HealthCheck;
 use crate::oom::CrioOomNotifier;
 use agent::kata::KataAgent;
-use agent::types::{KernelModule, SetPolicyRequest};
+use agent::types::SetPolicyRequest;
 use agent::{
     self, Agent, GetGuestDetailsRequest, GetIPTablesRequest, SetIPTablesRequest, VolumeStatsRequest,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use common::error::is_normal_oom_shutdown_error;
 use common::types::utils::option_system_time_into;
 use common::types::ContainerProcess;
 use common::{
@@ -25,13 +24,14 @@ use common::{
     ContainerManager, Sandbox, SandboxNetworkEnv,
 };
 
-use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
+use containerd_shim_protos::events::task::TaskExit;
 #[cfg(has_cloud_hypervisor)]
 use hypervisor::ch::CloudHypervisor;
 use hypervisor::device::topology::PCIePort;
 use hypervisor::device::util::{get_host_path, DEVICE_TYPE_CHAR};
 #[cfg(feature = "remote")]
 use hypervisor::remote::Remote;
+use hypervisor::vfio_device::{is_dev_vfio_group_path, is_iommufd_devices_cdev_path};
 use hypervisor::VmmNotSpawned;
 use hypervisor::VsockConfig;
 #[cfg(feature = "remote")]
@@ -63,7 +63,7 @@ use kata_types::capabilities::CapabilityBits;
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
 #[cfg(has_cloud_hypervisor)]
 use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
-use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
+use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_BLK_PCI, VIRTIO_PMEM};
 use kata_types::config::{hypervisor::Factory, TomlConfig};
 use kata_types::initdata::{calculate_initdata_digest, ProtectedPlatform};
 use kata_types::rootless::is_rootless;
@@ -96,6 +96,8 @@ use tracing::instrument;
 
 use crate::vmm_process::VmmProcessIdentity;
 use crate::UNKNOWN_EXIT_STATUS;
+
+mod startup;
 
 pub(crate) const VIRTCONTAINER: &str = "virt_container";
 
@@ -584,10 +586,9 @@ impl VirtSandbox {
         }
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn prepare_for_start_sandbox(
         &self,
-        id: &str,
         sandbox_config: &SandboxConfig,
     ) -> Result<Vec<ResourceConfig>> {
         let mut resource_configs = vec![];
@@ -617,6 +618,23 @@ impl VirtSandbox {
         {
             let vm_rootfs = ResourceConfig::VmRootfs(block_config);
             resource_configs.push(vm_rootfs);
+        }
+
+        let config = self.resource_manager.config().await;
+        let blockdev_info = self.hypervisor.hypervisor_config().await.blockdev_info;
+        if config.runtime.hypervisor_name == "dragonball"
+            && blockdev_info.block_device_driver == VIRTIO_PMEM
+            && !sandbox_config.state.bundle.is_empty()
+        {
+            let spec_path =
+                Path::new(&sandbox_config.state.bundle).join(spec::OCI_SPEC_CONFIG_FILE_NAME);
+            let spec = oci::Spec::load(spec_path).context("load PMEM volume spec")?;
+            let configs = resource::volume::direct_volumes::rawblock_volume::pmem_volume_configs(
+                spec.mounts().as_deref().unwrap_or_default(),
+                &blockdev_info,
+            )?;
+            // A sandbox reference keeps cold-plugged devices alive after container cleanup.
+            resource_configs.extend(configs.into_iter().map(ResourceConfig::PmemVolume));
         }
 
         // prepare extra extension image device configs (e.g. CoCo extension)
@@ -772,11 +790,11 @@ impl VirtSandbox {
             info!(sl!(), "pod cdi devices: {:?}", cdi_devices);
 
             let device_nodes = handle_cdi_devices(&cdi_devices).await?;
-            paths.extend(
+            paths.extend(vfio_passthrough_paths(
                 device_nodes
                     .iter()
                     .filter_map(pod_resources_rs::device_node_host_path),
-            );
+            ));
         }
 
         paths.extend(oci_spec_vfio_device_paths());
@@ -906,8 +924,16 @@ impl VirtSandbox {
     /// save the state so everything construction made is recorded, then
     /// attach, which acts on the host and primes the cold-plugged devices.
     async fn setup_network_before_start_vm(&self, sandbox_config: &SandboxConfig) -> Result<()> {
+        if self.is_factory_enabled() {
+            let hv = self.hypervisor.hypervisor_config().await;
+            if hv.vm_template.boot_to_be_template && hv.network_info.preplug_network {
+                let device_manager = self.resource_manager.get_device_manager().await;
+                return resource::network::attach_template_network(&device_manager).await;
+            }
+        }
+
         let network_env = sandbox_config.network_env.clone();
-        if network_env.network_created || self.should_defer_network().await? {
+        if network_env.created_netns().is_some() || self.should_defer_network().await? {
             return Ok(());
         }
         let Some(ResourceConfig::Network(network_resource)) =
@@ -1364,6 +1390,11 @@ impl VirtSandbox {
         if !self.is_factory_enabled() {
             return Ok(false);
         }
+        // A snapshotted NIC needs its TAP before device activation is replayed.
+        let hv = self.hypervisor.hypervisor_config().await;
+        if hv.restores_preplugged_network() {
+            return Ok(false);
+        }
 
         Ok(self
             .hypervisor
@@ -1469,6 +1500,19 @@ impl VirtSandbox {
     }
 }
 
+/// A CDI device can also carry nodes that are not passed through, such as the
+/// VFIO and IOMMUFD control nodes (`/dev/vfio/vfio`, `/dev/iommu`). Keep only
+/// the legacy group nodes (`/dev/vfio/<group>`) and the iommufd cdevs
+/// (`/dev/vfio/devices/vfioN`).
+fn vfio_passthrough_paths(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| {
+            is_dev_vfio_group_path(path) || is_iommufd_devices_cdev_path(Path::new(path))
+        })
+        .collect()
+}
+
 /// Collect VFIO character device nodes (e.g. /dev/vfio/devices/vfio0) that a CDI
 /// runtime injected directly into the OCI spec for the Docker/nerdctl/podman
 /// flow, where there is no kubelet PodResources API to query. The legacy
@@ -1494,10 +1538,8 @@ fn oci_spec_vfio_device_paths() -> Vec<String> {
 
 #[async_trait]
 impl Sandbox for VirtSandbox {
-    #[instrument(name = "sb: start")]
+    #[instrument(name = "sb: start", skip_all)]
     async fn start(&self) -> Result<()> {
-        let id = &self.sid;
-
         if self.sandbox_config.is_none() {
             return Err(anyhow!("sandbox config is missing"));
         }
@@ -1511,180 +1553,12 @@ impl Sandbox for VirtSandbox {
             warn!(sl!(), "sandbox is started");
             return Ok(());
         }
-        let selinux_label = load_oci_spec().ok().and_then(|spec| {
-            spec.process()
-                .as_ref()
-                .and_then(|process| process.selinux_label().clone())
-        });
-
-        let prepared = self
-            .hypervisor
-            .prepare_vm(
-                id,
-                sandbox_config.network_env.netns.clone(),
-                &sandbox_config.annotations,
-                selinux_label,
-            )
-            .await
-            .context("prepare vm");
-        self.save_after(prepared).await?;
-
-        let defer_network = self.should_defer_network().await?;
-
-        // generate device and setup before start vm
-        // should after hypervisor.prepare_vm
-        self.setup_network_before_start_vm(sandbox_config).await?;
-        let resources = self.prepare_for_start_sandbox(id, sandbox_config).await?;
-
-        let set_up = self
-            .resource_manager
-            .prepare_before_start_vm(resources)
-            .await
-            .context("set up device before start vm");
-        self.save_after(set_up).await?;
-
-        // start vm
-        inner.vmm_start_attempted = true;
-        let started = self.hypervisor.start_vm(10_000).await.context("start vm");
-        // Cleanup waits for a VMM's exit to be confirmed, and one that was
-        // never spawned has none.
-        if started.as_ref().is_err_and(|err| err.is::<VmmNotSpawned>()) {
-            inner.vmm_start_attempted = false;
-        }
-        // A start that fails after spawning the VMM gets no exit watcher.
-        // stop() then needs the identity to confirm the exit, or cleanup
-        // never runs.
-        self.remember_vmm_process().await;
-        self.save_after(started).await?;
-        info!(sl!(), "start vm");
-
-        let sandbox = self.clone();
-        // wait for vm exit in background, and record the exit status and time when vm exited.
-        tokio::spawn(async move {
-            sandbox
-                .finish_vm_exit(sandbox.hypervisor.wait_vm().await)
-                .await;
-        });
-        inner.vmm_exit_watched = true;
-
-        // execute pre-start hook functions, including Prestart Hooks and CreateRuntime Hooks
-        let (prestart_hooks, create_runtime_hooks) =
-            if let Some(hooks) = sandbox_config.hooks.as_ref() {
-                (
-                    hooks.prestart().clone().unwrap_or_default(),
-                    hooks.create_runtime().clone().unwrap_or_default(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-
-        self.execute_oci_hook_functions(
-            &prestart_hooks,
-            &create_runtime_hooks,
-            &sandbox_config.state,
-        )
-        .await?;
-
-        // 1. if there are pre-start hook functions, network config might have been changed.
-        //    We need to rescan the netns to handle the change.
-        // 2. Do not scan the netns if we want no network for the VM.
-        // QEMU and Cloud Hypervisor advertise network hotplug support, so
-        // factory VMs using them defer network setup until after VM startup.
-        // Backends without this capability retain pre-start setup.
-        let config = self.resource_manager.config().await;
-        if self.has_prestart_hooks(&prestart_hooks, &create_runtime_hooks)
-            && !defer_network
-            && !config.runtime.disable_new_netns
-            && !dan_config_path(&config, &self.sid).exists()
-        {
-            if let Some(netns_path) = &sandbox_config.network_env.netns {
-                let network_resource = NetworkConfig::NetNs(NetworkWithNetNsConfig {
-                    network_model: config.runtime.internetworking_model.clone(),
-                    netns_path: recordable_netns_path(&self.sid, netns_path)?,
-                    queues: self
-                        .hypervisor
-                        .hypervisor_config()
-                        .await
-                        .network_info
-                        .network_queues as usize,
-                    network_created: sandbox_config.network_env.network_created,
-                });
-                // Creating the network already makes host artifacts (the
-                // TAPs of pair-based endpoints), and attaching acts on the
-                // host and the VM endpoint by endpoint, so the created
-                // endpoints must reach the saved state before the attaching
-                // starts: recovery undoes a recorded endpoint however far it
-                // got, but cannot undo one it never heard of.
-                let created = self
-                    .resource_manager
-                    .create_network(network_resource)
-                    .await
-                    .context("create the network");
-                self.save_after(created).await?;
-                let set_up = self
-                    .resource_manager
-                    .attach_network()
-                    .await
-                    .context("set up device after start vm");
-                self.save_after(set_up).await?;
-            }
-        }
-
-        if defer_network {
-            let set_up = self
-                .setup_deferred_network_after_start(sandbox_config)
-                .await;
-            self.save_after(set_up).await?;
-        }
-
-        // connect agent
-        // set agent socket
-        let address = self
-            .hypervisor
-            .get_agent_socket()
-            .await
-            .context("get agent socket")?;
-        self.agent
-            .start(&address)
-            .await
-            .context(format!("connect to address {:?}", address))?;
-        let hypervisor_config = self.hypervisor.hypervisor_config().await;
-        Self::reseed_rng(self.agent.as_ref(), &hypervisor_config).await?;
-        Self::sync_time(self.agent.as_ref(), &hypervisor_config).await?;
-        self.set_agent_policy().await.context("set agent policy")?;
-
-        self.resource_manager
-            .setup_after_start_vm()
-            .await
-            .context("setup device after start vm")?;
-
-        // create sandbox in vm
-        let agent_config = self.agent.agent_config().await;
-        let kernel_modules = KernelModule::set_kernel_modules(agent_config.kernel_modules)?;
-        let req = agent::CreateSandboxRequest {
-            hostname: sandbox_config.hostname.clone(),
-            dns: sandbox_config.dns.clone(),
-            storages: self
-                .resource_manager
-                .get_storage_for_sandbox(self.shm_size)
-                .await
-                .context("get storages for sandbox")?,
-            sandbox_pidns: false,
-            sandbox_id: id.to_string(),
-            guest_hook_path: self
-                .hypervisor
-                .hypervisor_config()
-                .await
-                .security_info
-                .guest_hook_path,
-            kernel_modules,
-        };
-
-        self.agent
-            .create_sandbox(req)
-            .await
-            .context("create sandbox")?;
-
+        let started = self
+            .prepare_and_start_vm(&mut inner, sandbox_config)
+            .await?;
+        self.run_hooks_and_finalize_network(sandbox_config, started)
+            .await?;
+        self.initialize_guest(sandbox_config).await?;
         inner.state = SandboxState::Running;
         inner.created_at = Some(std::time::SystemTime::now());
 
@@ -1693,69 +1567,8 @@ impl Sandbox for VirtSandbox {
             .await
             .context("failed to store guest details")?;
 
-        let agent = self.agent.clone();
-        let sender = self.msg_sender.clone();
-        let cancel_token = self.cancel_token.clone();
-        let oom_notifier = self.oom_notifier.clone();
-
-        info!(sl!(), "oom watcher start");
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        // Sandbox or VM is shutting down, gracefully exit watcher
-                        info!(sl!(), "oom watcher cancelled, sandbox is stopping");
-                        break;
-                    }
-                    res = agent.get_oom_event(agent::Empty::new()) => {
-                        match res.context("get oom event") {
-                            Ok(resp) => {
-                                let cid = &resp.container_id;
-                                warn!(sl!(), "send oom event for container {}", &cid);
-                                // CRI-O reads a file rather than the event below.
-                                oom_notifier.notify(cid).await;
-                                let event = TaskOOM {
-                                    container_id: cid.to_string(),
-                                    ..Default::default()
-                                };
-                                let msg = Message::new(Action::Event(Arc::new(event)));
-                                let lock_sender = sender.lock().await;
-                                if let Err(err) = lock_sender.send(msg).await.context("send event") {
-                                    error!(
-                                        sl!(),
-                                        "failed to send oom event for {} error {:?}", cid, err
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                // Handle errors by type
-                                if is_normal_oom_shutdown_error(&err) {
-                                    info!(sl!(), "oom watcher exit on sandbox shutdown: {:?}", err);
-                                    break;
-                                } else {
-                                    warn!(sl!(), "failed to get oom event error {:?}", err);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let sandbox = self.clone();
-        self.monitor
-            .start(id, self.agent.clone(), move || async move {
-                // Report the failure now: the stop waits for the VMM to exit,
-                // which a VMM stuck in uninterruptible sleep can hold back.
-                sandbox
-                    .record_stop(UNKNOWN_EXIT_STATUS as u32, SystemTime::now(), false)
-                    .await;
-                if let Err(e) = sandbox.stop().await {
-                    error!(sl!(), "failed to stop sandbox: {:?}", e);
-                }
-                sandbox.vmm_exit_confirmed.is_cancelled()
-            });
+        self.start_oom_watcher();
+        self.start_health_monitor();
         self.save().await.context("save state")?;
 
         Ok(())
@@ -1797,7 +1610,7 @@ impl Sandbox for VirtSandbox {
         // should after hypervisor.prepare_vm
         self.setup_network_before_start_vm(sandbox_config).await?;
         let resources = self
-            .prepare_for_start_sandbox(id, sandbox_config)
+            .prepare_for_start_sandbox(sandbox_config)
             .await
             .context("prepare resources before start vm")?;
 
@@ -2310,10 +2123,12 @@ impl Sandbox for VirtSandbox {
         self.agent.agent_sock().await
     }
 
-    async fn direct_volume_stats(&self, volume_guest_path: &str) -> Result<String> {
-        let req: agent::VolumeStatsRequest = VolumeStatsRequest {
-            volume_guest_path: volume_guest_path.to_string(),
-        };
+    async fn direct_volume_stats(&self, volume_host_path: &str) -> Result<String> {
+        let volume_guest_path = self
+            .resource_manager
+            .direct_volume_guest_path(volume_host_path)
+            .await?;
+        let req = VolumeStatsRequest { volume_guest_path };
         let result = self
             .agent
             .get_volume_stats(req)
@@ -2893,6 +2708,26 @@ mod tests {
 
         assert!(not_spawned.is::<VmmNotSpawned>());
         assert!(!failed.is::<VmmNotSpawned>());
+    }
+
+    #[test]
+    fn test_vfio_passthrough_paths_skips_control_and_non_vfio_nodes() {
+        // Device nodes of a CDI device, from a device plugin or a DRA driver,
+        // that mixes the VFIO devices with control and non-VFIO nodes.
+        let paths = [
+            "/dev/vfio/vfio",
+            "/dev/iommu",
+            "/dev/vfio/22",
+            "/dev/vfio/devices/vfio0",
+            "/dev/vfio/devices",
+            "/dev/dri/renderD128",
+        ]
+        .map(String::from);
+
+        assert_eq!(
+            vfio_passthrough_paths(paths),
+            vec!["/dev/vfio/22", "/dev/vfio/devices/vfio0"]
+        );
     }
 
     #[tokio::test]

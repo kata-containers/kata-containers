@@ -734,6 +734,28 @@ set_genpolicy_emptydir_type() {
 		"${overrides_file}" > "${overrides_file}.tmp" && mv "${overrides_file}.tmp" "${overrides_file}"
 }
 
+# Change genpolicy settings to allow placeholders whose value cannot be
+# determined at policy generation time (e.g. "resource-field").
+# Appends a "replace" op per variable to 99-test-overrides.json.
+allow_unsafe_variables_in_policy_settings() {
+	declare -r settings_dir="$1"
+	shift
+	declare -r variables=("$@")
+
+	auto_generate_policy_enabled || return 0
+
+	local drop_in_dir="${settings_dir}/genpolicy-settings.d"
+	mkdir -p "${drop_in_dir}"
+	local overrides_file="${drop_in_dir}/99-test-overrides.json"
+	[[ -f "${overrides_file}" ]] || echo '[]' > "${overrides_file}"
+
+	for variable in "${variables[@]}"; do
+		info "Allowing unsafe variable ${variable} in ${overrides_file}"
+		jq --arg var "${variable}" '. + [{"op":"replace","path":("/allow_unsafe_variables/" + $var),"value":true}]' \
+			"${overrides_file}" > "${overrides_file}.tmp" && mv "${overrides_file}.tmp" "${overrides_file}"
+	done
+}
+
 # Change Rego rules to allow one or more ttrpc requests from the Host to the Guest.
 allow_requests() {
 	declare -r settings_dir="$1"

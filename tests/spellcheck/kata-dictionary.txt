@@ -15,6 +15,7 @@ shimv2
 SPDK
 upcall
 virtcontainers
+runtimers
 
 # Open source projects
 bootc
@@ -79,6 +80,9 @@ pgpu
 PPCIE
 Quadro
 RCAR
+NVLSM
+fabricmanager
+fmclient
 
 # Storage & Filesystems
 AUFS
@@ -89,6 +93,7 @@ blockfile
 devicemapper
 devmapper
 hugepage
+hugetlbfs
 MACVTAP
 memdisk
 pmem
@@ -101,6 +106,7 @@ Rafs
 virtiofs
 virtiofsd
 Virtiofs
+virtqueue
 nydusd
 Lowerdir
 lowerdir
@@ -180,3 +186,4 @@ ORAS
 chrony
 inotify
 paravirtual
+KRAB

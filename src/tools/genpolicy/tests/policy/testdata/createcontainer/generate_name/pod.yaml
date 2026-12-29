@@ -3,6 +3,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   generateName: dummy
+  namespace: my-namespace
 spec:
   runtimeClassName: kata-cc-isolation
   containers:

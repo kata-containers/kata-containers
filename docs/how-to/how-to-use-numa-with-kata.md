@@ -244,8 +244,10 @@ EOF
 
 ### 4.2 GPU passthrough pod with NUMA
 
-For GPU workloads, use the NVIDIA GPU runtime class. NUMA must be enabled
-explicitly in the GPU configuration before deploying the pod:
+For GPU workloads, use the NVIDIA GPU runtime class. Enable NUMA in the GPU
+configuration and check that the node advertises `nvidia.com/gpu` before
+deploying this pod. See the [GPU passthrough guide](../use-cases/NVIDIA-GPU-passthrough-and-Kata-QEMU.md#use-multi-gpu-passthrough)
+for NVLink partition resources.
 
 ```bash
 $ cat <<'EOF' | kubectl apply -f -
@@ -262,7 +264,7 @@ spec:
       limits:
         cpu: "4"
         memory: "8Gi"
-        nvidia.com/pgpu: "1"
+        nvidia.com/gpu: "1"
 EOF
 ```
 

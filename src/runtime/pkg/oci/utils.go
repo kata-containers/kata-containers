@@ -1130,6 +1130,8 @@ func addHypervisorInitdataOverrides(ocispec specs.Spec, sbConfig *vc.SandboxConf
 			h = sha512.New384()
 		case "sha512":
 			h = sha512.New()
+		default:
+			return fmt.Errorf("unsupported initdata digest algorithm: %q", initdata.Algorithm)
 		}
 
 		h.Write([]byte(initdataToml))

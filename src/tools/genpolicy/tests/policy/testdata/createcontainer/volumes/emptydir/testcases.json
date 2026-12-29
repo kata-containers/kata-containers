@@ -89,6 +89,16 @@
               ],
               "source": "/run/kata-containers/sandbox/storage/MDIvMDI=",
               "type_": "bind"
+            },
+            {
+              "destination": "/mnt/test5",
+              "options": [
+                "rbind",
+                "rprivate",
+                "rw"
+              ],
+              "source": "/run/kata-containers/sandbox/ephemeral/test-volume3",
+              "type_": "bind"
             }
           ],
           "Process": {
@@ -164,6 +174,7 @@
           },
           "Version": "1.1.0"
         },
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "storages": [
           {
             "driver": "blk",
@@ -225,6 +236,16 @@
             "mount_point": "/run/kata-containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
             "options": [],
             "source": "registry.k8s.io/pause@sha256:3d380ca8864549e74af4b29c10f9cb0956236dfb01c40ca076fb6c37253234db"
+          },
+          {
+            "driver": "ephemeral",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "tmpfs",
+            "mount_point": "/run/kata-containers/sandbox/ephemeral/test-volume3",
+            "options": [],
+            "shared": false,
+            "source": "tmpfs"
           }
         ]
       }
@@ -542,6 +563,23 @@
               "type_": "bind"
             }
           ]
+        }
+      ]
+    },
+    {
+      "description": "storage: path traversal in mount_point",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Mounts/3/source",
+          "value": "/run/kata-containers/sandbox/ephemeral/test-volume3/../../../shared/containers/foo-bar"
+        },
+        {
+          "op": "replace",
+          "path": "/storages/5/mount_point",
+          "value": "/run/kata-containers/sandbox/ephemeral/test-volume3/../../../shared/containers/foo-bar"
         }
       ]
     }

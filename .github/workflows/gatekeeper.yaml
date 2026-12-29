@@ -5,7 +5,7 @@ name: Gatekeeper
 # reporting the status.
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] See #11332.
+  pull_request:
     types:
       - opened
       - synchronize
@@ -28,13 +28,12 @@ jobs:
     permissions:
       actions: read # needed to check workflow run status
       contents: read
-      issues: read # needed to check issue labels
-      pull-requests: read # needed to check PR labels and status
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Must match gatekeeper-skipper.yaml: both have to evaluate skips.py
+          # and required-tests.yaml at the same (PR head) SHA, not the merge ref.
           ref: ${{ github.event.pull_request.head.sha }}
-          allow-unsafe-pr-checkout: true
           fetch-depth: 0
           persist-credentials: false
       - id: gatekeeper

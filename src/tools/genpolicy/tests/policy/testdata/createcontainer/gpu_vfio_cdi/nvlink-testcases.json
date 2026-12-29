@@ -1,0 +1,44 @@
+{
+  "_copyright": "Copyright (c) NVIDIA Corporation",
+  "_license": "SPDX-License-Identifier: Apache-2.0",
+  "cases": [
+    {
+      "description": "Valid: Cold-plug partition with one CDI annotation per physical GPU",
+      "base": "create-container",
+      "allowed": true,
+      "patch": []
+    },
+    {
+      "description": "Invalid: Cold-plug partition with a missing GPU annotation",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        { "op": "remove", "path": "/OCI/Annotations/cdi.k8s.io~1vfio1" }
+      ]
+    },
+    {
+      "description": "Invalid: Cold-plug partition with an additional GPU annotation",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "add",
+          "path": "/OCI/Annotations/cdi.k8s.io~1vfio99",
+          "value": "nvidia.com/gpu=99"
+        }
+      ]
+    },
+    {
+      "description": "Invalid: Cold-plug partition with a malformed GPU annotation",
+      "base": "create-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Annotations/cdi.k8s.io~1vfio1",
+          "value": "other.com/gpu=0"
+        }
+      ]
+    }
+  ]
+}

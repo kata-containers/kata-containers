@@ -91,7 +91,7 @@ impl OpenVmm {
 
 #[async_trait]
 impl Hypervisor for OpenVmm {
-    #[instrument]
+    #[instrument(skip_all)]
     async fn prepare_vm(
         &self,
         id: &str,
@@ -103,7 +103,7 @@ impl Hypervisor for OpenVmm {
         inner.prepare_vm(id, netns).await
     }
 
-    #[instrument]
+    #[instrument(skip_all)]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.start_vm(timeout).await

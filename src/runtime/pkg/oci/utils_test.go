@@ -6,6 +6,9 @@
 package oci
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path"
@@ -1078,6 +1081,34 @@ algorithm = "sha256"
 `)
 	assert.Equal(config.HypervisorConfig.InitdataDigest, []byte{0xc6, 0x69, 0x4b, 0xb7, 0xa2, 0x9d, 0x6f, 0x37, 0xec, 0x72, 0xa1, 0x55, 0x82, 0xe0, 0x4, 0xb9, 0xf3, 0x14, 0x21, 0x59, 0x68, 0x2d, 0xb8, 0x50, 0x9a, 0x30, 0x44, 0x7, 0x41, 0x9a, 0x49, 0xe5})
 
+}
+
+func TestAddHypervisorInitdataOverridesUnknownDigestAlgorithm(t *testing.T) {
+	assert := assert.New(t)
+
+	for _, algorithm := range []string{"md5", ""} {
+		initdataToml := fmt.Sprintf("version = \"0.1.0\"\nalgorithm = %q\n[data]\n", algorithm)
+
+		var compressed bytes.Buffer
+		gzipWriter := gzip.NewWriter(&compressed)
+		_, err := gzipWriter.Write([]byte(initdataToml))
+		assert.NoError(err)
+		assert.NoError(gzipWriter.Close())
+
+		ocispec := specs.Spec{
+			Annotations: map[string]string{
+				vcAnnotations.Initdata: base64.StdEncoding.EncodeToString(compressed.Bytes()),
+			},
+		}
+		sbConfig := vc.SandboxConfig{}
+
+		err = addHypervisorInitdataOverrides(ocispec, &sbConfig)
+		assert.Error(err)
+		assert.Contains(err.Error(), "unsupported initdata digest algorithm")
+		assert.Contains(err.Error(), fmt.Sprintf("%q", algorithm))
+		assert.Empty(sbConfig.HypervisorConfig.Initdata)
+		assert.Empty(sbConfig.HypervisorConfig.InitdataDigest)
+	}
 }
 
 func TestRegexpContains(t *testing.T) {

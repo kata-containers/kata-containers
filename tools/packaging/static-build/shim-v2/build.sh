@@ -117,6 +117,7 @@ case "${RUNTIME_CHOICE}" in
 	"rust"|"both")
 		docker run --rm -i -v "${repo_root_dir}:${repo_root_dir}" \
 			--env ARCH="${ARCH}" \
+			--env RUNTIME_RS_BACKENDS="${RUNTIME_RS_BACKENDS:-}" \
 			-w "${repo_root_dir}/src/runtime-rs" \
 			--user "$(id -u)":"$(id -g)" \
 			"${container_image}" \
@@ -124,6 +125,7 @@ case "${RUNTIME_CHOICE}" in
 
 		docker run --rm -i -v "${repo_root_dir}:${repo_root_dir}" \
 		        --env ARCH="${ARCH}" \
+			--env RUNTIME_RS_BACKENDS="${RUNTIME_RS_BACKENDS:-}" \
 			-w "${repo_root_dir}/src/runtime-rs" \
 			--user "$(id -u)":"$(id -g)" \
 			"${container_image}" \
@@ -169,5 +171,9 @@ for vmm in ${VMM_CONFIGS}; do
 done
 
 pushd "${DESTDIR}/${PREFIX}/share/defaults/kata-containers"
-	ln -sf "configuration-qemu.toml" configuration.toml
+	if [[ "${RUNTIME_CHOICE}" == rust && -n "${RUNTIME_RS_BACKENDS:-}" ]]; then
+		ln -sf runtime-rs/configuration.toml configuration.toml
+	else
+		ln -sf configuration-qemu.toml configuration.toml
+	fi
 popd

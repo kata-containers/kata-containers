@@ -100,7 +100,12 @@ spec:
           command:
             - /usr/bin/k8s-job-dispatcher
             - "--job-template=/etc/kata-job/install-job.yaml"
+{{- /* An explicit node list scopes this run (for example, a lifecycle-manager
+       wave or rollback). Nodes outside it still belong to the release. Only
+       selector-based runs may interpret an omitted node as removed membership. */}}
+{{- if not $nodes }}
             - "--cleanup-job-template=/etc/kata-job/cleanup-job.yaml"
+{{- end }}
             - "--name-prefix={{ $base }}-install"
             - "--owner-job-name={{ $dispatcherName }}"
             - "--parallelism={{ $root.Values.job.parallelism }}"

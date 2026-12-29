@@ -148,6 +148,37 @@ cargo build --locked -p runtime-rs --bin containerd-shim-kata-v2 --release \
     --no-default-features --features dragonball
 ```
 
+The Makefile accepts the same backend names through `RUNTIME_RS_BACKENDS`:
+
+```bash
+make -C src/runtime-rs RUNTIME_RS_BACKENDS=dragonball
+make -C src/runtime-rs RUNTIME_RS_BACKENDS=dragonball DESTDIR=/tmp/kata install
+```
+
+Use a comma-separated list to include multiple backends. The first backend in
+the list supplies the default configuration; `HYPERVISOR` can select another
+backend from that list, using its Makefile name. Only configurations for the
+selected backends are installed. An explicit selection takes precedence over
+`USE_BUILTIN_DB` and `USE_OPENVMM`. Leaving `RUNTIME_RS_BACKENDS` empty preserves
+the existing build defaults and configuration set. Cargo is invoked on every
+build so that changing the selection also updates an existing shim binary.
+
+The Rust shim tarball accepts the same selection from the repository root:
+
+```bash
+make shim-v2-rust-tarball RUNTIME_RS_BACKENDS=dragonball
+```
+
+Backend selections use separate packaging cache entries and staging
+directories. The output archive retains its usual name,
+`kata-static-shim-v2-rust.tar.zst`; copy it elsewhere before building another
+selection if both archives are needed. A selected Rust shim archive points
+its default configuration at the selected backend's runtime-rs configuration.
+The packaging script's `--build=all` mode requires `RUNTIME_RS_BACKENDS`
+to be unset.
+Complete release targets continue to select their own kernel, guest and
+external hypervisor archives.
+
 Use the Dragonball configuration with this binary. Dragonball, Firecracker,
 Cloud Hypervisor and OpenVMM drivers support x86_64 and aarch64. Selecting
 their features on another architecture does not add those drivers.
@@ -158,8 +189,8 @@ use the existing shim to stop and remove sandboxes that use those backends,
 or retain their backends in the replacement build. Otherwise, later operations
 on those sandboxes, including cleanup, can fail.
 
-This selects backends only. Dragonball's device set, guest assets and release
-packaging are unchanged. PMEM and further device or guest reductions require
+This selects backends only. Dragonball's device set and guest assets are
+unchanged. PMEM and further device or guest reductions require
 separate work. Cargo features are additive: building other workspace packages
 at the same time can enable additional backends.
 

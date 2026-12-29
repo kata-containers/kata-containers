@@ -539,13 +539,28 @@ pub struct VfioNvidiaDevices {
     #[serde(skip_serializing)]
     pub gpu_gk_device_type: String,
 
-    /// Allowlist of K8s extended resource names that should be treated as NVIDIA
-    /// passthrough GPU (pGPU) requests when generating policy.
+    /// Deprecated: K8s extended resource names that each count as one NVIDIA
+    /// passthrough GPU. Settings::new folds them into `gpu_resource_counts`
+    /// with a weight of 1 and leaves this empty.
+    #[serde(default, skip_serializing)]
+    pub pgpu_resource_keys: Vec<String>,
+
+    /// K8s extended resource names treated as NVIDIA passthrough GPU requests,
+    /// mapped to the number of physical GPUs one unit of the resource stands
+    /// for (e.g. 8 for a resource that allocates eight GPUs at once).
     ///
     /// This is generation-time configuration; policy enforcement does not need it.
     /// We therefore skip serializing it into `policy_data`.
-    #[serde(skip_serializing)]
-    pub pgpu_resource_keys: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub gpu_resource_counts: BTreeMap<String, usize>,
+}
+
+impl VfioNvidiaDevices {
+    pub fn fold_legacy_pgpu_resource_keys(&mut self) {
+        for key in std::mem::take(&mut self.pgpu_resource_keys) {
+            self.gpu_resource_counts.entry(key).or_insert(1);
+        }
+    }
 }
 
 enum K8sEnvFromSource {
@@ -812,7 +827,7 @@ impl AgentPolicy {
         // Generate expected device entries and annotation key-value pairs for VFIO devices
         let mut runtime_anno_patterns = BTreeMap::new();
         if let Some(nvidia_pgpu_count) = yaml_container
-            .get_nvidia_pgpu_count(&self.config.settings.devices.vfio.nvidia.pgpu_resource_keys)
+            .get_nvidia_pgpu_count(&self.config.settings.devices.vfio.nvidia.gpu_resource_counts)
         {
             if nvidia_pgpu_count > 0 {
                 for _ in 0..nvidia_pgpu_count {
@@ -1046,10 +1061,6 @@ impl AgentPolicy {
             }
         }
 
-        if !is_pause_container {
-            process.Env.push("HOSTNAME=$(host-name)".to_string());
-        }
-
         let service_account_name = if let Some(s) = &yaml_container.serviceAccountName {
             s
         } else {
@@ -1063,6 +1074,7 @@ impl AgentPolicy {
             namespace,
             resource,
             service_account_name,
+            &self.config.settings.allow_unsafe_variables,
         );
         debug!(
             "get_container_process: after get_env_variables: User = {:?}",

@@ -953,6 +953,10 @@ impl Vm {
 
         self.init_dmesg_logger();
 
+        let state = self
+            .load_snapshot_for_restore(state_path)
+            .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
+
         // Use expect() to crash if the other thread poisoned this lock.
         self.shared_info
             .write()
@@ -976,21 +980,15 @@ impl Vm {
         )
         .map_err(StartMicroVmError::Vcpu)?;
 
-        // Device attachment order determines guest-visible MMIO and IRQ
-        // assignments. Load the saved block attachment phases before device
-        // creation instead of inferring them from root/read-only properties.
+        // Restore the attachment order before assigning guest-visible MMIO addresses and IRQs.
         #[cfg(feature = "virtio-blk")]
-        {
-            use crate::snapshot::MicrovmState;
-            let snapshot = MicrovmState::load_from_file(state_path)
+        if let Some(block_state) = &state.device_states.block {
+            self.device_manager
+                .block_manager
+                .prepare_restore_layout(block_state)
                 .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
-            if let Some(block_state) = &snapshot.device_states.block {
-                self.device_manager
-                    .block_manager
-                    .prepare_restore_layout(block_state)
-                    .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
-            }
         }
+
         // Recreate host-side devices and fresh vCPU objects without loading a
         // kernel or constructing throwaway cold-boot register state. Guest
         // memory and every vCPU register are replaced by the snapshot below.
@@ -1000,7 +998,7 @@ impl Vm {
         self.init_upcall()?;
 
         info!(self.logger, "VM: restoring snapshot state");
-        self.restore_microvm(state_path, mem_path, reset_vsock_pending)
+        self.restore_microvm_from_state(&state, mem_path, reset_vsock_pending)
             .map_err(|e| StartMicroVmError::RestoreMicroVm(e.to_string()))?;
 
         info!(self.logger, "VM: register events");
@@ -1215,6 +1213,13 @@ impl Vm {
         use crate::snapshot::{DeviceManagerState, MicrovmState, SnapshotError};
         use dbs_snapshot::Persist;
 
+        #[cfg(feature = "virtio-pmem")]
+        if !self.device_manager.pmem_manager.is_empty() {
+            return Err(SnapshotError::InvalidState(
+                "virtio-pmem devices do not support snapshots".into(),
+            ));
+        }
+
         let vcpu_states = self.vcpu_manager()?.save_state(msr_list)?;
 
         // VM-scoped KVM state, captured while the vCPUs are paused.
@@ -1305,6 +1310,15 @@ impl Vm {
         Ok(())
     }
 
+    fn load_snapshot_for_restore(
+        &self,
+        state_path: &std::path::Path,
+    ) -> std::result::Result<crate::snapshot::MicrovmState, crate::snapshot::SnapshotError> {
+        let state = crate::snapshot::MicrovmState::load_from_file(state_path)?;
+        state.validate_for_restore(self.vm_config.vcpu_count)?;
+        Ok(state)
+    }
+
     /// Restore the runtime state of a freshly built microVM from a snapshot.
     ///
     /// Expected calling sequence (mirroring the normal boot flow, driven by
@@ -1320,13 +1334,19 @@ impl Vm {
         &mut self,
         state_path: &std::path::Path,
         mem_path: &std::path::Path,
+        reset_vsock_pending: bool,
+    ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
+        let state = self.load_snapshot_for_restore(state_path)?;
+        self.restore_microvm_from_state(&state, mem_path, reset_vsock_pending)
+    }
+
+    fn restore_microvm_from_state(
+        &mut self,
+        state: &crate::snapshot::MicrovmState,
+        mem_path: &std::path::Path,
         #[allow(unused_variables)] reset_vsock_pending: bool,
     ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
-        use crate::snapshot::MicrovmState;
         use dbs_snapshot::Persist;
-
-        let state = MicrovmState::load_from_file(state_path)?;
-        state.validate_for_restore(self.vm_config.vcpu_count)?;
 
         // Restore the VM-scoped KVM state first: interrupt delivery for
         // everything below depends on the IOAPIC/PIC redirection tables the

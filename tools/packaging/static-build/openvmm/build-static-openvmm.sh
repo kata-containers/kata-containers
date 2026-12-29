@@ -47,12 +47,7 @@ build_openvmm_from_source() {
 	info "building openvmm with Rust ${rust_version}"
 	rustup toolchain install "${rust_version}" --profile minimal
 
-	# --no-compat-igvm skips downloading released OpenHCL IGVM files (used only
-	# for VMM compatibility testing, not for building the openvmm binary). Those
-	# come from GitHub releases and would trigger an interactive `gh auth login`
-	# device-code prompt, hanging the non-interactive build. OpenVMM's own CI
-	# (.github/copilot-setup-steps.yml) uses the same flag for this reason.
-	cargo "+${rust_version}" xflowey restore-packages --no-compat-igvm
+	cargo "+${rust_version}" xflowey restore-packages
 	cargo "+${rust_version}" build --release --package openvmm
 
 	local binary="target/release/openvmm"

@@ -1268,6 +1268,10 @@ impl MemoryInfo {
 /// Configuration information for network settings.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct NetworkInfo {
+    /// Include one virtio-net interface in Dragonball templates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preplug_network: bool,
+
     /// If set to `true`, disables the `vhost-net` backend for `virtio-net`.
     ///
     /// The default is `false`, which prioritizes network I/O performance
@@ -1293,6 +1297,15 @@ pub struct NetworkInfo {
     /// Configures the number of network queues.
     #[serde(default)]
     pub network_queues: u32,
+
+    /// Enables checksum offload, TSO and UFO on virtio-net devices.
+    ///
+    /// Only used by Cloud Hypervisor, which turns these offloads off by
+    /// default since v54.0. Enable them only on host kernels that include
+    /// Linux commit 6785011f8b16 (CVE-2026-99999). When false, Kata does not
+    /// set them, so Cloud Hypervisor's own default applies.
+    #[serde(default)]
+    pub enable_network_offloads: bool,
 }
 
 impl NetworkInfo {
@@ -1860,6 +1873,11 @@ fn yes() -> bool {
 }
 
 impl Hypervisor {
+    /// The sandbox must supply the template NIC's TAP before the VM resumes.
+    pub fn restores_preplugged_network(&self) -> bool {
+        self.vm_template.boot_from_template && self.network_info.preplug_network
+    }
+
     /// Validates the path of the hypervisor executable against configured patterns.
     pub fn validate_hypervisor_path<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         validate_path_pattern(&self.valid_hypervisor_paths, path)
@@ -1994,7 +2012,17 @@ impl ConfigOps for Hypervisor {
                 hv.device_info.validate()?;
                 hv.machine_info.validate()?;
                 hv.memory_info.validate()?;
-                hv.network_info.validate()?;
+
+                let net = &hv.network_info;
+                net.validate()?;
+                if net.preplug_network
+                    && (hypervisor != HYPERVISOR_NAME_DRAGONBALL || !net.disable_vhost_net)
+                {
+                    return Err(io::Error::other(
+                        "preplug_network requires Dragonball with disable_vhost_net = true",
+                    ));
+                }
+
                 hv.security_info.validate()?;
                 hv.shared_fs.validate()?;
                 hv.vm_template.validate()?;
@@ -2327,6 +2355,15 @@ mod tests {
             assert_eq!(config.blockdev_info.block_device_read_only_slots, expected);
         }
         assert_eq!(BlockDeviceInfo::default().block_device_read_only_slots, 1);
+    }
+
+    #[rstest::rstest]
+    #[case::omitted("", false)]
+    #[case::explicit_false("enable_network_offloads = false", false)]
+    #[case::explicit_true("enable_network_offloads = true", true)]
+    fn test_enable_network_offloads_config(#[case] input: &str, #[case] expected: bool) {
+        let config: Hypervisor = toml::from_str(input).unwrap();
+        assert_eq!(config.network_info.enable_network_offloads, expected);
     }
 
     #[test]

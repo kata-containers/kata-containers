@@ -82,11 +82,6 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
     # array of possible state operations
     ops_builder := []
 
-    # check sandbox name
-    sandbox_name = i_oci.Annotations[S_NAME_KEY]
-    add_sandbox_name_to_state := state_allows("sandbox_name", sandbox_name)
-    ops_builder1 := concat_op_if_not_null(ops_builder, add_sandbox_name_to_state)
-
     # Check if any element from the policy_data.containers array allows the input request.
     some idx, p_container in policy_data.containers
     print("======== CreateContainerRequest: trying next policy container")
@@ -98,12 +93,8 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
 
     p_oci := p_container.OCI
 
-    # check namespace
-    p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("CreateContainerRequest: p_namespace =", p_namespace, "i_namespace =", i_namespace)
-    add_namespace_to_state := allow_namespace(p_namespace, i_namespace)
-    ops_builder2 := concat_op_if_not_null(ops_builder1, add_namespace_to_state)
+    # check sandbox name and namespace
+    identity := allow_sandbox_identity(p_oci, i_oci, ops_builder)
 
     print("CreateContainerRequest: p Version =", p_oci.Version, "i Version =", i_oci.Version)
     p_oci.Version == i_oci.Version
@@ -113,12 +104,12 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
 
     allow_anno(p_container, i_oci)
 
-    allow_by_anno(p_container, i_oci, i_storages)
+    allow_by_sandbox_name(p_container, i_oci, i_storages, identity.name, identity.namespace)
 
     p_devices := p_container.devices
     allow_devices(p_devices, i_devices, i_oci)
 
-    ret := allow_linux(ops_builder2, p_oci, i_oci)
+    ret := allow_linux(identity.ops, p_oci, i_oci)
     ret.allowed
 
     # save to policy state
@@ -156,6 +147,8 @@ allow_create_container_input if {
     is_null(i_linux.Resources.Pids)
     is_null(i_linux.Seccomp)
 
+    allow_cgroups_path(i_linux.CgroupsPath)
+
     i_process := i_oci.Process
     count(i_process.SelinuxLabel) == 0
     count(i_process.User.Username) == 0
@@ -163,16 +156,29 @@ allow_create_container_input if {
     print("allow_create_container_input: true")
 }
 
-allow_namespace(p_namespace, i_namespace) = add_namespace if {
-    p_namespace == i_namespace
-    add_namespace := state_allows("namespace", i_namespace)
-    print("allow_namespace 1: input namespace matches policy data")
-}
+# Check the sandbox name and namespace annotations of the input against the
+# policy container. Returns the validated name and namespace, and the state
+# operations (appended to ops) that pin them for the remaining containers of
+# the pod.
+allow_sandbox_identity(p_oci, i_oci, ops) := result if {
+    p_name_re := p_oci.Annotations[S_NAME_KEY]
+    i_name := i_oci.Annotations[S_NAME_KEY]
+    print("allow_sandbox_identity: p_name_re =", p_name_re, "i_name =", i_name)
+    regex.match(p_name_re, i_name)
+    add_name_to_state := state_allows("sandbox_name", i_name)
 
-allow_namespace(p_namespace, i_namespace) = add_namespace if {
-    p_namespace == ""
-    print("allow_namespace 2: no namespace found on policy data")
-    add_namespace := state_allows("namespace", i_namespace)
+    p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
+    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
+    print("allow_sandbox_identity: p_namespace =", p_namespace, "i_namespace =", i_namespace)
+    # If there was no namespace on the original resource p_namespace is empty and we allow any namespace.
+    p_namespace in ["", i_namespace]
+    add_namespace_to_state := state_allows("namespace", i_namespace)
+
+    result := {
+        "name": i_name,
+        "namespace": i_namespace,
+        "ops": concat_op_if_not_null(concat_op_if_not_null(ops, add_name_to_state), add_namespace_to_state),
+    }
 }
 
 # key hasn't been seen before, save key, value pair to state
@@ -285,60 +291,18 @@ allow_anno_key_value(i_key, i_value, p_container) if {
     print("allow_anno_key_value 3: true")
 }
 
-# Get the value of the S_NAME_KEY annotation and
-# correlate it with other annotations and process fields.
-allow_by_anno(p_container, i_oci, i_storages) if {
-    print("allow_by_anno 1: start")
-
-    p_oci := p_container.OCI
-    not p_oci.Annotations[S_NAME_KEY]
-
-    i_s_name := i_oci.Annotations[S_NAME_KEY]
-    print("allow_by_anno 1: i_s_name =", i_s_name)
-
-    i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("allow_by_anno 1: i_s_namespace =", i_s_namespace)
-
-    allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
-
-    print("allow_by_anno 1: true")
-}
-allow_by_anno(p_container, i_oci, i_storages) if {
-    print("allow_by_anno 2: start")
-
-    p_oci := p_container.OCI
-    p_s_name := p_oci.Annotations[S_NAME_KEY]
-    i_s_name := i_oci.Annotations[S_NAME_KEY]
-    print("allow_by_anno 2: i_s_name =", i_s_name, "p_s_name =", p_s_name)
-
-    allow_sandbox_name(p_s_name, i_s_name)
-
-    i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
-    print("allow_by_anno 2: i_s_namespace =", i_s_namespace)
-
-    allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
-
-    print("allow_by_anno 2: true")
-}
-
+# Correlate the sandbox name and namespace (validated by
+# allow_sandbox_identity) with other annotations and process fields.
 allow_by_sandbox_name(p_container, i_oci, i_storages, s_name, s_namespace) if {
     print("allow_by_sandbox_name: start")
 
     p_oci := p_container.OCI
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
 
-    allow_by_container_types(p_oci, i_oci, s_name, i_namespace)
+    allow_by_container_types(p_oci, i_oci, s_name, s_namespace)
     allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages)
     allow_process(p_oci.Process, i_oci.Process, s_name, s_namespace)
 
     print("allow_by_sandbox_name: true")
-}
-
-allow_sandbox_name(p_s_name, i_s_name) if {
-    print("allow_sandbox_name: start")
-    regex.match(p_s_name, i_s_name)
-
-    print("allow_sandbox_name: true")
 }
 
 # Classify an OCI specification using its paired
@@ -796,8 +760,7 @@ allow_linux_sysctl(p_linux, i_linux) if {
     print("allow_linux_sysctl 2: true")
 }
 
-# Check the consistency of the input "io.katacontainers.pkg.oci.bundle_path"
-# and io.kubernetes.cri.sandbox-id" values with other fields.
+# Check the consistency of the bundle-id and sandbox-id with other request fields.
 allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages) if {
     print("allow_by_bundle_or_sandbox_id: start")
 
@@ -810,15 +773,17 @@ allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages) if {
     print("allow_by_bundle_or_sandbox_id: sandbox_id =", sandbox_id, "regex =", p_regex)
     regex.match(p_regex, sandbox_id)
 
+    bundle_id := input.container_id
+    bundle_re := "^[a-f0-9]{64}$"
+    print("allow_by_bundle_or_sandbox_id: bundle_id =", bundle_id, "regex =", bundle_re)
+    regex.match(bundle_re, bundle_id)
+
     i_root := i_oci.Root.Path
     p_root_pattern1 := p_oci.Root.Path
     p_root_pattern2 := replace(p_root_pattern1, "$(root_path)", policy_data.common.root_path)
-    # Bundle path segment can be a 64-char hex (OCI bundle ID) or the runtime's container/bundle identifier used in paths (e.g. short ID or CRI container ID).
-    p_root_pattern3 := replace(p_root_pattern2, "$(bundle-id)", "([0-9a-f]{64}|[a-z0-9][a-z0-9.-]*)")
-    print("allow_by_bundle_or_sandbox_id: i_root =", i_root, "regex =", p_root_pattern3)
-
-    # Verify that the root path matches the substituted pattern and extract the bundle-id.
-    bundle_id := regex.find_all_string_submatch_n(p_root_pattern3, i_root, 1)[0][1]
+    p_root := replace(p_root_pattern2, "$(bundle-id)", bundle_id)
+    print("allow_by_bundle_or_sandbox_id: i_root =", i_root, "p_root =", p_root)
+    i_root == p_root
 
     # Match each input mount with a Policy mount.
     # Reject possible attempts to match multiple input mounts with a single Policy mount.
@@ -929,7 +894,7 @@ allow_arg(i, i_arg, p_process, s_name) if {
     p_arg := p_process.Args[i]
     print("allow_arg 2: i =", i, "i_arg =", i_arg, "p_arg =", p_arg)
 
-    # TODO: can $(node-name) be handled better?
+    # Accepts any value. genpolicy only emits this placeholder when allow_unsafe_variables enables it.
     contains(p_arg, "$(node-name)")
 
     print("allow_arg 2: true")
@@ -971,19 +936,8 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
     some p_var in p_process.Env
     p_var2 := replace(p_var, "$(sandbox-name)", s_name)
 
-    print("allow_var 2: p_var =", p_var)
-
-    p_var_split := split(p_var, "=")
-    count(p_var_split) == 2
-
-    p_var_split[1] == "$(sandbox-name)"
-
-    i_var_split := split(i_var, "=")
-    count(i_var_split) == 2
-
-    i_var_split[0] == p_var_split[0]
-    regex.match(s_name, i_var_split[1])
-
+    print("allow_var 2: p_var2 =", p_var2)
+    p_var2 == i_var
     print("allow_var 2: true")
 }
 
@@ -1024,8 +978,8 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
 
     p_name_value[0] == name_value[0]
 
-    # TODO: should these be handled in a different way?
-    always_allowed := ["$(host-name)", "$(node-name)", "$(pod-uid)"]
+    # Accepts any value. genpolicy only emits these placeholders when allow_unsafe_variables enables them.
+    always_allowed := ["$(node-name)", "$(pod-uid)"]
     some allowed in always_allowed
     contains(p_name_value[1], allowed)
 
@@ -1055,8 +1009,8 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
 
     p_name_value[0] == name_value[0]
 
-    # TODO: should these be handled in a different way?
-    always_allowed = ["$(resource-field)", "$(todo-annotation)"]
+    # Accepts any value. genpolicy only emits these placeholders when allow_unsafe_variables enables them.
+    always_allowed = ["$(resource-field)", "$(missing-annotation)"]
     some allowed in always_allowed
     contains(p_name_value[1], allowed)
 
@@ -1219,7 +1173,7 @@ mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
 
     regex4 := replace(regex3, "$(bundle-id)", bundle_id)
     print("mount_source_allows 1: regex4 =", regex4)
-    regex.match(regex4, i_mount.source)
+    regex_match_anchored(regex4, i_mount.source)
 
     print("mount_source_allows 1: true")
 }
@@ -1235,9 +1189,17 @@ mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
 
     regex4 := replace(regex3, "$(sandbox-id)", sandbox_id)
     print("mount_source_allows 2: regex4 =", regex4)
-    regex.match(regex4, i_mount.source)
+    regex_match_anchored(regex4, i_mount.source)
 
     print("mount_source_allows 2: true")
+}
+
+# regex.match succeeds on a match anywhere in the input, so a policy mount
+# source that is missing "^" and "$" would also accept host-controlled paths
+# that merely contain it. Anchor here so that guarantee does not depend on every
+# pattern in genpolicy-settings.json carrying its own anchors.
+regex_match_anchored(pattern, value) if {
+    regex.match(concat("", ["^(?:", pattern, ")$"]), value)
 }
 
 ######################################################################
@@ -1602,6 +1564,35 @@ check_directory_traversal(i_path) if {
     not regex.match("(^|/)\\.\\.($|/)", i_path)
 }
 
+# The Agent derives the cgroup directory from the host-provided OCI
+# Linux.CgroupsPath. Its exact value is only known at run time, so the policy
+# cannot compare it against policy data - it can only constrain its shape so
+# that the Agent cannot be driven outside of the cgroup hierarchy.
+
+# Empty path - the Agent falls back to a path derived from the container id.
+allow_cgroups_path(i_cgroups_path) if {
+    count(i_cgroups_path) == 0
+    print("allow_cgroups_path 1: true")
+}
+
+# cgroupfs format: "/path_a/path_b".
+allow_cgroups_path(i_cgroups_path) if {
+    print("allow_cgroups_path 2: i_cgroups_path =", i_cgroups_path)
+    regex.match("^/([\\w.-]+/)*[\\w.-]+$", i_cgroups_path)
+    check_directory_traversal(i_cgroups_path)
+    print("allow_cgroups_path 2: true")
+}
+
+# systemd format: "[slice]:[prefix]:[name]". The Agent turns the ":" separators
+# into "/" when it is running as init, so check for traversal after that
+# substitution as well.
+allow_cgroups_path(i_cgroups_path) if {
+    print("allow_cgroups_path 3: i_cgroups_path =", i_cgroups_path)
+    regex.match("^[\\w.-]+:[\\w.-]+:[\\w.-]+$", i_cgroups_path)
+    check_directory_traversal(replace(i_cgroups_path, ":", "/"))
+    print("allow_cgroups_path 3: true")
+}
+
 allow_sandbox_storages(i_storages) if {
     print("allow_sandbox_storages: i_storages =", i_storages)
 
@@ -1705,9 +1696,9 @@ allow_exec(p_container, i_process) if {
     print("allow_exec: start")
 
     p_oci = p_container.OCI
-    p_s_name = p_oci.Annotations[S_NAME_KEY]
+    s_name = get_state_val("sandbox_name")
     s_namespace = get_state_val("namespace")
-    allow_probe_process(p_oci.Process, i_process, p_s_name, s_namespace)
+    allow_probe_process(p_oci.Process, i_process, s_name, s_namespace)
 
     print("allow_exec: true")
 }
@@ -1716,9 +1707,9 @@ allow_interactive_exec(p_container, i_process) if {
     print("allow_interactive_exec: start")
 
     p_oci = p_container.OCI
-    p_s_name = p_oci.Annotations[S_NAME_KEY]
+    s_name = get_state_val("sandbox_name")
     s_namespace = get_state_val("namespace")
-    allow_interactive_process(p_oci.Process, i_process, p_s_name, s_namespace)
+    allow_interactive_process(p_oci.Process, i_process, s_name, s_namespace)
 
     print("allow_interactive_exec: true")
 }

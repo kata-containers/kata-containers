@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::config::{variant_handler, Config, Variant, DEFAULT_KATA_INSTALL_DIR};
+use crate::config::{variant_handler, Config, CustomRuntime, Variant, DEFAULT_KATA_INSTALL_DIR};
 use crate::runtime;
 use crate::utils;
 use crate::utils::toml as toml_utils;
@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table, Value};
+use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 #[cfg(test)]
 use walkdir::WalkDir;
 
@@ -324,8 +324,29 @@ fn reconcile_stale_drop_in(config_d_dir: &str, filename: &str) -> Result<()> {
     Ok(())
 }
 
+/// The devkit drop-in sorts after the user drop-in (50-overrides.toml), so that
+/// its guest_extension_images, which end with the devkit image, are the ones
+/// that apply. It used to be 25-devkit.toml.
+const DEVKIT_DROP_IN: &str = "60-devkit.toml";
+const LEGACY_DEVKIT_DROP_IN: &str = "25-devkit.toml";
+
+/// Where the chart mounts a shim's user drop-in (shims.<name>.dropIn).
+fn shim_user_drop_in_source(shim: &str) -> String {
+    format!("/custom-configs/dropin-{}.toml", shim)
+}
+
+/// Variants (debug, devkit) take their shim's user drop-in unless they have
+/// their own, so that they run the same configuration as the shim they mirror.
+fn custom_runtime_drop_in_source(runtime: &CustomRuntime) -> Option<String> {
+    runtime.drop_in_file.clone().or_else(|| {
+        runtime
+            .debug_variant
+            .then(|| shim_user_drop_in_source(&runtime.base_config))
+    })
+}
+
 fn install_default_runtime_drop_in(shim: &str, config_d_dir: &str) -> Result<()> {
-    let drop_in_source = format!("/custom-configs/dropin-{}.toml", shim);
+    let drop_in_source = shim_user_drop_in_source(shim);
     let drop_in_dest = format!("{}/50-user-overrides.toml", config_d_dir);
     reconcile_optional_drop_in(
         Some(&drop_in_source),
@@ -430,15 +451,18 @@ fn install_custom_runtime_configs(config: &Config, distribution: Option<&str>) -
             runtime.debug_variant,
         )?;
 
+        let drop_in_source = custom_runtime_drop_in_source(runtime);
+
         // Everything devkit needs (the extension image + the debug console shell)
-        // goes into the drop-in (25-devkit.toml), leaving the copied base config
-        // untouched for users to inspect.
+        // goes into the devkit drop-in, leaving the copied base config untouched
+        // for users to inspect.
         //
         // The drop-in merge REPLACES the guest_extension_images array rather than
-        // appending, so it must re-emit the base's existing extensions in order and
+        // appending, so it must re-emit the existing extensions in order and
         // append devkit last: this preserves them (stable device enumeration) and
         // makes devkit the last image attached, perturbing the guest we want to
-        // debug as little as possible.
+        // debug as little as possible. The existing extensions are those of the
+        // user drop-in when it sets them, since that drop-in replaces the base's.
         if runtime.devkit {
             let image_path = format!(
                 "{}/share/kata-containers/kata-containers-devkit-extension.img",
@@ -446,7 +470,18 @@ fn install_custom_runtime_configs(config: &Config, distribution: Option<&str>) -
             );
             let verity_params = devkit_verity_params(&config.dest_dir);
             let hypervisor_name = get_hypervisor_name(&runtime.base_config)?;
-            let existing = if Path::new(&dest_config).exists() {
+            let user_extensions = match drop_in_source.as_deref().map(Path::new) {
+                Some(drop_in) if drop_in.exists() => {
+                    guest_extension_images_in(drop_in, hypervisor_name)?
+                }
+                _ => None,
+            };
+            let existing = if let Some(mut user_extensions) = user_extensions {
+                for ext in &mut user_extensions {
+                    ext.relocate = false;
+                }
+                user_extensions
+            } else if Path::new(&dest_config).exists() {
                 read_guest_extension_images(Path::new(&dest_config), hypervisor_name)?
             } else {
                 warn!(
@@ -456,9 +491,10 @@ fn install_custom_runtime_configs(config: &Config, distribution: Option<&str>) -
                 );
                 Vec::new()
             };
+            reconcile_stale_drop_in(&config_d_dir, LEGACY_DEVKIT_DROP_IN)?;
             write_drop_in_file(
                 &config_d_dir,
-                "25-devkit.toml",
+                DEVKIT_DROP_IN,
                 &generate_devkit_drop_in(
                     hypervisor_name,
                     &existing,
@@ -473,7 +509,7 @@ fn install_custom_runtime_configs(config: &Config, distribution: Option<&str>) -
         // If it was removed from values in a later upgrade/migration, remove stale file.
         let drop_in_dest = format!("{}/50-overrides.toml", config_d_dir);
         reconcile_optional_drop_in(
-            runtime.drop_in_file.as_deref(),
+            drop_in_source.as_deref(),
             &drop_in_dest,
             &format!("custom runtime drop-in for {}", runtime.handler),
         )?;
@@ -1831,11 +1867,15 @@ fn devkit_verity_params(dest_dir: &str) -> Option<String> {
     }
 }
 
-/// A `guest_extension_images` entry read from a runtime's base config.
+/// A `guest_extension_images` entry read from a runtime's base config or
+/// drop-in.
 struct GuestExtension {
     name: String,
     path: String,
     verity_params: Option<String>,
+    /// Whether the path comes from the shipped base config, and so follows
+    /// the installation prefix. Paths a user drop-in sets are kept as is.
+    relocate: bool,
 }
 
 /// Read the base config's existing `guest_extension_images`, in order, so the
@@ -1846,39 +1886,70 @@ fn read_guest_extension_images(
     config_file: &Path,
     hypervisor_name: &str,
 ) -> Result<Vec<GuestExtension>> {
+    Ok(guest_extension_images_in(config_file, hypervisor_name)?.unwrap_or_default())
+}
+
+/// Like [`read_guest_extension_images`], but `None` when the file does not set
+/// `guest_extension_images` at all, as opposed to setting it to an empty array.
+fn guest_extension_images_in(
+    config_file: &Path,
+    hypervisor_name: &str,
+) -> Result<Option<Vec<GuestExtension>>> {
     let content = fs::read_to_string(config_file)
         .with_context(|| format!("Failed to read config for devkit extension: {config_file:?}"))?;
     let doc = content
         .parse::<DocumentMut>()
         .with_context(|| format!("Failed to parse config as TOML: {config_file:?}"))?;
 
-    let images = doc
+    let Some(images) = doc
         .get("hypervisor")
         .and_then(|h| h.get(hypervisor_name))
         .and_then(|hv| hv.get("guest_extension_images"))
-        .and_then(|i| i.as_array_of_tables());
+    else {
+        return Ok(None);
+    };
+
+    // Either [[...]] tables or an inline array of tables.
+    let entries: Vec<&dyn TableLike> = if let Some(tables) = images.as_array_of_tables() {
+        tables.iter().map(|t| t as &dyn TableLike).collect()
+    } else if let Some(array) = images.as_array() {
+        array
+            .iter()
+            .filter_map(|v| v.as_inline_table())
+            .map(|t| t as &dyn TableLike)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut out = Vec::new();
-    if let Some(images) = images {
-        for t in images.iter() {
-            let name = t.get("name").and_then(|i| i.as_str());
-            let path = t.get("path").and_then(|i| i.as_str());
-            if let (Some(name), Some(path)) = (name, path) {
-                if name == "devkit" {
-                    continue;
-                }
-                out.push(GuestExtension {
-                    name: name.to_string(),
-                    path: path.to_string(),
-                    verity_params: t
-                        .get("verity_params")
-                        .and_then(|i| i.as_str())
-                        .map(str::to_string),
-                });
-            }
+    for t in entries {
+        let Some(name) = t.get("name").and_then(|i| i.as_str()) else {
+            continue;
+        };
+        // The runtimes take a missing path as empty: the extension is still
+        // named on the kernel command line, just with no disk attached.
+        let path = match t.get("path") {
+            None => "",
+            Some(path) => match path.as_str() {
+                Some(path) => path,
+                None => continue,
+            },
+        };
+        if name == "devkit" {
+            continue;
         }
+        out.push(GuestExtension {
+            name: name.to_string(),
+            path: path.to_string(),
+            verity_params: t
+                .get("verity_params")
+                .and_then(|i| i.as_str())
+                .map(str::to_string),
+            relocate: true,
+        });
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn push_guest_extension(
@@ -1889,14 +1960,16 @@ fn push_guest_extension(
 ) {
     let mut entry = Table::new();
     entry["name"] = value(name);
-    entry["path"] = value(path);
+    if !path.is_empty() {
+        entry["path"] = value(path);
+    }
     if let Some(vp) = verity_params {
         entry["verity_params"] = value(vp);
     }
     images.push(entry);
 }
 
-/// Generate the devkit drop-in (25-devkit.toml): enable the agent debug console
+/// Generate the devkit drop-in (60-devkit.toml): enable the agent debug console
 /// plus the full guest_extension_images array (base extensions in order, devkit
 /// last). The agent picks the devkit shell up on its own once the extension is
 /// mounted. The base config is left untouched so the shipped configuration.toml
@@ -1925,7 +1998,11 @@ fn generate_devkit_drop_in(
     let mut images = ArrayOfTables::new();
     for ext in existing {
         // This drop-in sorts last, so a path left at /opt/kata wins.
-        let path = reprefix_installed_path(&ext.path, dest_dir).unwrap_or_else(|| ext.path.clone());
+        let path = ext
+            .relocate
+            .then(|| reprefix_installed_path(&ext.path, dest_dir))
+            .flatten()
+            .unwrap_or_else(|| ext.path.clone());
         push_guest_extension(&mut images, &ext.name, &path, ext.verity_params.as_deref());
     }
     push_guest_extension(&mut images, "devkit", image_path, verity_params);
@@ -2279,6 +2356,7 @@ pub(crate) mod tests {
             name: "coco".to_string(),
             path: "/opt/kata/share/kata-containers/coco.img".to_string(),
             verity_params: Some("root_hash=abc".to_string()),
+            relocate: true,
         }];
         let content = generate_devkit_drop_in(
             "qemu",
@@ -2327,6 +2405,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_devkit_extensions_follow_a_user_drop_in_that_sets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let drop_in = dir.path().join("dropin.toml");
+        fs::write(
+            &drop_in,
+            "[[hypervisor.qemu.guest_extension_images]]\n\
+             name = \"mine\"\npath = \"/opt/kata/share/kata-containers/mine.img\"\n",
+        )
+        .unwrap();
+        let existing = guest_extension_images_in(&drop_in, "qemu")
+            .unwrap()
+            .unwrap();
+        // The devkit drop-in loads after the user drop-in, and keeps the user's
+        // extensions ahead of devkit.
+        assert!(DEVKIT_DROP_IN > "50-overrides.toml");
+        let content = generate_devkit_drop_in(
+            "qemu",
+            &existing,
+            DEVKIT_IMG,
+            None,
+            DEFAULT_KATA_INSTALL_DIR,
+        );
+        assert_eq!(
+            drop_in_extension_names(&content, "qemu"),
+            vec!["mine", "devkit"]
+        );
+
+        // The inline form is read too, and user paths are kept even under an
+        // installation prefix.
+        fs::write(
+            &drop_in,
+            "[hypervisor.qemu]\nguest_extension_images = \
+             [{ name = \"mine\", path = \"/opt/kata/share/kata-containers/mine.img\" }]\n",
+        )
+        .unwrap();
+        let mut existing = guest_extension_images_in(&drop_in, "qemu")
+            .unwrap()
+            .unwrap();
+        assert_eq!(existing.len(), 1);
+        existing[0].relocate = false;
+        let content = generate_devkit_drop_in("qemu", &existing, DEVKIT_IMG, None, "/opt/kata-dev");
+        assert!(content.contains("path = \"/opt/kata/share/kata-containers/mine.img\""));
+
+        // An entry may omit its path, and keeps omitting it.
+        fs::write(
+            &drop_in,
+            "[hypervisor.qemu]\nguest_extension_images = [{ name = \"mine\" }]\n",
+        )
+        .unwrap();
+        let existing = guest_extension_images_in(&drop_in, "qemu")
+            .unwrap()
+            .unwrap();
+        let content = generate_devkit_drop_in("qemu", &existing, DEVKIT_IMG, None, "/opt/kata-dev");
+        assert_eq!(
+            drop_in_extension_names(&content, "qemu"),
+            vec!["mine", "devkit"]
+        );
+        assert_eq!(content.matches("path = ").count(), 1);
+
+        // A drop-in that leaves the array alone defers to the base config, and one
+        // that empties it is honored.
+        fs::write(&drop_in, "[hypervisor.qemu]\ndefault_memory = 4096\n").unwrap();
+        assert!(guest_extension_images_in(&drop_in, "qemu")
+            .unwrap()
+            .is_none());
+        fs::write(&drop_in, "[hypervisor.qemu]\nguest_extension_images = []\n").unwrap();
+        assert!(guest_extension_images_in(&drop_in, "qemu")
+            .unwrap()
+            .is_some_and(|images| images.is_empty()));
+    }
+
+    #[test]
     fn test_read_guest_extension_images_none_when_absent() {
         // A base config with no extension array yields an empty list.
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2343,7 +2493,7 @@ pub(crate) mod tests {
         for handler in handlers {
             let d = custom_runtimes_dir.join(handler).join("config.d");
             fs::create_dir_all(&d).unwrap();
-            fs::write(d.join("25-devkit.toml"), "[agent.kata]\n").unwrap();
+            fs::write(d.join(DEVKIT_DROP_IN), "[agent.kata]\n").unwrap();
         }
         fs::create_dir_all(share_dir).unwrap();
         fs::write(
@@ -3068,6 +3218,36 @@ image = "/opt/kata/share/kata-containers/kata-containers-mariner.img"
         reconcile_stale_drop_in(config_d_dir.to_str().unwrap(), filename).unwrap();
 
         assert!(!drop_in.exists());
+    }
+
+    #[rstest]
+    #[case::user_runtime(false, None, None)]
+    #[case::user_runtime_with_drop_in(
+        false,
+        Some("/custom-configs/dropin-kata-mine.toml"),
+        Some("/custom-configs/dropin-kata-mine.toml")
+    )]
+    #[case::variant_takes_shim_drop_in(
+        true,
+        None,
+        Some("/custom-configs/dropin-qemu-nvidia-gpu.toml")
+    )]
+    fn test_custom_runtime_drop_in_source(
+        #[case] debug_variant: bool,
+        #[case] drop_in_file: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let runtime = CustomRuntime {
+            handler: "kata-qemu-nvidia-gpu-debug".to_string(),
+            base_config: "qemu-nvidia-gpu".to_string(),
+            drop_in_file: drop_in_file.map(str::to_string),
+            containerd_snapshotter: None,
+            crio_pull_type: None,
+            debug_variant,
+            devkit: false,
+        };
+
+        assert_eq!(custom_runtime_drop_in_source(&runtime).as_deref(), expected);
     }
 
     #[test]

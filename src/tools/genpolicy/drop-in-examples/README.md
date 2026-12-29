@@ -26,8 +26,34 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 | `20-oci-1.2.0-drop-in.json` | OCI bundle version 1.2.0 |
 | `20-oci-1.2.1-drop-in.json` | OCI bundle version 1.2.1 (e.g. k3s, rke2, NVIDIA GPU) |
 | `20-oci-1.3.0-drop-in.json` | OCI bundle version 1.3.0 (e.g. containerd 2.2.x, CBL-Mariner) |
+| `30-allow-unsafe-variables-drop-in.json` | Pods reading `spec.nodeName`, `metadata.uid`, `resourceFieldRef` or unresolved annotations |
 | `30-sandbox-api-drop-in.json` | Pods created through the Sandbox API (containerd `shim` sandboxer) |
 
 `cluster_config.runtime_api` states which API creates the pods, and a policy only admits pods created through that one. It is `task` in `genpolicy-settings.json`, for containerd's default `podsandbox` sandboxer and for CRI-O: the policy allows the host-shared sources for `/etc/hostname` and `/etc/resolv.conf`, and has an entry for the pause container. With `sandbox`, for handlers that use containerd's `shim` sandboxer, it allows the guest-local sources instead and has no pause container entry. There is no setting that admits both, so pods of a handler whose sandboxer does not match the policy are rejected.
 
 Request/exec overrides (e.g. allowing `kubectl exec` or specific ttRPC requests) are not shipped as drop-in examples; build your own drop-in or merge the needed `request_defaults` into a local file in `genpolicy-settings.d/`.
+
+## Unsafe variables
+
+By default, genpolicy refuses to generate a policy for a pod that sets an env
+variable from one of the fields below, or passes such a variable on the command
+line (e.g. `args: ["--node=$(NODE_NAME)"]`). This protects the confidentiality
+and integrity of the workload:
+
+| Setting | Field |
+|---------|-------|
+| `node-name` | `fieldRef: spec.nodeName` |
+| `pod-uid` | `fieldRef: metadata.uid` |
+| `resource-field` | `resourceFieldRef` (e.g. `limits.cpu`) |
+| `missing-annotation` | `fieldRef` to an annotation missing from the input YAML |
+
+To generate a policy for such a pod anyway, enable the matching settings in
+`allow_unsafe_variables`, for example with
+`30-allow-unsafe-variables-drop-in.json`. Prefer enabling only the entries your
+workloads need, rather than copying the whole drop-in.
+
+**Warning** Enabling a setting has a cost. genpolicy cannot know these values
+in advance, so it writes a placeholder instead, and the policy accepts **any
+value the host supplies** for that variable. Worse, it also accepts **any
+command-line argument** the value is substituted into, so the host can replace
+an argument such as `--node=$(NODE_NAME)` entirely.

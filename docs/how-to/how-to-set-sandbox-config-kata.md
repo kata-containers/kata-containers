@@ -134,6 +134,18 @@ Warning: do not enable `virtio_fs_extra_args` in `enable_annotations` unless you
 | `io.katacontainers.config.hypervisor.block_device_num_queues` | `usize` | The number of queues to use for block devices (runtime-rs only) |
 | `io.katacontainers.config.hypervisor.block_device_queue_size` | uint32 | The size of the of the queue to use for block devices (runtime-rs only) |
 
+!!! note "Dragonball template networking (runtime-rs)"
+    To include `eth0` in a VM template, set `preplug_network = true` and
+    `disable_vhost_net = true` under `[hypervisor.dragonball]` in
+    `configuration.toml` and recreate the template. This setting has no pod annotation.
+
+    Configure `eth0` before restoring the VM. Leave `preplug_network` disabled
+    if an OCI hook creates the TAP or changes addresses, routes or MTU later.
+
+    Reserve a TAP for each sandbox and close all TAP queue file descriptors
+    before handing it to Dragonball. Until the sandbox is destroyed, do not
+    share the TAP or replace it with another device of the same name.
+
 #### Guest CPU model
 
 By default the guest CPU is `-cpu host`. Set `cpu_model` in the `[hypervisor.qemu]` section of the runtime-rs configuration, or with the `io.katacontainers.config.hypervisor.cpu_model` annotation, to use a named model instead. For example, `cpu_model = "EPYC-Milan-v2"` gives the guests of a mixed-generation fleet the same CPU model, regardless of the host they are scheduled on. The model is not validated: QEMU fails at launch if the host cannot provide it. Only the runtime-rs QEMU hypervisor uses the setting, the Go runtime and the other hypervisors ignore it.

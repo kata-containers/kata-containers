@@ -5,7 +5,7 @@
       "request": {
         "OCI": {
           "Annotations": {
-            "io.katacontainers.pkg.oci.bundle_path": "/run/containerd/io.containerd.runtime.v2.task/k8s.io/gid",
+            "io.katacontainers.pkg.oci.bundle_path": "/run/containerd/io.containerd.runtime.v2.task/k8s.io/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "io.katacontainers.pkg.oci.container_type": "pod_container",
             "io.kubernetes.cri.container-name": "gid",
             "io.kubernetes.cri.container-type": "container",
@@ -164,7 +164,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/gid-4a4c20d48254d738-hosts",
+              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-4a4c20d48254d738-hosts",
               "type_": "bind"
             },
             {
@@ -174,7 +174,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/gid-72cfcc0e64a0d1af-termination-log",
+              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-72cfcc0e64a0d1af-termination-log",
               "type_": "bind"
             },
             {
@@ -184,7 +184,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/gid-89f0faae823d569c-hostname",
+              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-89f0faae823d569c-hostname",
               "type_": "bind"
             },
             {
@@ -194,7 +194,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/gid-8c0d97703dbbb30e-resolv.conf",
+              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-8c0d97703dbbb30e-resolv.conf",
               "type_": "bind"
             },
             {
@@ -212,7 +212,7 @@
                 "rprivate",
                 "ro"
               ],
-              "source": "/run/kata-containers/shared/containers/gid-be44d3a46e427870-serviceaccount",
+              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-be44d3a46e427870-serviceaccount",
               "type_": "bind"
             }
           ],
@@ -302,16 +302,16 @@
             }
           },
           "Root": {
-            "Path": "/run/kata-containers/gid/rootfs",
+            "Path": "/run/kata-containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
             "Readonly": false
           },
           "Solaris": null,
           "Version": "1.1.0",
           "Windows": null
         },
-        "container_id": "gid",
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "devices": [],
-        "exec_id": "gid",
+        "exec_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "sandbox_pidns": false,
         "shared_mounts": [],
         "stderr_port": 0,
@@ -323,7 +323,7 @@
             "driver_options": [],
             "fs_group": null,
             "fstype": "overlay",
-            "mount_point": "/run/kata-containers/gid/rootfs",
+            "mount_point": "/run/kata-containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/rootfs",
             "options": [],
             "source": "ghcr.io/burgerdev/weird-images/gid@sha256:bdbb485bb9e3baf381a2957b9369b6051c6113097a5f8dcee27faff17624a2c0"
           }

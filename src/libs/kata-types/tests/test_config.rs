@@ -21,11 +21,43 @@ mod tests {
         KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_EXTRA_ARGS, KATA_ANNO_CFG_HYPERVISOR_VIRTIO_MEM,
         KATA_ANNO_CFG_KERNEL_MODULES, KATA_ANNO_CFG_RUNTIME_NAME,
     };
+    use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
     use kata_types::config::KataConfig;
-    use kata_types::config::{QemuConfig, TomlConfig};
+    use kata_types::config::{CloudHypervisorConfig, DragonballConfig, QemuConfig, TomlConfig};
     use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn test_preplug_network_config() {
+        DragonballConfig::new().register();
+        QemuConfig::new().register();
+
+        let load = |hypervisor: &str, options: &str| {
+            TomlConfig::load(&format!(
+                "[hypervisor.{hypervisor}]\n\
+                 default_maxvcpus = 2\n\
+                 kernel = '/bin/true'\n\
+                 image = '/bin/true'\n\
+                 {options}"
+            ))
+            .unwrap()
+        };
+
+        let config = load("dragonball", "");
+        let net = &config.hypervisor["dragonball"].network_info;
+        assert!(!net.preplug_network);
+
+        let preplug = "preplug_network = true\ndisable_vhost_net = true";
+        load("dragonball", preplug).validate().unwrap();
+        for invalid in [
+            load("dragonball", "preplug_network = true"),
+            load("qemu", &format!("path = '/bin/true'\n{preplug}")),
+        ] {
+            let err = invalid.validate().unwrap_err();
+            assert!(err.to_string().contains("preplug_network"), "{}", err);
+        }
+    }
 
     #[test]
     fn test_factory_template_pool_config() {
@@ -613,5 +645,22 @@ mod tests {
         assert!(anno.update_config_by_annotation(&mut config).is_ok());
         let hv = config.hypervisor.get("qemu").unwrap();
         assert_eq!(hv.cpu_info.cpu_model, "EPYC-Genoa");
+    }
+
+    #[test]
+    fn test_clh_enable_network_offloads() {
+        let ch = CloudHypervisorConfig::new();
+        ch.register();
+
+        let content = include_str!("texture/configuration-clh-network-offloads.toml");
+        let config = TomlConfig::load(content).unwrap();
+        let hv = config.hypervisor.get(HYPERVISOR_NAME_CH).unwrap();
+        assert!(hv.network_info.enable_network_offloads);
+
+        // Not set: the offloads stay off, as Cloud Hypervisor defaults them.
+        let content = content.replace("enable_network_offloads = true\n", "");
+        let config = TomlConfig::load(&content).unwrap();
+        let hv = config.hypervisor.get(HYPERVISOR_NAME_CH).unwrap();
+        assert!(!hv.network_info.enable_network_offloads);
     }
 }

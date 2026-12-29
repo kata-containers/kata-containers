@@ -36,6 +36,12 @@ pub struct Settings {
     /// is "sandbox".
     #[serde(default)]
     pub sandbox_api_mount_sources: BTreeMap<String, String>,
+
+    /// Opt-in for values genpolicy cannot resolve at generation time. The
+    /// policy accepts any value for them at runtime, so they are refused
+    /// unless the user enables them here. Not part of the generated policy.
+    #[serde(default)]
+    pub allow_unsafe_variables: BTreeMap<String, bool>,
 }
 
 /// Volume settings loaded from genpolicy-settings.json.
@@ -146,8 +152,13 @@ impl Settings {
             }
         }
 
-        let settings: Self = serde_json::from_value(base)
+        let mut settings: Self = serde_json::from_value(base)
             .unwrap_or_else(|e| panic!("Merged settings are invalid: {}", e));
+        settings
+            .devices
+            .vfio
+            .nvidia
+            .fold_legacy_pgpu_resource_keys();
         debug!("settings = {:?}", settings);
         Self::validate_settings(&settings);
         settings
@@ -220,9 +231,75 @@ mod tests {
     }
 
     #[test]
+    fn legacy_pgpu_resource_keys_count_as_one_gpu() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "add", "path": "/devices/vfio/nvidia/gpu_resource_counts/vendor.com~1gpu-pair", "value": 2},
+            {"op": "add", "path": "/devices/vfio/nvidia/pgpu_resource_keys/-", "value": "vendor.com/gpu"},
+            {"op": "add", "path": "/devices/vfio/nvidia/pgpu_resource_keys/-", "value": "vendor.com/gpu"},
+            {"op": "add", "path": "/devices/vfio/nvidia/pgpu_resource_keys/-", "value": "vendor.com/gpu-pair"}
+        ]));
+        let nvidia = &settings.devices.vfio.nvidia;
+        assert!(nvidia.pgpu_resource_keys.is_empty());
+        assert_eq!(nvidia.gpu_resource_counts.get("vendor.com/gpu"), Some(&1));
+        assert_eq!(
+            nvidia.gpu_resource_counts.get("vendor.com/gpu-pair"),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn drop_in_removes_a_gpu_resource() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "remove", "path": "/devices/vfio/nvidia/gpu_resource_counts/nvidia.com~1pgpu"}
+        ]));
+        let counts = &settings.devices.vfio.nvidia.gpu_resource_counts;
+        assert!(!counts.contains_key("nvidia.com/pgpu"));
+        assert_eq!(counts.get("nvidia.com/gpu"), Some(&1));
+    }
+
+    #[test]
+    fn settings_without_gpu_resource_counts_keep_working() {
+        let settings = load_patched(serde_json::json!([
+            {"op": "remove", "path": "/devices/vfio/nvidia/gpu_resource_counts"},
+            {"op": "replace", "path": "/devices/vfio/nvidia/pgpu_resource_keys", "value": ["nvidia.com/gpu", "nvidia.com/pgpu"]}
+        ]));
+        assert_eq!(
+            settings.devices.vfio.nvidia.gpu_resource_counts,
+            BTreeMap::from([
+                ("nvidia.com/gpu".to_string(), 1),
+                ("nvidia.com/pgpu".to_string(), 1),
+            ])
+        );
+    }
+
+    #[test]
     fn task_api_does_not_need_sandbox_sources() {
         load_patched(serde_json::json!([
             {"op": "remove", "path": "/sandbox_api_mount_sources"}
         ]));
+    }
+
+    fn shipped_settings() -> Settings {
+        Settings::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/genpolicy-settings.json"
+        ))
+    }
+
+    #[test]
+    fn unsafe_variables_are_disabled_by_default() {
+        let settings = shipped_settings();
+        for name in [
+            "node-name",
+            "pod-uid",
+            "resource-field",
+            "missing-annotation",
+        ] {
+            assert_eq!(
+                settings.allow_unsafe_variables.get(name),
+                Some(&false),
+                "{name} must ship disabled"
+            );
+        }
     }
 }
