@@ -3,17 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-//! dm-verity root hash computation.
+//! Computes the dm-verity root hash of an EROFS layer image.
 //!
-//! genpolicy needs to predict the dm-verity root hash that the host's EROFS
-//! snapshotter will produce for an image layer, so that the generated policy can
-//! bind each layer to its content rather than merely requiring that *some*
-//! verity device be present.
-//!
-//! The hash tree is built by `veritysetup format` from cryptsetup, the reference
-//! dm-verity implementation, with the parameters containerd's differ uses (hash
-//! type 1, sha256, containerd's salt). Only the root hash is kept; the tree itself
-//! is written to a temporary file and discarded.
+//! The policy lists the root hash of every image layer, so the guest only accepts the layers
+//! the policy was generated for. The hash comes from `veritysetup format`, run with
+//! containerd's block size, salt and hash algorithm.
 
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
@@ -22,19 +16,17 @@ use std::process::Command;
 /// Size of a sha256 digest, in bytes.
 const DIGEST_SIZE: usize = 32;
 
-/// dm-verity block size used by containerd's EROFS differ in its default
-/// (`--tar=f`) mode, which is the mode kata-deploy configures.
+/// The dm-verity block size containerd uses, except in tar-index mode.
 pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 
-/// The all-zero salt containerd's differ formats layers with. Mirrors
-/// `CONTAINERD_DEFAULT_DMVERITY_SALT` in `kata-types::gpt_disk`, expressed here
-/// as raw bytes because that constant is a hex string.
+/// containerd's dm-verity salt. `CONTAINERD_DEFAULT_DMVERITY_SALT` in `kata-types` is the same
+/// value as a hex string.
 pub const CONTAINERD_DEFAULT_SALT: [u8; 32] = [0u8; 32];
 
-/// containerd's differ writes a dm-verity superblock at the hash offset, ahead of the hash tree.
+/// containerd writes a dm-verity superblock before the hash tree.
 pub const CONTAINERD_NO_SUPERBLOCK: bool = false;
 
-/// `CONTAINERD_DEFAULT_SALT` as the hex string the agent's dm-verity options carry.
+/// `CONTAINERD_DEFAULT_SALT` as a hex string.
 pub fn containerd_default_salt_hex() -> String {
     hex(&CONTAINERD_DEFAULT_SALT)
 }
@@ -56,8 +48,8 @@ pub fn check_installed() -> Result<()> {
 
 /// Compute the dm-verity root hash of `path`, as lowercase hex.
 ///
-/// `path` must be a whole number of data blocks: `veritysetup` ignores a trailing
-/// partial block, which would leave those bytes unverified.
+/// Rejects a file that is not a whole number of blocks, because `veritysetup` ignores a partial
+/// last block.
 pub fn root_hash(
     path: &Path,
     data_block_size: usize,
@@ -127,7 +119,6 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// The tests that run `veritysetup` are skipped where cryptsetup is not installed.
     fn veritysetup_missing() -> bool {
         let missing = check_installed().is_err();
         if missing {
@@ -136,9 +127,7 @@ mod tests {
         missing
     }
 
-    /// Writes a deterministic 3000-block file: block `i` is the little-endian
-    /// u32 `i` repeated to fill 4096 bytes. The golden hashes below were taken
-    /// from `veritysetup format` over this exact content.
+    /// A 3000-block file where block `i` is the little-endian u32 `i`, repeated.
     fn deterministic_image(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("det.img");
         let mut f = std::fs::File::create(&path).unwrap();
@@ -151,8 +140,7 @@ mod tests {
         path
     }
 
-    /// Golden vector for the layout containerd uses in its default tar mode.
-    /// Produced by:
+    /// Expected value from:
     ///   veritysetup format det.img det.hash --data-block-size=4096 \
     ///       --hash-block-size=4096 --salt=00..00 --no-superblock
     #[test]
@@ -168,9 +156,7 @@ mod tests {
         );
     }
 
-    /// Same content under the 512-byte layout containerd forces in tar-index
-    /// mode. We do not use that mode today, but the geometry must stay
-    /// correct so that enabling it later is a configuration change only.
+    /// The block size of containerd's tar-index mode, which kata-deploy does not enable.
     #[test]
     fn root_hash_matches_veritysetup_at_512() {
         if veritysetup_missing() {
@@ -184,10 +170,6 @@ mod tests {
         );
     }
 
-    /// The salt is prefixed to every hashed block, so a different salt must
-    /// yield a different root hash. Without this, a policy generated against
-    /// containerd's default salt would silently match a device formatted with
-    /// any other salt.
     #[test]
     fn salt_changes_the_root_hash() {
         if veritysetup_missing() {
@@ -200,8 +182,6 @@ mod tests {
         assert_ne!(zero, other);
     }
 
-    /// `veritysetup` ignores a trailing partial block, so such a file must be rejected
-    /// rather than hashed with its last bytes left unverified.
     #[test]
     fn unaligned_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -210,8 +190,6 @@ mod tests {
         assert!(root_hash(&img, 4096, 4096, &CONTAINERD_DEFAULT_SALT).is_err());
     }
 
-    /// An empty file has no data blocks and therefore no root hash; returning
-    /// some default would let a zero-length layer masquerade as verified.
     #[test]
     fn empty_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -220,9 +198,8 @@ mod tests {
         assert!(root_hash(&empty, 4096, 4096, &CONTAINERD_DEFAULT_SALT).is_err());
     }
 
-    /// Expected value from `veritysetup format` (zero salt, 4096-byte blocks). A single
-    /// block has no hash levels, so its root hash is the salted hash of the block itself;
-    /// EROFS images of empty or tiny layers are exactly one block.
+    /// The image of a tiny layer is a single block, which has no hash tree. Expected value from
+    /// `veritysetup format`.
     #[test]
     fn single_block_root_hash_matches_veritysetup() {
         if veritysetup_missing() {
@@ -239,8 +216,6 @@ mod tests {
         );
     }
 
-    /// Guard the geometry validation: a zero data block size would divide by
-    /// zero and a hash block smaller than a digest could never hold one.
     #[test]
     fn invalid_geometry_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
