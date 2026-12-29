@@ -231,3 +231,111 @@ fn a_trailing_newline_after_a_number_adds_it_once() {
     assert!(policy(b"42\n").is_none());
     assert!(policy(b"42\n\n").is_none());
 }
+
+#[test]
+fn exhaustive_every_three_byte_frame_follows_the_rule() {
+    // The whole space of frames at the parser's own length: every version
+    // byte and every method number. Each reply must be the one the frame
+    // rule gives, and no input may abort. The replies the rule allows
+    // under this policy are exactly two of the 16,777,216 frames —
+    // [VERSION, 0, 0] and [VERSION, 0, 41] — and the per-frame checks
+    // pin each one.
+    let listed = [0, 41];
+    for version in 0..256u32 {
+        for high in 0..256u32 {
+            for low in 0..256u32 {
+                let frame = [version as u8, high as u8, low as u8];
+                let method = high * 256 + low;
+                let expected: u8 = if version == u32::from(VERSION) && (method == 0 || method == 41) {
+                    1
+                } else {
+                    0
+                };
+                assert!(answer(&listed, &frame) == expected);
+                assert!(answer(&[], &frame) == 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn exhaustive_every_shorter_frame_is_denied() {
+    // Every frame of one or two bytes, and the empty frame: all denied,
+    // none aborts.
+    let listed = [0, 41];
+    assert!(answer(&listed, &[]) == 0);
+    for first in 0..256u32 {
+        assert!(answer(&listed, &[first as u8]) == 0);
+        for second in 0..256u32 {
+            assert!(answer(&listed, &[first as u8, second as u8]) == 0);
+        }
+    }
+}
+
+#[test]
+fn property_random_frames_and_policies_are_total() {
+    // A fixed stream (splitmix64 on a counter), so the same inputs are
+    // tried on every run and any failure replays from the same seed.
+    let mut state = 0x243F6A8885A308D3u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    };
+    let alphabet: &[u8] = b"0123456789\n#ab -\r";
+    for _round in 0..50_000u32 {
+        if next() % 4 == 0 {
+            // A well-formed candidate: three bytes, the VERSION byte, and
+            // a method biased toward the listed ones (or a real method,
+            // or any number), so the allow path is exercised on a large
+            // share of rounds — random bytes alone would almost never
+            // produce one. The reply must be the rule's, exactly.
+            let pick = next() % 4;
+            let method: u16 = if pick == 0 {
+                0
+            } else if pick == 1 {
+                41
+            } else if pick == 2 {
+                (next() % 42) as u16
+            } else {
+                (next() % 65536) as u16
+            };
+            let frame = [VERSION, (method >> 8) as u8, (method % 256) as u8];
+            let expected: u8 = if method == 0 || method == 41 { 1 } else { 0 };
+            assert!(answer(&[0, 41], &frame) == expected);
+            assert!(answer(&[], &frame) == 0);
+        } else {
+            // A frame of a random length, most of them not three bytes.
+            let length = (next() % 81) as usize;
+            let mut frame = Vec::new();
+            for _ in 0..length {
+                frame.push((next() % 256) as u8);
+            }
+            // The reply is one byte, and it is 1 only for a well-formed
+            // frame naming a method the policy lists.
+            let reply = answer(&[0, 41], &frame);
+            assert!(reply == 0 || reply == 1);
+            if reply == 1 {
+                assert!(frame.len() == 3 && frame[0] == VERSION);
+                let method = (frame[1] as u16) * 256 + (frame[2] as u16);
+                assert!(method == 0 || method == 41);
+            }
+            // A policy text over the bytes the file format uses, plus
+            // noise. Whatever it reads as is a policy now, and is asked
+            // about the same frame. (That every method it names is a
+            // real one is policy()'s own proved contract, so it is not
+            // asserted again.)
+            let text_length = (next() % 65) as usize;
+            let mut text = Vec::new();
+            for _ in 0..text_length {
+                text.push(alphabet[(next() % (alphabet.len() as u64)) as usize]);
+            }
+            if let Some(methods) = policy(&text) {
+                let reply = answer(&methods, &frame);
+                assert!(reply == 0 || reply == 1);
+            }
+        }
+    }
+}
