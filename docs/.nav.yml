@@ -20,6 +20,7 @@ nav:
       - NVIDIA HGX Fabric Partitions: use-cases/NVIDIA-HGX-fabric-partitions-and-Kata.md
       - Intel QAT: use-cases/using-Intel-QAT-and-kata.md
     - How To:
+      - Report a Production Failure: how-to/report-a-production-failure.md
       - NUMA Support: how-to/how-to-use-numa-with-kata.md
       - Local Builds & Deployment: how-to/how-to-build-and-deploy-local-artifacts.md
       - virtio-fs with Kata: how-to/how-to-use-virtio-fs-with-kata.md
