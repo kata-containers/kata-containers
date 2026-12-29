@@ -222,6 +222,13 @@ runtimes_now="$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)"
 grep -q "\"${BASELINE_RUNTIME}\":" <<<"${runtimes_now}" \
   || { echo "runtime '${BASELINE_RUNTIME}' is not registered; run the D-C switch first" >&2; exit 2; }
 
+# Whatever happens from here (failure, interrupt, outer timeout), the
+# fixed-name baseline container does not outlive the suite.
+cleanup_container() {
+  run_step "${STEP_TIMEOUT_S}" docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+}
+trap cleanup_container EXIT
+
 p=1
 while [[ "${p}" -le "${PASSES}" ]]; do
   guest_pass "${p}"
