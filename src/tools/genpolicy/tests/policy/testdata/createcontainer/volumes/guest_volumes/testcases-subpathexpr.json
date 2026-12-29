@@ -1,0 +1,12 @@
+{
+  "_copyright": "Copyright (c) 2026 Microsoft Corporation; Copyright (c) 2026 NVIDIA Corporation",
+  "_license": "SPDX-License-Identifier: Apache-2.0",
+  "bases": {},
+  "cases": [
+    {
+      "description": "admit a copied ConfigMap key and verified whole volumes in the same pod",
+      "allowed": true,
+      "base": "create-container"
+    }
+  ]
+}

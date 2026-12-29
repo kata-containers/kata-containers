@@ -173,6 +173,7 @@ configuration-file option** in the Go runtime.
 | `shared_mounts` | Declarations of mounts shared between containers in a sandbox. |
 | `use_passfd_io` | Use file-descriptor passthrough for container process I/O. |
 | `enable_guest_file_mounts` | Opt in to [guest-created file mounts](how-to/how-to-set-sandbox-config-kata.md#guest-created-file-mounts) for runtimes without a shared filesystem. Defaults to `false`. |
+| `enable_watchable_volume_images` | Opt in to [EROFS watchable volumes](how-to/how-to-set-sandbox-config-kata.md#watchable-volume-images) for runtimes without a shared filesystem. Defaults to `false`. |
 | `passfd_listener_port` | Port used by the fd-passthrough I/O feature. |
 
 !!! note "Component selection is `runtime-rs` only"

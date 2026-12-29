@@ -80,10 +80,13 @@ use crate::device::{
 };
 use crate::features::get_build_features;
 use crate::guest_files::{setup_guest_file_mounts, setup_guest_hostname, setup_guest_hosts};
+use crate::guest_volumes::{is_guest_volume, setup_guest_volumes};
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
-use crate::network::{copy_sandbox_files, remove_sandbox_files, setup_guest_dns};
+use crate::network::{
+    copy_sandbox_files, remove_sandbox_files, setup_guest_dns, KATA_GUEST_SANDBOX_DIR,
+};
 use crate::passfd_io;
 use crate::pci;
 use crate::random;
@@ -121,6 +124,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use kata_types::k8s;
+use safe_path::scoped_join;
 
 pub const CONTAINER_BASE: &str = "/run/kata-containers";
 const MODPROBE_PATH: &str = "/sbin/modprobe";
@@ -277,6 +281,26 @@ impl AgentService {
 
         kata_sys_util::validate::verify_id(&cid)?;
 
+        // Keep creation reserved even while the sandbox lock is released for
+        // CDH. The weak entry expires if the request is cancelled.
+        let creating = Arc::new(());
+        {
+            let mut sandbox = self.sandbox.lock().await;
+            sandbox
+                .creating_containers
+                .retain(|_, creating| creating.strong_count() != 0);
+            if sandbox.containers.contains_key(&cid)
+                || sandbox.creating_containers.contains_key(&cid)
+            {
+                return Err(anyhow!(
+                    "container {cid} already exists or is being created"
+                ));
+            }
+            sandbox
+                .creating_containers
+                .insert(cid.clone(), Arc::downgrade(&creating));
+        }
+
         let use_sandbox_pidns = req.sandbox_pidns();
 
         let mut oci = match req.OCI.into_option() {
@@ -340,22 +364,40 @@ impl AgentService {
         // After all those storages have been processed, no matter the order
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
+        let mut storages = req.storages.clone();
+        setup_guest_volumes(&mut storages, &mut oci)?;
+
         let m = add_storages(
             sl(),
-            req.storages.clone(),
+            storages,
             &self.sandbox,
             Some(req.container_id),
             is_pod_sandbox,
         )
         .await?;
 
-        // Handle sealed secrets after storage is mounted
-        cdh_handler_sealed_secrets(&mut oci)
-            .await
-            .map_err(|e| anyhow!("failed to handle sealed secrets: {}", e))?;
+        // On failure this guard drops before `creating`, so the reservation
+        // prevents another create from reusing the ID during cleanup.
+        let unsealed_guard = scopeguard::guard(cid.clone(), |cid| remove_unsealed_dirs(&cid));
 
+        self.sandbox
+            .lock()
+            .await
+            .container_mounts
+            .insert(cid.clone(), m);
+
+        // Handle sealed secrets after storage is mounted.
+        let unsealed = cdh_handler_sealed_secrets(&cid, &mut oci).await;
         let mut s = self.sandbox.lock().await;
-        s.container_mounts.insert(cid.clone(), m);
+        if let Err(err) = unsealed {
+            if let Err(cleanup_err) = remove_container_resources(&mut s, &cid).await {
+                error!(
+                    sl(),
+                    "failed to clean up storage after unsealing error: {cleanup_err:#}"
+                );
+            }
+            return Err(err).context("failed to handle sealed secrets");
+        }
 
         if use_sandbox_pidns {
             s.ensure_shared_pidns().await?;
@@ -435,6 +477,8 @@ impl AgentService {
         s.setup_shared_mounts(&ctr, &req.shared_mounts)?;
         s.add_container(ctr);
         scopeguard::ScopeGuard::into_inner(sandbox_files);
+        scopeguard::ScopeGuard::into_inner(unsealed_guard);
+        s.creating_containers.remove(&cid);
         info!(sl(), "created container!");
 
         Ok(())
@@ -474,6 +518,15 @@ impl AgentService {
         kata_sys_util::validate::verify_id(&cid)?;
 
         let mut sandbox = self.sandbox.lock().await;
+        if sandbox
+            .creating_containers
+            .get(&cid)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some()
+        {
+            return Err(anyhow!("container {cid} is still being created"));
+        }
+        sandbox.creating_containers.remove(&cid);
         sandbox.bind_watcher.remove_container(&cid).await;
         // Creation can fail before registration but after recording guest resources.
         // Repeated removal must also tolerate an already removed container.
@@ -1638,6 +1691,16 @@ impl agent_ttrpc::AgentService for AgentService {
         is_allowed(&req).await?;
 
         let mut sandbox = self.sandbox.lock().await;
+        if sandbox
+            .creating_containers
+            .values()
+            .any(|creating| creating.strong_count() != 0)
+        {
+            return Err(ttrpc_error(
+                ttrpc::Code::FAILED_PRECONDITION,
+                "a container is still being created",
+            ));
+        }
         // destroy all containers, clean up, notify agent to exit etc.
         sandbox.destroy().await.map_ttrpc_err(same)?;
         // Close get_oom_event connection,
@@ -2255,6 +2318,8 @@ async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<
         let _ = verity_devices;
     }
 
+    remove_unsealed_dirs(cid);
+
     sandbox.container_mounts.remove(cid);
     sandbox.containers.remove(cid);
     // Remove any host -> guest mappings for this container
@@ -2686,6 +2751,10 @@ fn is_sealed_secret_path(source_path: &str) -> bool {
         "serviceaccount",
     ];
 
+    if is_guest_volume(source_path) {
+        return true;
+    }
+
     // Ensure the path starts with the base path and does not end with any excluded suffix
     source_path.starts_with(base_path)
         && !excluded_suffixes
@@ -2768,15 +2837,13 @@ pub(crate) async fn cdh_secure_mount(
 async fn unseal_envs(envs: &mut [String]) {
     for env in envs.iter_mut() {
         match confidential_data_hub::unseal_env(env).await {
-            Ok(unsealed_env) => *env = unsealed_env.to_string(),
-            Err(e) => {
-                warn!(sl(), "Failed to unseal secret: {}", e)
-            }
+            Ok(unsealed_env) => *env = unsealed_env,
+            Err(e) => warn!(sl(), "Failed to unseal secret: {e}"),
         }
     }
 }
 
-async fn cdh_handler_sealed_secrets(oci: &mut Spec) -> Result<()> {
+async fn cdh_handler_sealed_secrets(cid: &str, oci: &mut Spec) -> Result<()> {
     if !confidential_data_hub::is_cdh_client_initialized() {
         return Ok(());
     }
@@ -2806,26 +2873,63 @@ async fn cdh_handler_sealed_secrets(oci: &mut Spec) -> Result<()> {
         if is_sealed_secret_path(source_path) {
             debug!(
                 sl(),
-                "Calling unseal_file for - source: {:?} destination: {:?}",
+                "Checking for sealed secrets - source: {:?} destination: {:?}",
                 source_path,
                 m.destination()
             );
-            // Call unseal_file. This function checks the files under the source_path
-            // for the sealed secret header and unseal it if the header is present.
-            // This is suboptimal as we are going through every file under the source_path.
-            // But currently there is no quick way to determine which volume-mount is referring
-            // to a sealed secret without reading the file.
-            // And relying on file naming heuristic is inflexible. So we are going with this approach.
-            if let Err(e) = confidential_data_hub::unseal_file(source_path).await {
-                warn!(
-                    sl(),
-                    "Failed to unseal file: {:?}, Error: {:?}", source_path, e
-                );
+
+            // Every file has to be read: nothing short of the content says
+            // whether a volume holds a sealed secret.
+            let dst = unsealed_dir(cid, source_path)?;
+            if confidential_data_hub::unseal_files_into(Path::new(source_path), &dst)
+                .await
+                .with_context(|| format!("unseal {source_path}"))?
+            {
+                m.set_source(Some(dst));
             }
         }
     }
 
     Ok(())
+}
+
+/// Guest-private and writable, so that the volume itself can stay read-only.
+fn unsealed_dir(cid: &str, source_path: &str) -> Result<PathBuf> {
+    do_unsealed_dir(Path::new(KATA_GUEST_SANDBOX_DIR), cid, source_path)
+}
+
+/// The unsealed secrets of a container, which nothing else removes.
+fn remove_unsealed_dirs(cid: &str) {
+    if let Err(e) = do_remove_unsealed_dirs(Path::new(KATA_GUEST_SANDBOX_DIR), cid) {
+        warn!(sl(), "failed to remove unsealed secrets"; "container" => cid, "error" => ?e);
+    }
+}
+
+fn do_remove_unsealed_dirs(sandbox_dir: &Path, cid: &str) -> Result<()> {
+    let base = sandbox_dir.join("unsealed");
+    if !base.exists() {
+        return Ok(());
+    }
+
+    let dir = scoped_join(&base, cid)?;
+    if dir != base && dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+
+    Ok(())
+}
+
+fn do_unsealed_dir(sandbox_dir: &Path, cid: &str, source_path: &str) -> Result<PathBuf> {
+    let name = Path::new(source_path)
+        .file_name()
+        .ok_or_else(|| anyhow!("mount source {source_path} has no file name"))?;
+
+    // scoped_join clamps to its root rather than failing, so root it here and
+    // not at the sandbox directory that holds hosts, hostname and the rest.
+    let base = sandbox_dir.join("unsealed");
+    fs::create_dir_all(&base)?;
+
+    Ok(scoped_join(&base, Path::new(cid).join(name))?)
 }
 
 #[cfg(test)]
@@ -2859,12 +2963,114 @@ mod tests {
         which(cmd).is_ok()
     }
 
+    #[test]
+    fn test_unsealed_dir_is_per_container_and_per_volume() {
+        let tmp = tempdir().unwrap();
+        let dir = |cid, source| do_unsealed_dir(tmp.path(), cid, source).unwrap();
+
+        let secret = "/run/kata-containers/shared/containers/dev-hash-secret";
+        let projected = "/run/kata-containers/shared/containers/dev-hash-projected";
+
+        assert_ne!(
+            dir("cid-a", secret),
+            dir("cid-b", secret),
+            "two containers must not share a directory"
+        );
+        assert_ne!(
+            dir("cid-a", secret),
+            dir("cid-a", projected),
+            "two volumes must not share a directory"
+        );
+        assert_eq!(
+            dir("cid-a", secret),
+            tmp.path().join("unsealed/cid-a/dev-hash-secret")
+        );
+
+        // The leaf is unseal_files_into's to create, and only if it finds
+        // something sealed.
+        assert!(!dir("cid-a", secret).exists());
+    }
+
+    #[test]
+    fn test_remove_unsealed_dirs() {
+        let tmp = tempdir().unwrap();
+
+        // Nothing unsealed yet.
+        do_remove_unsealed_dirs(tmp.path(), "cid-a").unwrap();
+
+        let a = do_unsealed_dir(tmp.path(), "cid-a", "/vol").unwrap();
+        let b = do_unsealed_dir(tmp.path(), "cid-b", "/vol").unwrap();
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        do_remove_unsealed_dirs(tmp.path(), "cid-a").unwrap();
+        assert!(!a.parent().unwrap().exists());
+        assert!(b.exists(), "other containers keep theirs");
+
+        // An id that would name the base directory removes nothing.
+        do_remove_unsealed_dirs(tmp.path(), "..").unwrap();
+        assert!(b.exists());
+    }
+
+    #[test]
+    fn test_unsealed_dir_cannot_escape() {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().join("unsealed");
+
+        for cid in ["../../escaped", "../..", "/etc"] {
+            let dir = do_unsealed_dir(
+                tmp.path(),
+                cid,
+                "/run/kata-containers/shared/containers/vol",
+            )
+            .unwrap();
+            assert!(
+                dir.starts_with(&base),
+                "container id {:?} escaped to {:?}",
+                cid,
+                dir
+            );
+        }
+    }
+
     fn mk_ttrpc_context() -> TtrpcContext {
         TtrpcContext {
             mh: MessageHeader::default(),
             metadata: std::collections::HashMap::new(),
             timeout_nano: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn test_create_container_reservation_expires() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let active_create = Arc::new(());
+        let cid = "test-container";
+        sandbox
+            .creating_containers
+            .insert(cid.to_string(), Arc::downgrade(&active_create));
+        let service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+        let request = protocols::agent::CreateContainerRequest {
+            container_id: cid.to_string(),
+            ..Default::default()
+        };
+
+        let err = service
+            .do_create_container(request.clone())
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("already exists or is being created"));
+
+        drop(active_create);
+        let err = service.do_create_container(request).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<nix::Error>(), Some(&nix::Error::EINVAL));
     }
 
     #[cfg(not(feature = "agent-policy"))]

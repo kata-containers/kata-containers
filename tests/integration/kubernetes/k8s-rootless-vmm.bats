@@ -350,6 +350,7 @@ EOF
 			skip "ConfigMap inotify testing is not enabled on ${arch}"
 			;;
 	esac
+	is_watchable_volume_image_runtime_class && skip "volumes shipped as EROFS images do not see updates"
 
 	pod_name="inotify-configmap-testing"
 	pod_config="${watchable_pod_config}"

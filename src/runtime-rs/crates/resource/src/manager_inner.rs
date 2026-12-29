@@ -91,6 +91,7 @@ struct ResourceCleanupSteps {
     share_fs_mount: bool,
     swap: bool,
     ephemeral_disks: bool,
+    erofs_images: bool,
 }
 
 impl ResourceManagerInner {
@@ -627,6 +628,7 @@ impl ResourceManagerInner {
             agent: self.agent.clone(),
             emptydir_mode: &self.toml_config.runtime.emptydir_mode,
             enable_guest_file_mounts: self.toml_config.runtime.enable_guest_file_mounts,
+            enable_watchable_volume_images: self.toml_config.runtime.enable_watchable_volume_images,
             fs_sharing_supported: capabilities.is_fs_sharing_supported(),
             block_device_discard_supported: capabilities.is_block_device_discard_supported(),
         };
@@ -1238,6 +1240,13 @@ impl ResourceManagerInner {
                 .context("cleanup ephemeral disks")
             {
                 Ok(()) => steps.ephemeral_disks = true,
+                Err(e) => errors.push(e),
+            }
+        }
+
+        if !steps.erofs_images {
+            match crate::volume::erofs_volume::cleanup_sandbox_images(&self.sid) {
+                Ok(()) => steps.erofs_images = true,
                 Err(e) => errors.push(e),
             }
         }

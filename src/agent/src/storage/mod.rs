@@ -481,7 +481,12 @@ struct MountRollback {
     logger: Logger,
     path: Option<String>,
     flags: MsFlags,
+    #[cfg(feature = "devicemapper")]
+    verity_device: Option<String>,
 }
+
+/// Options consumed by the agent rather than by mount(2).
+pub(crate) const X_KATA_PREFIX: &str = "X-kata.";
 
 impl MountRollback {
     fn rollback(self) {
@@ -506,6 +511,15 @@ impl MountRollback {
                     "mount-point" => path, "error" => ?e);
             }
         }
+        #[cfg(feature = "devicemapper")]
+        if let Some(device) = self.verity_device {
+            if let Err(e) =
+                kata_types::dmverity::destroy_partition_dmverity_device(&device, &self.logger)
+            {
+                error!(self.logger, "failed to roll back dm-verity device";
+                    "device" => device, "error" => ?e);
+            }
+        }
     }
 }
 
@@ -517,6 +531,8 @@ fn mount_rollback_guard(logger: &Logger, path: Option<String>, flags: MsFlags) -
             logger: logger.clone(),
             path,
             flags,
+            #[cfg(feature = "devicemapper")]
+            verity_device: None,
         },
         MountRollback::rollback,
     )

@@ -9,7 +9,7 @@ use crate::utils;
 use crate::utils::toml as toml_utils;
 use anyhow::{Context, Result};
 use log::{info, warn};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -516,6 +516,13 @@ fn install_custom_runtime_configs(config: &Config, distribution: Option<&str>) -
 
         let custom_config_file =
             Path::new(&handler_dir).join(format!("configuration-{}.toml", runtime.base_config));
+        if custom_config_file.is_file() {
+            validate_watchable_volume_tools(
+                &runtime.base_config,
+                &custom_config_file,
+                Path::new(&config_d_dir),
+            )?;
+        }
         let custom_cfg_label = format!(
             "Kata custom runtime configuration (handler={}, base={})",
             runtime.handler, runtime.base_config
@@ -1492,12 +1499,150 @@ async fn configure_shim_config(
         configure_experimental_force_guest_pull(&kata_config_file).await?;
     }
 
+    validate_watchable_volume_tools(shim, &kata_config_file, Path::new(&config_d_dir))?;
+
     let cfg_label = format!("Kata runtime configuration (shim={})", shim);
     let dropin_label = format!("Kata runtime drop-in (shim={})", shim);
     utils::debug_log_file_contents(&cfg_label, &kata_config_file);
     utils::debug_log_directory_file_contents(&dropin_label, Path::new(&config_d_dir));
 
     Ok(())
+}
+
+fn validate_watchable_volume_tools(shim: &str, config: &Path, drop_in_dir: &Path) -> Result<()> {
+    if !utils::is_rust_shim(shim) {
+        return Ok(());
+    }
+    if !uses_watchable_volume_images(config, drop_in_dir)? {
+        return Ok(());
+    }
+
+    for (program, package) in [
+        ("mkfs.erofs", "erofs-utils"),
+        ("veritysetup", "cryptsetup-bin"),
+    ] {
+        anyhow::ensure!(
+            utils::find_host_program(program).is_some(),
+            "Kata runtime {shim} requires host command `{program}` for verified watchable volumes \
+             without a shared filesystem. Install {package} (or its distribution equivalent) on the node."
+        );
+    }
+    Ok(())
+}
+
+fn uses_watchable_volume_images(config: &Path, drop_in_dir: &Path) -> Result<bool> {
+    let mut drop_ins = fs::read_dir(drop_in_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    drop_ins.sort_by_key(|entry| entry.file_name());
+    let mut shared_fs = HashMap::new();
+    let mut enabled = None;
+    let mut hypervisor = None;
+    for path in std::iter::once(config.to_path_buf()).chain(drop_ins.into_iter().map(|e| e.path()))
+    {
+        let document = fs::read_to_string(&path)
+            .with_context(|| format!("read {path:?}"))?
+            .parse::<DocumentMut>()
+            .with_context(|| format!("parse {path:?}"))?;
+        if let Some(runtime) = document.get("runtime") {
+            if let Some(value) = runtime.get("enable_watchable_volume_images") {
+                enabled = Some((value.clone(), path.clone()));
+            }
+            if let Some(value) = runtime.get("hypervisor_name") {
+                hypervisor = Some((value.clone(), path.clone()));
+            }
+        }
+        if let Some(backends) = document
+            .get("hypervisor")
+            .and_then(|item| item.as_table_like())
+        {
+            for (name, backend) in backends.iter() {
+                if let Some(value) = backend.get("shared_fs") {
+                    shared_fs.insert(name.to_owned(), (value.clone(), path.clone()));
+                }
+            }
+        }
+    }
+    let Some((enabled, path)) = enabled else {
+        return Ok(false);
+    };
+    if !enabled.as_bool().with_context(|| {
+        format!("runtime.enable_watchable_volume_images in {path:?} must be a boolean")
+    })? {
+        return Ok(false);
+    }
+    let (hypervisor, path) = hypervisor.with_context(|| {
+        format!("runtime.hypervisor_name is required in {config:?} or its drop-ins")
+    })?;
+    let hypervisor = hypervisor
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .with_context(|| {
+            format!("runtime.hypervisor_name in {path:?} must be a nonempty string")
+        })?;
+    let Some((value, path)) = shared_fs.get(hypervisor) else {
+        return Ok(true);
+    };
+    let value = value.as_str().with_context(|| {
+        format!("hypervisor.{hypervisor}.shared_fs in {path:?} must be a string")
+    })?;
+    Ok(value == "none")
+}
+
+#[cfg(test)]
+#[test]
+fn watchable_volume_prerequisites_follow_config_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("configuration.toml");
+    let drop_ins = dir.path().join("config.d");
+    fs::create_dir(&drop_ins).unwrap();
+    fs::write(&config, "[hypervisor.qemu]\n").unwrap();
+    assert!(!uses_watchable_volume_images(&config, &drop_ins).unwrap());
+    fs::write(
+        drop_ins.join("50-watchable.toml"),
+        "[runtime]\nenable_watchable_volume_images = true\n",
+    )
+    .unwrap();
+    let err = uses_watchable_volume_images(&config, &drop_ins).unwrap_err();
+    assert!(err.to_string().contains("runtime.hypervisor_name"));
+    fs::write(&config, "[runtime]\nhypervisor_name = \"qemu\"\n").unwrap();
+    assert!(uses_watchable_volume_images(&config, &drop_ins).unwrap());
+    fs::write(
+        &config,
+        "[runtime]\nhypervisor_name = \"qemu\"\n[hypervisor.qemu]\nshared_fs = \"none\"\n[hypervisor.clh]\nshared_fs = \"virtio-fs\"\n",
+    )
+    .unwrap();
+    assert!(uses_watchable_volume_images(&config, &drop_ins).unwrap());
+
+    let backend_override = drop_ins.join("60-backend.toml");
+    fs::write(&backend_override, "[runtime]\nhypervisor_name = \"clh\"\n").unwrap();
+    assert!(!uses_watchable_volume_images(&config, &drop_ins).unwrap());
+    fs::write(
+        drop_ins.join("70-backend.toml"),
+        "[runtime]\nhypervisor_name = \"qemu\"\n",
+    )
+    .unwrap();
+    assert!(uses_watchable_volume_images(&config, &drop_ins).unwrap());
+
+    fs::write(
+        drop_ins.join("90-sharing.toml"),
+        "[hypervisor.qemu]\nshared_fs = \"virtio-fs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        drop_ins.join("20-shared-fs.toml"),
+        "[hypervisor.qemu]\nshared_fs = false\n",
+    )
+    .unwrap();
+    assert!(!uses_watchable_volume_images(&config, &drop_ins).unwrap());
+    fs::remove_file(drop_ins.join("90-sharing.toml")).unwrap();
+    let err = uses_watchable_volume_images(&config, &drop_ins).unwrap_err();
+    assert!(err.to_string().contains("20-shared-fs.toml"));
+    fs::remove_file(drop_ins.join("20-shared-fs.toml")).unwrap();
+    fs::write(
+        drop_ins.join("90-disabled.toml"),
+        "[runtime]\nenable_watchable_volume_images = false\n",
+    )
+    .unwrap();
+    assert!(!uses_watchable_volume_images(&config, &drop_ins).unwrap());
 }
 
 /// Set a TOML boolean value to "true" if it's not already "true"

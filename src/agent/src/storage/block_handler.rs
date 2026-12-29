@@ -30,15 +30,25 @@ use crate::device::block_device_handler::{
 };
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
+#[cfg(feature = "devicemapper")]
+use crate::guest_volumes::{check_guest_volume_tree, is_guest_volume};
+use crate::storage::multi_layer_erofs::is_dmverity_enabled;
+#[cfg(feature = "devicemapper")]
+use crate::storage::multi_layer_erofs::parse_dmverity_options;
 use crate::storage::{
     common_storage_handler, mount_rollback_guard, new_device, set_ownership, MountGuard,
     StorageContext, StorageHandler,
 };
+#[cfg(feature = "devicemapper")]
+use crate::storage::{StorageDeviceGeneric, X_KATA_PREFIX};
+#[cfg(feature = "devicemapper")]
+use kata_types::dmverity::{create_dmverity_device, destroy_partition_dmverity_device};
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
 use std::str::FromStr;
 
 const EPHEMERAL_ENCRYPTION_DRIVER_OPTION: &str = "encryption_key=ephemeral";
+
 const MKFS_EXT4: &str = "mkfs.ext4";
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
@@ -69,6 +79,15 @@ async fn handle_block_storage(
 ) -> Result<Arc<dyn StorageDevice>> {
     let options = block_storage_driver_options(storage)?;
 
+    if is_dmverity_enabled(storage) {
+        if options.should_create_filesystem {
+            return Err(anyhow!(
+                "dm-verity cannot be used with block filesystem creation"
+            ));
+        }
+        return mount_verified(logger, storage, rollback).await;
+    }
+
     let mount = if options.has_ephemeral_encryption {
         let mkfs_opts = BLOCK_EMPTYDIR_EXT4_MKFS_OPTS.join(" ");
         crate::rpc::cdh_secure_mount(
@@ -95,6 +114,89 @@ async fn handle_block_storage(
     let device = new_device(storage.mount_point.clone())?;
     *rollback = Some(mount);
     Ok(device)
+}
+
+/// Mount the storage through dm-verity, so that every block read is checked
+/// against the root hash rather than taken on trust from the device.
+#[cfg(feature = "devicemapper")]
+async fn mount_verified(
+    logger: &Logger,
+    storage: &Storage,
+    rollback: &mut Option<MountGuard>,
+) -> Result<Arc<dyn StorageDevice>> {
+    let info = parse_dmverity_options(storage).context("parse dm-verity options")?;
+    let verity_device = create_dmverity_device(&info, Path::new(&storage.source))
+        .await
+        .context("create dm-verity device")?;
+
+    // Mount the verified device rather than the bare one, and keep the
+    // X-kata options away from mount(2), which knows nothing about them.
+    let mut verified = storage.clone();
+    verified.source = verity_device.clone();
+    verified
+        .options
+        .retain(|o| !o.starts_with(X_KATA_PREFIX) && o != "rw");
+    if !verified.options.iter().any(|o| o == "ro") {
+        verified.options.push("ro".to_string());
+    }
+
+    let mut mount = match common_storage_handler(logger, &verified) {
+        Ok(mount) => mount,
+        Err(e) => {
+            if let Err(err) = destroy_partition_dmverity_device(&verity_device, logger) {
+                error!(logger, "failed to roll back dm-verity device";
+                    "device" => &verity_device, "error" => ?err);
+            }
+            return Err(e);
+        }
+    };
+    mount.verity_device = Some(verity_device.clone());
+
+    if is_guest_volume(&storage.mount_point) {
+        check_guest_volume_tree(Path::new(&storage.mount_point))?;
+    }
+
+    *rollback = Some(mount);
+    Ok(Arc::new(VerityStorageDevice {
+        inner: StorageDeviceGeneric::new(verified.mount_point),
+        verity_device,
+        logger: logger.clone(),
+    }))
+}
+
+/// Refusing is the point: mounting the image unverified would quietly give
+/// back exactly the guarantee the root hash was there to provide.
+#[cfg(not(feature = "devicemapper"))]
+async fn mount_verified(
+    _logger: &Logger,
+    storage: &Storage,
+    _rollback: &mut Option<MountGuard>,
+) -> Result<Arc<dyn StorageDevice>> {
+    Err(anyhow!(
+        "storage {} asks for dm-verity, but this agent was built without devicemapper support",
+        storage.source
+    ))
+}
+
+/// Unmounting is not enough for verified storage; the device mapper device
+/// outlives it and has to be torn down too.
+#[cfg(feature = "devicemapper")]
+struct VerityStorageDevice {
+    inner: StorageDeviceGeneric,
+    verity_device: String,
+    logger: Logger,
+}
+
+#[cfg(feature = "devicemapper")]
+impl StorageDevice for VerityStorageDevice {
+    fn path(&self) -> Option<&str> {
+        self.inner.path()
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        self.inner.cleanup()?;
+        destroy_partition_dmverity_device(&self.verity_device, &self.logger)
+    }
 }
 
 fn block_storage_driver_options(storage: &Storage) -> Result<BlockStorageDriverOptions> {
@@ -174,6 +276,43 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_verified_storage_rejects_filesystem_creation() {
+        let logger = Logger::root(slog::Discard, o!());
+        let mut storage = storage_with_driver_options(&[KATA_BLOCK_VOLUME_CREATE_FS]);
+        storage.options = vec!["X-kata.dmverity-enabled=true".to_string()];
+        let mut rollback = None;
+        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback).await;
+        assert!(
+            matches!(result, Err(e) if e.to_string().contains("cannot be used with block filesystem creation"))
+        );
+        assert!(rollback.is_none());
+    }
+
+    #[cfg(not(feature = "devicemapper"))]
+    #[tokio::test]
+    async fn test_verified_storage_requires_devicemapper() {
+        let logger = Logger::root(slog::Discard, o!());
+        let mut storage = storage_with_driver_options(&[]);
+        storage.options = vec!["X-kata.dmverity-enabled=true".to_string()];
+        let mut rollback = None;
+        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback).await;
+        assert!(matches!(result, Err(e) if e.to_string().contains("without devicemapper support")));
+        assert!(rollback.is_none());
+    }
+
+    #[cfg(feature = "devicemapper")]
+    #[tokio::test]
+    async fn test_verified_storage_rejects_missing_verity_metadata() {
+        let logger = Logger::root(slog::Discard, o!());
+        let mut storage = storage_with_driver_options(&[]);
+        storage.options = vec!["X-kata.dmverity-enabled=true".to_string()];
+        let mut rollback = None;
+        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback).await;
+        assert!(matches!(result, Err(e) if e.to_string().contains("parse dm-verity options")));
+        assert!(rollback.is_none());
+    }
 
     struct TestSecureMountService;
 

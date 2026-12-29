@@ -81,6 +81,7 @@ setup() {
 }
 
 @test "Secret propagation to volume-mounted pod" {
+	is_watchable_volume_image_runtime_class && skip "volumes shipped as EROFS images do not see updates"
 	original_username="my-app"
 	updated_username="updated-username"
 

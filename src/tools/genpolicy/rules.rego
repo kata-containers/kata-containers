@@ -1078,6 +1078,7 @@ allow_mount(p_oci, i_mount, i_storages, bundle_id, sandbox_id):= p_index if {
     print("allow_mount 1: p_mount =", p_mount)
     # check_mount expects a regex in the source field, other p_mounts are not eligible for this rule.
     p_mount.source != ""
+    p_mount.source != "$(guest-volume)"
     check_mount(p_mount, i_mount, bundle_id, sandbox_id)
 
     print("allow_mount 1: true, p_index =", p_index)
@@ -1102,6 +1103,26 @@ allow_mount(p_oci, i_mount, i_storages, bundle_id, sandbox_id):= p_index if {
     i_storage.mount_point == i_mount.source
 
     print("allow_mount 2: true, p_index =", p_index)
+}
+allow_mount(p_oci, i_mount, i_storages, bundle_id, sandbox_id):= p_index if {
+    print("-------- allow_mount 3: i_mount =", i_mount)
+
+    some p_index, p_mount in p_oci.Mounts
+    print("allow_mount 3: p_mount =", p_mount)
+
+    # A watchable volume, mounted by the Guest from a verified EROFS image.
+    p_mount.source == "$(guest-volume)"
+    p_mount.destination == i_mount.destination
+    p_mount.type_ == i_mount.type_
+    p_mount.options == i_mount.options
+
+    # The source of the mount identifies the storage, which the Agent mounts
+    # at a path of its choosing.
+    some i_storage in i_storages
+    is_guest_volume_storage(i_storage)
+    i_storage.source == i_mount.source
+
+    print("allow_mount 3: true, p_index =", p_index)
 }
 
 check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {
@@ -1256,10 +1277,12 @@ allow_storages(p_container, i_storages, bundle_id, sandbox_id) if {
     p_count := count(p_storages)
     i_count := count(i_storages)
     img_pull_count := count([s | s := i_storages[_]; s.driver == "image_guest_pull"])
-    print("allow_storages: p_count =", p_count, "i_count =", i_count, "img_pull_count =", img_pull_count)
+    guest_volume_count := count([s | s := i_storages[_]; is_guest_volume_storage(s)])
+    print("allow_storages: p_count =", p_count, "i_count =", i_count, "img_pull_count =", img_pull_count,
+        "guest_volume_count =", guest_volume_count)
 
     img_pull_count == expected_image_guest_pull_count
-    p_count == i_count - img_pull_count
+    p_count == i_count - img_pull_count - guest_volume_count
 
     every i_storage in i_storages {
         allow_storage(p_container, i_storage, bundle_id, sandbox_id)
@@ -1301,6 +1324,18 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with image_guest_pull: true")
 }
 allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
+    print("allow_storage with guest volume: start")
+
+    is_guest_volume_storage(i_storage)
+    allow_guest_volume_storage(i_storage)
+
+    # Used by a container mount, which allow_mount checks.
+    some i_mount in input.OCI.Mounts
+    i_mount.source == i_storage.source
+
+    print("allow_storage with guest volume: true")
+}
+allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with scsi: start")
 
     i_storage.driver == "scsi"
@@ -1319,6 +1354,48 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     allow_block_storage(p_container.storages, i_storage, bundle_id, sandbox_id)
 
     print("allow_storage with blk: true")
+}
+
+# Watchable volumes that the Agent mounts at a path of its choosing.
+is_guest_volume_storage(i_storage) if {
+    policy_data.guest_volumes.enabled
+    i_storage.mount_point == ""
+}
+
+allow_guest_volume_storage(i_storage) if {
+    p_volumes := policy_data.guest_volumes
+    print("allow_guest_volume_storage: p_volumes =", p_volumes)
+
+    i_storage.fstype == p_volumes.fstype
+    allow_block_device_address(i_storage)
+    count(i_storage.driver_options) == 0
+    i_storage.fs_group == null
+    i_storage.shared == false
+
+    # The dm-verity root hash and hash offset depend on the volume contents.
+    count(i_storage.options) == count(p_volumes.options)
+    every i, p_option in p_volumes.options {
+        regex.match(p_option, i_storage.options[i])
+    }
+
+    print("allow_guest_volume_storage: true")
+}
+
+allow_block_device_address(i_storage) if {
+    i_storage.driver == "scsi"
+    regex.match("^[0-9]+:[0-9]+$", i_storage.source)
+}
+allow_block_device_address(i_storage) if {
+    i_storage.driver == "blk"
+    regex.match("^[01][0-9a-f](/[01][0-9a-f])*$", i_storage.source)
+}
+allow_block_device_address(i_storage) if {
+    i_storage.driver == "mmioblk"
+    regex.match("^/dev/vd[a-z]+$", i_storage.source)
+}
+allow_block_device_address(i_storage) if {
+    i_storage.driver == "blk-ccw"
+    regex.match("^[0-9a-f]{1,2}\\.[0-3]\\.[0-9a-f]{4}$", i_storage.source)
 }
 
 # Validates all storage fields except driver and source.

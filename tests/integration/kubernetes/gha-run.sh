@@ -531,11 +531,15 @@ function main() {
 	# Both deploy-kata and run-tests run this PR checkout, even when the
 	# workflow itself comes from the base branch.
 	KATA_TEST_GUEST_FILE_MOUNTS="${KATA_TEST_GUEST_FILE_MOUNTS:-false}"
+	KATA_TEST_WATCHABLE_VOLUME_IMAGES="${KATA_TEST_WATCHABLE_VOLUME_IMAGES:-false}"
 	if is_hosted_coco_dev_canary; then
 		KATA_TEST_GUEST_FILE_MOUNTS=true
+		KATA_TEST_WATCHABLE_VOLUME_IMAGES=true
 	fi
 	info "Exporting KATA_TEST_GUEST_FILE_MOUNTS=${KATA_TEST_GUEST_FILE_MOUNTS}"
 	export KATA_TEST_GUEST_FILE_MOUNTS
+	info "Exporting KATA_TEST_WATCHABLE_VOLUME_IMAGES=${KATA_TEST_WATCHABLE_VOLUME_IMAGES}"
+	export KATA_TEST_WATCHABLE_VOLUME_IMAGES
 
 	action="${1:-}"
 

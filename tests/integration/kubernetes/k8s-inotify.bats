@@ -14,6 +14,7 @@ setup() {
 	[ "${KATA_HYPERVISOR}" == "fc" ] && skip "test not working see: ${fc_limitations}"
 	issue_url="https://github.com/kata-containers/kata-containers/issues/8906"
         [[ "${KATA_HYPERVISOR}" == qemu-se* ]] && skip "test not working for IBM Z LPAR (see ${issue_url})"
+	is_watchable_volume_image_runtime_class && skip "volumes shipped as EROFS images do not see updates"
 
 	setup_common || die "setup_common failed"
 
@@ -53,6 +54,7 @@ teardown() {
 	[ "${KATA_HYPERVISOR}" == "fc" ] && skip "test not working see: ${fc_limitations}"
 	issue_url="https://github.com/kata-containers/kata-containers/issues/8906"
         [[ "${KATA_HYPERVISOR}" == qemu-se* ]] && skip "test not working for IBM Z LPAR (see ${issue_url})"
+	is_watchable_volume_image_runtime_class && skip "volumes shipped as EROFS images do not see updates"
 
 	# Debugging information
 	kubectl describe "pod/$pod_name"

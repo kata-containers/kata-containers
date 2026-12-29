@@ -980,6 +980,21 @@ function dump_kata_deploy_diagnostics() {
 	echo "::endgroup::"
 }
 
+function install_watchable_volume_tools() {
+	local -a packages=()
+
+	is_watchable_volume_image_runtime_class || return 0
+	command -v veritysetup >/dev/null || packages+=(cryptsetup-bin)
+	# Keep testing nodeBinaries for the EROFS snapshotter.
+	if [[ "${SNAPSHOTTER}" != "erofs" ]] && ! command -v mkfs.erofs >/dev/null; then
+		packages+=(erofs-utils)
+	fi
+	if (( ${#packages[@]} > 0 )); then
+		apt_get_update || return 1
+		sudo -A apt-get -y install --no-install-recommends "${packages[@]}" || return 1
+	fi
+}
+
 function helm_helper() {
 	local max_tries
 	local interval
@@ -1035,10 +1050,18 @@ function helm_helper() {
 	# Copy the base values file to the temporary file
 	cp "${base_values_file}" "${values_yaml}"
 
+	local canary_drop_in="[runtime]"
 	if [[ "${KATA_TEST_GUEST_FILE_MOUNTS:-false}" == "true" ]]; then
+		canary_drop_in+=$'\nenable_guest_file_mounts = true'
+	fi
+	if [[ "${KATA_TEST_WATCHABLE_VOLUME_IMAGES:-false}" == "true" ]]; then
+		canary_drop_in+=$'\nenable_watchable_volume_images = true'
+	fi
+	if [[ "${canary_drop_in}" != "[runtime]" ]]; then
 		[[ "${KATA_HYPERVISOR}" == "qemu-coco-dev-runtime-rs" ]] || \
-			die "The guest file mounts CI canary requires qemu-coco-dev-runtime-rs"
-		yq -i '.shims.qemu-coco-dev-runtime-rs.dropIn = "[runtime]\nenable_guest_file_mounts = true\n"' "${values_yaml}"
+			die "The guest volume CI canary requires qemu-coco-dev-runtime-rs"
+		KATA_CANARY_DROP_IN="${canary_drop_in}"$'\n' \
+			yq -i '.shims.qemu-coco-dev-runtime-rs.dropIn = strenv(KATA_CANARY_DROP_IN)' "${values_yaml}" || return 1
 	fi
 
 	# Enable node-feature-discovery deployment
@@ -1440,6 +1463,8 @@ VERIFICATION_POD_EOF
 	[[ "$(yq .image.reference "${values_yaml}")" = "${HELM_IMAGE_REFERENCE}" ]] || die "Failed to set image reference"
 	[[ "$(yq .image.tag "${values_yaml}")" = "${HELM_IMAGE_TAG}" ]] || die "Failed to set image tag"
 	echo "::endgroup::"
+
+	install_watchable_volume_tools || return 1
 
 	# A failed dispatcher hook leaves the release non-deployed, after which
 	# `helm upgrade --install` refuses with `no deployed releases`. Deleting only

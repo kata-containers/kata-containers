@@ -259,6 +259,26 @@
         "resource-field": false,
         "missing-annotation": false
     },
+    "guest_volumes": {
+        "enabled": false,
+        "fstype": "erofs",
+        "options": [
+            "^ro$",
+            "^nosuid$",
+            "^nodev$",
+            "^noexec$",
+            "^X-kata\\.dmverity-enabled=true$",
+            "^X-kata\\.dmverity\\.roothash=[0-9a-f]{64}$",
+            "^X-kata\\.dmverity\\.hashoffset=[0-9]+$",
+            "^X-kata\\.dmverity\\.blocksize=4096$",
+            "^X-kata\\.dmverity\\.hashsize=4096$",
+            "^X-kata\\.dmverity\\.salt=0{64}$"
+        ],
+        "mounts": [
+            "/var/run/secrets/kubernetes.io/serviceaccount",
+            "/var/run/secrets/azure/tokens"
+        ]
+    },
     "guest_file_mounts": [],
     "sandbox": {
         "storages": [

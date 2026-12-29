@@ -570,6 +570,9 @@ install_genpolicy_drop_ins() {
 		is_runtime_rs && is_shared_fs_none_runtime_class; then
 		cp "${examples_dir}/30-guest-file-mounts-drop-in.json" "${settings_d}/"
 	fi
+	if is_watchable_volume_image_runtime_class; then
+		cp "${examples_dir}/30-watchable-volume-images-drop-in.json" "${settings_d}/"
+	fi
 }
 
 # If auto-generated policy testing is enabled, make a copy of the genpolicy settings
