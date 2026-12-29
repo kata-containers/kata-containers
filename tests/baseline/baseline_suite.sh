@@ -53,9 +53,9 @@ done
 
 failures=0
 step_no=0
-ok()   { step_no=$((step_no+1)); echo "ok $step_no - $1"; }
-bad()  { step_no=$((step_no+1)); echo "not ok $step_no - $1"; failures=$((failures+1)); }
-skip() { step_no=$((step_no+1)); echo "ok $step_no - $1 # SKIP $2"; }
+ok()   { step_no=$((step_no+1)); echo "ok ${step_no} - $1"; }
+bad()  { step_no=$((step_no+1)); echo "not ok ${step_no} - $1"; failures=$((failures+1)); }
+skip() { step_no=$((step_no+1)); echo "ok ${step_no} - $1 # SKIP $2"; }
 note() { echo "# $1"; }
 
 # run_step <timeout-s> <cmd...> : 0 iff the command succeeds in time.
@@ -67,29 +67,35 @@ run_step() {
 # expect_refused <description> <timeout-s> <cmd...> : passes iff refused.
 expect_refused() {
   local desc="$1"; local t="$2"; shift 2
-  if run_step "$t" "$@" >/dev/null 2>&1; then
-    bad "$desc (was accepted, must be refused)"
+  if run_step "${t}" "$@" >/dev/null 2>&1; then
+    bad "${desc} (was accepted, must be refused)"
   else
-    ok "$desc (refused as required)"
+    ok "${desc} (refused as required)"
   fi
 }
 
 dry_run() {
   note "dry-run: no guest will be started"
   # The pinned image must carry a digest; a bare tag is not a baseline.
-  if [[ "$BASELINE_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
-    ok "workload image is pinned by digest: $BASELINE_IMAGE"
+  if [[ "${BASELINE_IMAGE}" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    ok "workload image is pinned by digest: ${BASELINE_IMAGE}"
   else
-    bad "workload image is not pinned by digest: $BASELINE_IMAGE"
+    bad "workload image is not pinned by digest: ${BASELINE_IMAGE}"
   fi
-  for t in "$PULL_TIMEOUT_S" "$STEP_TIMEOUT_S" "$STOP_TIMEOUT_S"; do
-    [[ "$t" =~ ^[0-9]+$ ]] || bad "timeout is not a fixed number: $t"
+  for t in "${PULL_TIMEOUT_S}" "${STEP_TIMEOUT_S}" "${STOP_TIMEOUT_S}"; do
+    [[ "${t}" =~ ^[0-9]+$ ]] || bad "timeout is not a fixed number: ${t}"
   done
   ok "all step timeouts are fixed numbers (pull ${PULL_TIMEOUT_S}s, step ${STEP_TIMEOUT_S}s, stop ${STOP_TIMEOUT_S}s)"
-  [[ "$PASSES" =~ ^[1-9][0-9]*$ ]] && ok "passes is a positive integer: $PASSES" || bad "passes is not a positive integer: $PASSES"
+  if [[ "${PASSES}" =~ ^[1-9][0-9]*$ ]]; then
+    ok "passes is a positive integer: ${PASSES}"
+  else
+    bad "passes is not a positive integer: ${PASSES}"
+  fi
   if command -v docker >/dev/null 2>&1; then
     ok "docker CLI is present"
-    if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q "\"${BASELINE_RUNTIME}\":"; then
+    local runtimes
+    runtimes="$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)"
+    if grep -q "\"${BASELINE_RUNTIME}\":" <<<"${runtimes}"; then
       ok "runtime '${BASELINE_RUNTIME}' is registered with the daemon"
     else
       skip "runtime '${BASELINE_RUNTIME}' is registered with the daemon" "not registered yet (D-C switch not run)"
@@ -97,38 +103,42 @@ dry_run() {
   else
     skip "docker CLI is present" "docker not installed on this host"
   fi
-  [[ -e /dev/kvm ]] && ok "/dev/kvm exists" || skip "/dev/kvm exists" "no KVM device on this host"
+  if [[ -e /dev/kvm ]]; then
+    ok "/dev/kvm exists"
+  else
+    skip "/dev/kvm exists" "no KVM device on this host"
+  fi
   note "guest cycle steps (per pass): pull, create, start, guest-proof, exec, refusal probes, policy points, stop, delete"
-  note "dry-run complete: $failures failure(s)"
-  [[ "$failures" -eq 0 ]]
+  note "dry-run complete: ${failures} failure(s)"
+  [[ "${failures}" -eq 0 ]]
 }
 
 guest_pass() {
   local pass="$1"
-  note "pass $pass of $PASSES (runtime=${BASELINE_RUNTIME} image=${BASELINE_IMAGE})"
+  note "pass ${pass} of ${PASSES} (runtime=${BASELINE_RUNTIME} image=${BASELINE_IMAGE})"
 
-  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 
-  if run_step "$PULL_TIMEOUT_S" docker pull "$BASELINE_IMAGE" >/dev/null 2>&1; then
+  if run_step "${PULL_TIMEOUT_S}" docker pull "${BASELINE_IMAGE}" >/dev/null 2>&1; then
     ok "pull pinned image"
   else
     bad "pull pinned image"; return
   fi
 
-  if run_step "$STEP_TIMEOUT_S" docker create --runtime "$BASELINE_RUNTIME" \
-       --name "$CONTAINER" "$BASELINE_IMAGE" sleep 300 >/dev/null 2>&1; then
+  if run_step "${STEP_TIMEOUT_S}" docker create --runtime "${BASELINE_RUNTIME}" \
+       --name "${CONTAINER}" "${BASELINE_IMAGE}" sleep 300 >/dev/null 2>&1; then
     ok "create container in a Kata sandbox"
   else
     bad "create container in a Kata sandbox"; return
   fi
 
   expect_refused "exec into a created (not started) container is refused" \
-    "$STEP_TIMEOUT_S" docker exec "$CONTAINER" true
+    "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" true
   expect_refused "create with a duplicate name is refused" \
-    "$STEP_TIMEOUT_S" docker create --runtime "$BASELINE_RUNTIME" \
-      --name "$CONTAINER" "$BASELINE_IMAGE" sleep 300
+    "${STEP_TIMEOUT_S}" docker create --runtime "${BASELINE_RUNTIME}" \
+      --name "${CONTAINER}" "${BASELINE_IMAGE}" sleep 300
 
-  if run_step "$STEP_TIMEOUT_S" docker start "$CONTAINER" >/dev/null 2>&1; then
+  if run_step "${STEP_TIMEOUT_S}" docker start "${CONTAINER}" >/dev/null 2>&1; then
     ok "start container (guest boots)"
   else
     bad "start container (guest boots)"; return
@@ -137,31 +147,35 @@ guest_pass() {
   # FND-04 guest proof: the kernel inside is the Kata guest kernel, not
   # the host's. The two strings must differ.
   local guest_kernel host_kernel
-  guest_kernel="$(run_step "$STEP_TIMEOUT_S" docker exec "$CONTAINER" uname -r 2>/dev/null || true)"
+  guest_kernel="$(run_step "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" uname -r 2>/dev/null || true)"
   host_kernel="$(uname -r)"
-  if [[ -n "$guest_kernel" && "$guest_kernel" != "$host_kernel" ]]; then
-    ok "workload runs inside a KVM guest (guest kernel $guest_kernel != host $host_kernel)"
+  if [[ -n "${guest_kernel}" && "${guest_kernel}" != "${host_kernel}" ]]; then
+    ok "workload runs inside a KVM guest (guest kernel ${guest_kernel} != host ${host_kernel})"
   else
     bad "workload runs inside a KVM guest (guest kernel '${guest_kernel}' vs host '${host_kernel}')"
   fi
 
   local out
-  out="$(run_step "$STEP_TIMEOUT_S" docker exec "$CONTAINER" echo "$EXEC_MARKER" 2>/dev/null || true)"
-  [[ "$out" == "$EXEC_MARKER" ]] && ok "exec runs a command in the guest" || bad "exec runs a command in the guest"
+  out="$(run_step "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" echo "${EXEC_MARKER}" 2>/dev/null || true)"
+  if [[ "${out}" == "${EXEC_MARKER}" ]]; then
+    ok "exec runs a command in the guest"
+  else
+    bad "exec runs a command in the guest"
+  fi
 
   expect_refused "delete of a running container (no force) is refused" \
-    "$STEP_TIMEOUT_S" docker rm "$CONTAINER"
+    "${STEP_TIMEOUT_S}" docker rm "${CONTAINER}"
   expect_refused "run with an unregistered runtime is refused" \
-    "$STEP_TIMEOUT_S" docker run --rm --runtime yakuza-no-such-runtime "$BASELINE_IMAGE" true
+    "${STEP_TIMEOUT_S}" docker run --rm --runtime yakuza-no-such-runtime "${BASELINE_IMAGE}" true
 
   # Guest-agent policy-refusal points (see README.md). On the unmodified
   # Kata baseline these are recorded expectations: the stock agent has no
   # Yakuza policy gate, so the probe reports the point and its stock
   # behaviour; a gated guest (Phases 6/18) must refuse outright.
-  if [[ "$BASELINE_POLICY_PROBES" == "require" ]]; then
-    if run_step "$STEP_TIMEOUT_S" docker exec "$CONTAINER" sh -c 'command -v kata-agent-ctl' >/dev/null 2>&1; then
+  if [[ "${BASELINE_POLICY_PROBES}" == "require" ]]; then
+    if run_step "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" sh -c 'command -v kata-agent-ctl' >/dev/null 2>&1; then
       expect_refused "guest agent refuses a policy change from inside the workload (SetPolicy)" \
-        "$STEP_TIMEOUT_S" docker exec "$CONTAINER" kata-agent-ctl set-policy /dev/null
+        "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" kata-agent-ctl set-policy /dev/null
     else
       bad "guest-agent policy probe binary is present in the guest"
     fi
@@ -170,37 +184,38 @@ guest_pass() {
       "recorded expectation; stock Kata agent carries no policy gate (probed in gated guests, Phases 6/18)"
   fi
 
-  if run_step "$STEP_TIMEOUT_S" docker stop --timeout "$STOP_TIMEOUT_S" "$CONTAINER" >/dev/null 2>&1; then
+  if run_step "${STEP_TIMEOUT_S}" docker stop --timeout "${STOP_TIMEOUT_S}" "${CONTAINER}" >/dev/null 2>&1; then
     ok "stop container within ${STOP_TIMEOUT_S}s"
   else
     bad "stop container within ${STOP_TIMEOUT_S}s"
   fi
 
   expect_refused "exec into a stopped container is refused" \
-    "$STEP_TIMEOUT_S" docker exec "$CONTAINER" true
+    "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" true
 
-  if run_step "$STEP_TIMEOUT_S" docker rm "$CONTAINER" >/dev/null 2>&1 \
-     && ! docker inspect "$CONTAINER" >/dev/null 2>&1; then
+  if run_step "${STEP_TIMEOUT_S}" docker rm "${CONTAINER}" >/dev/null 2>&1 \
+     && ! docker inspect "${CONTAINER}" >/dev/null 2>&1; then
     ok "delete container"
   else
     bad "delete container"
   fi
 }
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
+if [[ "${DRY_RUN}" -eq 1 ]]; then
   dry_run
   exit $?
 fi
 
 command -v docker >/dev/null 2>&1 || { echo "docker CLI not found" >&2; exit 2; }
-docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q "\"${BASELINE_RUNTIME}\":" \
+runtimes_now="$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)"
+grep -q "\"${BASELINE_RUNTIME}\":" <<<"${runtimes_now}" \
   || { echo "runtime '${BASELINE_RUNTIME}' is not registered; run the D-C switch first" >&2; exit 2; }
 
 p=1
-while [[ "$p" -le "$PASSES" ]]; do
-  guest_pass "$p"
+while [[ "${p}" -le "${PASSES}" ]]; do
+  guest_pass "${p}"
   p=$((p+1))
 done
 
-note "baseline suite complete: $PASSES pass(es), $failures failure(s)"
-[[ "$failures" -eq 0 ]]
+note "baseline suite complete: ${PASSES} pass(es), ${failures} failure(s)"
+[[ "${failures}" -eq 0 ]]
