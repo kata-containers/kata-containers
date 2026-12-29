@@ -19,6 +19,11 @@ Rattle is a research preview that its authors say is not for production use; see
 | `chainfile/` | Reads the one file per chain that the two offline checkers take. |
 | `solana_memo/` | Parses a Solana transaction and gives the memos a key signed, for both checkers. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
+| `ffi/` | The proved marshalling and decoding of the Phase 16 foreign-function layer: the lossless error model, the exit and KVM-exit structures, the handle state machine. See `ffi/README.md`. |
+| `ffi_shim/` | That layer's listed foreign calls (spawn, confine-and-exec, mappings, the named KVM operations, SCM_RIGHTS fd passing) as contracts over the smallest C that can perform them, with the inventory as data in `FFI-LIST.txt`. |
+| `ffi_probe/` | The proved program that carries the layer's axioms and runs its host-independent cases. |
+| `ffi_selftest/` | The unproved shell that runs the real foreign side end to end in CI. |
+| `ffi_false_contract/` | A deliberately false contract whose build must fail; CI builds it alone and requires the failure. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
 default build is unchanged upstream Kata. CI runs the agent's tests with the gate compiled in

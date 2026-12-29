@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+# The foreign side itself: the smallest C that can perform the listed
+# operations. It is linked only through the declarations in src/lib.rt.
+cc_library(
+    name = "ffi_shim_c",
+    srcs = ["ffi_shim.c"],
+    visibility = ["//visibility:private"],
+)
+
+rattle_library(
+    name = "ffi_shim",
+    visibility = ["//visibility:public"],
+    cc_deps = [":ffi_shim_c"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "ffi_shim_test",
+    crate = ":ffi_shim",
+    proved = False,
+)

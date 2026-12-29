@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Deliberately false: the code adds one, this says two.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+
+abbrev pub incremented : ℕ → ℕ
+incremented x = x + 2

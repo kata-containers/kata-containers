@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The FFI layer's self-test: an unproved shell in the Rust dialect
+//! (the `verdictd` shape) that calls the real foreign operations in
+//! `ffi_shim` and checks their observable cases, decoding every result
+//! through the proved `ffi` crate. It prints one TAP line per case and
+//! exits 1 if any case fails. `toolchain/test-ffi.sh` runs it in CI.
+//!
+//! Cases that need a KVM device run only when `/dev/kvm` opens on the
+//! host; where it does not, the open's decoded error is the case, and
+//! the line says so. Confinement with real namespace flags is checked
+//! the same way: success means the confined program ran, and a decoded
+//! refusal (an unprivileged runner) is reported, not hidden. The
+//! exhaustive boundary tests are unit 16-03's; this is the
+//! scaffolding's end-to-end smoke (plan §2.4, obligation 3, in the
+//! shape 16-02 can honestly run before 16-03).
+
+#![dialect(Rust)]
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::{fs, process};
+
+struct Cases {
+    n: u32,
+    failures: u32,
+}
+
+impl Cases {
+    fn check(&mut self, name: &str, ok: bool) {
+        self.n += 1;
+        if ok {
+            println!("ok {} - {}", self.n, name);
+        } else {
+            println!("not ok {} - {}", self.n, name);
+            self.failures += 1;
+        }
+    }
+    fn note(&mut self, name: &str, why: &str) {
+        self.n += 1;
+        println!("ok {} - {} # SKIP {}", self.n, name, why);
+    }
+}
+
+fn is_success(raw: u32) -> bool {
+    matches!(ffi::decode_errno(raw), ffi::Errno::Success)
+}
+
+/// Spawns a program through the layer and returns its decoded exit.
+fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno> {
+    let mut pidfd: i32 = -1;
+    let raw = ffi_shim::yakuza_ffi_spawn(path, args, &mut pidfd);
+    match ffi::decode_errno(raw) {
+        ffi::Errno::Success => {}
+        other => return Err(other),
+    }
+    let mut status: Vec<u8> = vec![0; 8];
+    let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+    match ffi::decode_errno(raw) {
+        ffi::Errno::Success => Ok(ffi::parse_exit(&status)),
+        other => Err(other),
+    }
+}
+
+fn run() -> u32 {
+    let mut cases = Cases { n: 0, failures: 0 };
+
+    cases.check("the shim reports version 1", ffi_shim::yakuza_ffi_version() == 1);
+
+    // Process start and wait, through the proved exit decoding.
+    match spawn_and_wait(b"/bin/true\0", b"") {
+        Ok(state) => cases.check("spawn /bin/true exits 0", matches!(state, ffi::ExitState::Exited(0))),
+        Err(_) => cases.check("spawn /bin/true exits 0", false),
+    }
+    match spawn_and_wait(b"/bin/false\0", b"") {
+        Ok(state) => cases.check("spawn /bin/false exits 1", matches!(state, ffi::ExitState::Exited(1))),
+        Err(_) => cases.check("spawn /bin/false exits 1", false),
+    }
+    match spawn_and_wait(b"/bin/echo\0", b"yakuza-ffi\0\0") {
+        Ok(state) => cases.check("spawn with arguments exits 0", matches!(state, ffi::ExitState::Exited(0))),
+        Err(_) => cases.check("spawn with arguments exits 0", false),
+    }
+    {
+        let mut pidfd: i32 = -1;
+        let raw = ffi_shim::yakuza_ffi_spawn(b"/yakuza-no-such-program\0", b"", &mut pidfd);
+        cases.check(
+            "spawn of a missing program is ENOENT, decoded by name",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry),
+        );
+    }
+    {
+        let mut status: Vec<u8> = vec![0; 8];
+        let raw = ffi_shim::yakuza_ffi_wait(999999, &mut status);
+        cases.check(
+            "wait on a descriptor that is not a pidfd is a named error",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid | ffi::Errno::BadFd),
+        );
+        let mut short: Vec<u8> = vec![0; 4];
+        let raw = ffi_shim::yakuza_ffi_wait(0, &mut short);
+        cases.check(
+            "wait with a short exit structure is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+    }
+    cases.check(
+        "close of a descriptor that is not open is EBADF",
+        matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(-1)), ffi::Errno::BadFd),
+    );
+
+    // Confine-and-exec: flags 0 must behave as a spawn. Real namespace
+    // flags are attempted; a confined success must run the program,
+    // and a refusal must decode to a named error (an unprivileged
+    // runner may refuse user namespaces).
+    {
+        let mut pidfd: i32 = -1;
+        let raw = ffi_shim::yakuza_ffi_confine_and_exec(b"/bin/true\0", b"", 0, &mut pidfd);
+        let ok = is_success(raw) && pidfd >= 0;
+        cases.check("confine-and-exec with no flags spawns", ok);
+        if ok {
+            let mut status: Vec<u8> = vec![0; 8];
+            let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+            let _ = ffi_shim::yakuza_ffi_close(pidfd);
+            cases.check(
+                "the unconfined start exits 0",
+                is_success(raw) && matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)),
+            );
+        }
+    }
+    {
+        // 8 (user ns) + 1 (mount ns) + 16 (no-new-privs).
+        let mut pidfd: i32 = -1;
+        let raw = ffi_shim::yakuza_ffi_confine_and_exec(b"/bin/true\0", b"", 25, &mut pidfd);
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+                let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                cases.check(
+                    "confine-and-exec in a user+mount namespace exits 0",
+                    is_success(raw) && matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)),
+                );
+            }
+            ffi::Errno::Access | ffi::Errno::NoMemory | ffi::Errno::Unknown(_) => {
+                cases.note(
+                    "confine-and-exec in a user+mount namespace exits 0",
+                    "the runner refuses the namespace operation, decoded losslessly",
+                );
+            }
+            _ => cases.check("confine-and-exec in a user+mount namespace exits 0", false),
+        }
+    }
+
+    // Memory: anonymous and file mappings, protection, unmap.
+    {
+        let mut addr: usize = 0;
+        let raw = ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut addr);
+        let ok = is_success(raw) && addr != 0;
+        cases.check("mmap anonymous succeeds", ok);
+        if ok {
+            unsafe {
+                let byte = addr as *mut u8;
+                byte.write(0x5a);
+                cases.check("the anonymous mapping is writable", byte.read() == 0x5a);
+            }
+            cases.check(
+                "mprotect of the mapping succeeds",
+                is_success(ffi_shim::yakuza_ffi_mprotect(addr, 4096, 1)),
+            );
+            cases.check(
+                "munmap of the mapping succeeds",
+                is_success(ffi_shim::yakuza_ffi_munmap(addr, 4096)),
+            );
+        }
+        cases.check(
+            "munmap of an unmapped address is a named error",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_munmap(4096, 4096)),
+                ffi::Errno::Invalid
+            ),
+        );
+    }
+    {
+        let path = std::env::temp_dir().join(format!("yakuza-ffi-selftest-{}", process::id()));
+        let mut file = fs::File::create(&path).expect("a temporary file for the file mapping");
+        file.write_all(&[0x42u8; 4096]).expect("the temporary file holds one page");
+        let mut addr: usize = 0;
+        let raw = ffi_shim::yakuza_ffi_mmap_file(file.as_raw_fd(), 0, 4096, 1, &mut addr);
+        let ok = is_success(raw) && addr != 0;
+        cases.check("mmap of a file succeeds", ok);
+        if ok {
+            let first = unsafe { (addr as *const u8).read() };
+            cases.check("the file mapping reads the file's bytes", first == 0x42);
+            let _ = ffi_shim::yakuza_ffi_munmap(addr, 4096);
+        }
+        drop(file);
+        let _ = fs::remove_file(&path);
+    }
+
+    // KVM: the bad-length cases are the shim's own and always run.
+    // The device cases run when /dev/kvm opens.
+    {
+        let region = [0u8; 31];
+        let raw = ffi_shim::yakuza_ffi_kvm_set_memory_region(0, &region);
+        cases.check(
+            "a memory region of the wrong length is EINVAL before any ioctl",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let mut exit_bytes: Vec<u8> = vec![0; 3];
+        let raw = ffi_shim::yakuza_ffi_kvm_run(0, &mut exit_bytes);
+        cases.check(
+            "a KVM_RUN exit structure of the wrong length is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let spec = [0u8; 23];
+        let raw = ffi_shim::yakuza_ffi_kvm_ioeventfd(0, 0, &spec);
+        cases.check(
+            "an ioeventfd spec of the wrong length is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+    }
+    {
+        let mut kvm: i32 = -1;
+        let raw = ffi_shim::yakuza_ffi_kvm_open(&mut kvm);
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                let mut version: u32 = 0;
+                let raw = ffi_shim::yakuza_ffi_kvm_api_version(kvm, &mut version);
+                cases.check("KVM_GET_API_VERSION is 12", is_success(raw) && version == 12);
+                let mut vm: i32 = -1;
+                let raw = ffi_shim::yakuza_ffi_kvm_create_vm(kvm, &mut vm);
+                cases.check("KVM_CREATE_VM succeeds", is_success(raw) && vm >= 0);
+                if vm >= 0 {
+                    let mut vcpu: i32 = -1;
+                    let raw = ffi_shim::yakuza_ffi_kvm_create_vcpu(vm, 0, &mut vcpu);
+                    cases.check("KVM_CREATE_VCPU succeeds", is_success(raw) && vcpu >= 0);
+                    if vcpu >= 0 {
+                        let _ = ffi_shim::yakuza_ffi_close(vcpu);
+                    }
+                    let _ = ffi_shim::yakuza_ffi_close(vm);
+                }
+                let _ = ffi_shim::yakuza_ffi_close(kvm);
+            }
+            ffi::Errno::NoDevice | ffi::Errno::Access | ffi::Errno::Unknown(_) => {
+                cases.note("KVM device cases", "/dev/kvm does not open on this host; the refusal decoded losslessly");
+            }
+            _ => cases.check("KVM device cases", false),
+        }
+    }
+
+    // FD passing over a socket pair created natively (the socket is
+    // std's; only the ancillary data crosses the layer, §1.2(d)).
+    {
+        let (a, b) = UnixStream::pair().expect("a socket pair for fd passing");
+        let mut count: u32 = 0;
+        let raw = ffi_shim::yakuza_ffi_send_fds(a.as_raw_fd(), &[], &mut count);
+        cases.check(
+            "sending no descriptors is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let path = std::env::temp_dir().join(format!("yakuza-ffi-fdpass-{}", process::id()));
+        fs::write(&path, b"yakuza-fd-passing").expect("the file whose descriptor is passed");
+        let file = fs::File::open(&path).expect("the file opens");
+        let raw = ffi_shim::yakuza_ffi_send_fds(a.as_raw_fd(), &[file.as_raw_fd()], &mut count);
+        cases.check("send_fds sends one descriptor", is_success(raw) && count == 1);
+        let mut received: Vec<i32> = vec![-1];
+        let mut got: u32 = 0;
+        let raw = ffi_shim::yakuza_ffi_recv_fds(b.as_raw_fd(), &mut received, &mut got);
+        let ok = is_success(raw) && got == 1 && received[0] >= 0;
+        cases.check("recv_fds receives one descriptor", ok);
+        if ok {
+            let mut passed = unsafe { fs::File::from_raw_fd(received[0]) };
+            let mut text = String::new();
+            let read = passed.read_to_string(&mut text);
+            cases.check(
+                "the received descriptor reads the file it names",
+                read.is_ok() && text == "yakuza-fd-passing",
+            );
+            let _ = passed.seek(SeekFrom::Start(0));
+        }
+        drop(file);
+        let _ = fs::remove_file(&path);
+    }
+
+    println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
+    cases.failures
+}
+
+fn main() {
+    process::exit(run() as i32);
+}

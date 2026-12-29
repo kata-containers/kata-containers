@@ -1,0 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The shim's contracts live on the declarations in src/lib.rt, where the
+-- verdict lists them as axioms; this file states nothing further.

@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Tagged manual: excluded from //... on purpose. CI builds this target
+# alone and requires the build to FAIL (the contract is false).
+rattle_library(
+    name = "ffi_false_contract",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

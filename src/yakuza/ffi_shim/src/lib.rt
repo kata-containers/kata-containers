@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! FFI-SHIM declarations: the listed foreign calls of the Phase 16
+//! foreign-function layer (`.planning/phase-16-plan.md` §1.2, §1.3),
+//! one declaration per entry in `FFI-LIST.txt`, implemented by the C in
+//! this crate's `ffi_shim.c` — the smallest code that can perform them.
+//!
+//! Every contract below is an axiom of any program that uses this
+//! crate, and the verdict lists it in that program's `.axioms` file
+//! (§2.4). Read each as the logic reads it:
+//!
+//! - The result is the raw `errno` value of the operation, as a `u32`:
+//!   0 is success and any other value is the error itself, unmapped.
+//!   Linux errno values are small; the bound `result < 4096` is the
+//!   shim's own guarantee, and the proved side (`ffi::decode_errno`)
+//!   decodes every value in that range losslessly, named or `Unknown`.
+//! - An output parameter is written only on success (result 0). On an
+//!   error the caller's value is unchanged, so a caller can preset a
+//!   sentinel and must still account for both slots (§2.2).
+//! - Byte buffers cross as borrow-only slices, valid for the call
+//!   (§2.3). No reference, borrow or callback crosses into the shim
+//!   and outlives a call, and nothing in the shim calls back into
+//!   Rattle code: the boundary is one-way (§1.2(f), gap G2).
+//! - The shim never panics, unwinds or jumps past a Rattle frame
+//!   (§2.1); process start is spawn-from-the-shim, never a fork that
+//!   returns into Rattle code (gap G6).
+//!
+//! Process start takes the wire form the proved side checks with
+//! `ffi::spawn_path_valid`: the path is a NUL-terminated byte string,
+//! and the arguments are NUL-terminated strings laid end to end, ended
+//! by an empty string or by the end of the buffer (an empty buffer is
+//! no arguments). The environment is the caller's own, inherited.
+
+#![targets("x86_64-linux")]
+#![total]
+
+unsafe extern "C" {
+    /// The layer's version: 1.
+    #[total]
+    pub safe fn yakuza_ffi_version() -> u32
+        ensures { result ≡ 1 };
+
+    /// Spawns one process (posix_spawn on the foreign side) and
+    /// returns a pidfd-style handle in `out_pidfd`: a descriptor that
+    /// names this process alone, never a bare pid.
+    #[total]
+    pub safe fn yakuza_ffi_spawn(path: &[u8], args: &[u8], out_pidfd: &mut i32) -> u32
+        ensures { result < 4096 };
+
+    /// Confine-and-exec: one container start as one operation. The
+    /// child applies, in the shim's one audited order, the confinement
+    /// named by `flags` (the bits `ffi::confine_flags_valid` admits:
+    /// 1 mount ns, 2 network ns, 4 PID ns, 8 user ns, 16
+    /// no-new-privs, 32 drop privileges) and then execs the program.
+    /// Returns a pidfd-style handle in `out_pidfd`.
+    #[total]
+    pub safe fn yakuza_ffi_confine_and_exec(path: &[u8], args: &[u8], flags: u32, out_pidfd: &mut i32) -> u32
+        ensures { result < 4096 };
+
+    /// Waits for the process a pidfd names and fills the 8-byte exit
+    /// structure `ffi::parse_exit` decodes (kind, core bit, code or
+    /// signal). `out_status` must have room for exactly 8 bytes.
+    #[total]
+    pub safe fn yakuza_ffi_wait(pidfd: i32, out_status: &mut [u8]) -> u32
+        ensures { result < 4096 };
+
+    /// The one listed close for every handle the layer hands out.
+    #[total]
+    pub safe fn yakuza_ffi_close(fd: i32) -> u32
+        ensures { result < 4096 };
+
+    /// Maps `len` bytes of anonymous memory with protection `prot`
+    /// (the platform's PROT_* bits) and returns its address. The
+    /// mapping is owned by the foreign side until `yakuza_ffi_munmap`.
+    #[total]
+    pub safe fn yakuza_ffi_mmap_anon(len: usize, prot: u32, out_addr: &mut usize) -> u32
+        ensures { result < 4096 };
+
+    /// Maps `len` bytes of the file `fd` names, at `offset`, shared,
+    /// with protection `prot`. Same ownership as the anonymous map.
+    #[total]
+    pub safe fn yakuza_ffi_mmap_file(fd: i32, offset: u64, len: usize, prot: u32, out_addr: &mut usize) -> u32
+        ensures { result < 4096 };
+
+    /// Unmaps a mapping one of the map operations made.
+    #[total]
+    pub safe fn yakuza_ffi_munmap(addr: usize, len: usize) -> u32
+        ensures { result < 4096 };
+
+    /// Changes the protection of a mapping the layer made.
+    #[total]
+    pub safe fn yakuza_ffi_mprotect(addr: usize, len: usize, prot: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Opens `/dev/kvm` and returns its descriptor.
+    #[total]
+    pub safe fn yakuza_ffi_kvm_open(out_fd: &mut i32) -> u32
+        ensures { result < 4096 };
+
+    /// The KVM API version of an open KVM descriptor.
+    #[total]
+    pub safe fn yakuza_ffi_kvm_api_version(fd: i32, out_version: &mut u32) -> u32
+        ensures { result < 4096 };
+
+    /// Creates a VM on an open KVM descriptor; the VM's descriptor is
+    /// a new owned handle.
+    #[total]
+    pub safe fn yakuza_ffi_kvm_create_vm(fd: i32, out_vmfd: &mut i32) -> u32
+        ensures { result < 4096 };
+
+    /// Creates vCPU `vcpu_id` on a VM; its descriptor is a new owned
+    /// handle.
+    #[total]
+    pub safe fn yakuza_ffi_kvm_create_vcpu(vmfd: i32, vcpu_id: u32, out_cpufd: &mut i32) -> u32
+        ensures { result < 4096 };
+
+    /// Registers one guest memory region on a VM. The region crosses
+    /// as the 32 fixed bytes documented in `ffi_shim.c` (slot, flags,
+    /// guest_phys_addr, memory_size, userspace_addr).
+    #[total]
+    pub safe fn yakuza_ffi_kvm_set_memory_region(vmfd: i32, region: &[u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Runs a vCPU until it exits, and fills the 4-byte exit structure
+    /// `ffi::parse_kvm_exit` decodes. A failed run (for example a
+    /// signal) is the returned errno, not an exit. `out_exit` must
+    /// have room for exactly 4 bytes.
+    #[total]
+    pub safe fn yakuza_ffi_kvm_run(cpufd: i32, out_exit: &mut [u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Sets one IRQ line on a VM to `level` (0 or 1).
+    #[total]
+    pub safe fn yakuza_ffi_kvm_irq_line(vmfd: i32, irq: u32, level: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Registers the eventfd `fd` as an ioeventfd on a VM. The
+    /// registration crosses as the 24 fixed bytes documented in
+    /// `ffi_shim.c` (addr, len, flags, datamatch).
+    #[total]
+    pub safe fn yakuza_ffi_kvm_ioeventfd(vmfd: i32, fd: i32, spec: &[u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Registers the eventfd `fd` as an irqfd for `gsi` on a VM.
+    #[total]
+    pub safe fn yakuza_ffi_kvm_irqfd(vmfd: i32, fd: i32, gsi: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Sends the descriptors in `fds` over the socket `sock`
+    /// (SCM_RIGHTS). The receiver owns the descriptors it receives;
+    /// the sender keeps its own. `out_count` counts what was sent.
+    #[total]
+    pub safe fn yakuza_ffi_send_fds(sock: i32, fds: &[i32], out_count: &mut u32) -> u32
+        ensures { result < 4096 };
+
+    /// Receives descriptors over the socket `sock` (SCM_RIGHTS) into
+    /// `out_fds`, at most as many as it holds; `out_count` counts what
+    /// arrived. The received descriptors are owned by the receiver.
+    #[total]
+    pub safe fn yakuza_ffi_recv_fds(sock: i32, out_fds: &mut [i32], out_count: &mut u32) -> u32
+        ensures { result < 4096 };
+}

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The deliberately false contract (plan §5.2, the Phase 3 pattern).
+//!
+//! `increment` adds one; its contract says it adds two. No proof can
+//! discharge that, so building this crate must fail — and that failure
+//! is the test: `toolchain/test-ffi-false-contract.sh` builds it in CI
+//! and requires the build to fail. The crate is tagged `manual`, so
+//! the ordinary `//...` build never sees it; if the false contract
+//! ever starts passing, the leg that builds it goes red, which is the
+//! point: a proof system that accepts this accepts anything.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// Adds one — while its contract claims it adds two.
+pub fn increment(x: u32) -> u32
+    ensures { result ≡ specs.incremented x }
+{
+    x + 1
+}

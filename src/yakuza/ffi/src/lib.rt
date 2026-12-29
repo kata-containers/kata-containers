@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! FFI-PROVED: the proved half of the Phase 16 foreign-function layer
+//! (`.planning/phase-16-plan.md` §1.3, §2).
+//!
+//! This crate crosses no boundary itself. It holds the marshalling and
+//! decoding that proved code does around the listed foreign calls in
+//! `ffi_shim`: the lossless integer error model (§2.2 — errors cross as
+//! raw `errno` values in a `u32`, never as enums, and decode
+//! exhaustively, with any unnamed value carried as `Unknown(raw)`),
+//! the fixed-layout byte structures for process exit and `KVM_RUN`
+//! exits (§2.2), the `sockaddr_vm` byte marshalling (§1.2(d), gap G5),
+//! the confinement-flag validation (§1.2(a)) and the owned-handle state
+//! machine (§2.3 — a second close, or a use after close, is a value the
+//! caller can see, never a trap). Every function is total: malformed
+//! bytes from the foreign side decode to a named `Invalid`/`Unknown`
+//! case, never to an abort (§2.1).
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// An OS error, decoded losslessly from the raw `errno` value that
+/// crossed the boundary. `Unknown` carries the number itself, so no
+/// error is ever collapsed to a generic failure (§2.2).
+#[derive(Clone, Copy)]
+pub enum Errno {
+    Success,
+    NoEntry,
+    NoProcess,
+    Interrupted,
+    Io,
+    BadFd,
+    Again,
+    NoMemory,
+    Access,
+    Busy,
+    Exist,
+    IsDir,
+    NoDevice,
+    NotDir,
+    Invalid,
+    NoSpace,
+    Range,
+    NoSys,
+    NotSupported,
+    Unknown(u32),
+}
+
+/// Decodes one raw error value. Zero is success; each errno the layer's
+/// operations can produce has a named case; anything else is
+/// `Unknown(raw)` with the number preserved.
+pub fn decode_errno(raw: u32) -> Errno
+    ensures { result ≡ specs.errno raw }
+{
+    if raw == 0 {
+        Errno::Success
+    } else if raw == 2 {
+        Errno::NoEntry
+    } else if raw == 3 {
+        Errno::NoProcess
+    } else if raw == 4 {
+        Errno::Interrupted
+    } else if raw == 5 {
+        Errno::Io
+    } else if raw == 9 {
+        Errno::BadFd
+    } else if raw == 11 {
+        Errno::Again
+    } else if raw == 12 {
+        Errno::NoMemory
+    } else if raw == 13 {
+        Errno::Access
+    } else if raw == 16 {
+        Errno::Busy
+    } else if raw == 17 {
+        Errno::Exist
+    } else if raw == 19 {
+        Errno::NoDevice
+    } else if raw == 20 {
+        Errno::NotDir
+    } else if raw == 21 {
+        Errno::IsDir
+    } else if raw == 22 {
+        Errno::Invalid
+    } else if raw == 28 {
+        Errno::NoSpace
+    } else if raw == 34 {
+        Errno::Range
+    } else if raw == 38 {
+        Errno::NoSys
+    } else if raw == 95 {
+        Errno::NotSupported
+    } else {
+        Errno::Unknown(raw)
+    }
+}
+
+/// Whether a raw error value is success.
+pub fn errno_is_ok(raw: u32) -> bool
+    ensures { result ≡ specs.errno_ok raw }
+{
+    raw == 0
+}
+
+/// A process exit, decoded from the fixed 8-byte structure the foreign
+/// side fills (§2.2): byte 0 is the kind (1 exited, 2 signalled),
+/// byte 1 is the core-dump bit (0 or 1, meaningful only for a signal),
+/// bytes 2–3 are the exit code or the signal number, most significant
+/// byte first, and bytes 4–7 are zero. Anything else is `Invalid`.
+#[derive(Clone, Copy)]
+pub enum ExitState {
+    ExitInvalid,
+    Exited(u16),
+    Signalled(u16),
+}
+
+/// Decodes one exit structure, totally: a short, long or malformed
+/// structure is `Invalid`, never a trap.
+pub fn parse_exit(bytes: &[u8]) -> ExitState
+    ensures { result ≡ specs.exit bytes.now }
+{
+    if bytes.len() != 8 {
+        return ExitState::ExitInvalid;
+    }
+    if bytes[4] != 0 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 {
+        return ExitState::ExitInvalid;
+    }
+    if bytes[1] != 0 && bytes[1] != 1 {
+        return ExitState::ExitInvalid;
+    }
+    let code = (bytes[2] as u16) * 256 + (bytes[3] as u16);
+    if bytes[0] == 1 {
+        if bytes[1] == 0 {
+            ExitState::Exited(code)
+        } else {
+            ExitState::ExitInvalid
+        }
+    } else if bytes[0] == 2 {
+        ExitState::Signalled(code)
+    } else {
+        ExitState::ExitInvalid
+    }
+}
+
+/// Whether an exit structure says the process dumped core: a signalled
+/// exit (kind 2) with the core bit set. Any other bytes say no.
+pub fn exit_core_dumped(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.core_dumped bytes.now }
+{
+    bytes.len() == 8 && bytes[0] == 2 && bytes[1] == 1
+}
+
+/// A `KVM_RUN` exit, decoded from the fixed 4-byte structure the
+/// foreign side fills: byte 0 is the exit reason (the `KVM_EXIT_*`
+/// number) and bytes 1–3 are zero. The architecture payload of an exit
+/// is consumer work (Phases 19/20); this layer names the reason.
+#[derive(Clone, Copy)]
+pub enum KvmExit {
+    KvmInvalid,
+    KvmIo,
+    KvmHypercall,
+    KvmHlt,
+    KvmMmio,
+    KvmShutdown,
+    KvmFailEntry,
+    KvmIntr,
+    KvmUnknown(u32),
+}
+
+/// Decodes one `KVM_RUN` exit structure, totally.
+pub fn parse_kvm_exit(bytes: &[u8]) -> KvmExit
+    ensures { result ≡ specs.kvm_exit bytes.now }
+{
+    if bytes.len() != 4 {
+        return KvmExit::KvmInvalid;
+    }
+    if bytes[1] != 0 || bytes[2] != 0 || bytes[3] != 0 {
+        return KvmExit::KvmInvalid;
+    }
+    if bytes[0] == 2 {
+        KvmExit::KvmIo
+    } else if bytes[0] == 3 {
+        KvmExit::KvmHypercall
+    } else if bytes[0] == 5 {
+        KvmExit::KvmHlt
+    } else if bytes[0] == 6 {
+        KvmExit::KvmMmio
+    } else if bytes[0] == 8 {
+        KvmExit::KvmShutdown
+    } else if bytes[0] == 9 {
+        KvmExit::KvmFailEntry
+    } else if bytes[0] == 10 {
+        KvmExit::KvmIntr
+    } else {
+        KvmExit::KvmUnknown(bytes[0] as u32)
+    }
+}
+
+/// The bytes of a `sockaddr_vm` for one vsock address (§1.2(d), gap
+/// G5): the socket itself is native, the marshalling is proved byte
+/// work. Layout, all little-endian as the kernel reads it on x86-64:
+/// family `AF_VSOCK` (40) as a `u16`, one reserved `u16`, the port as
+/// a `u32`, the CID as a `u32`, one flags byte and three zero bytes.
+pub fn sockaddr_vm(port: u32, cid: u32) -> Vec<u8>
+    ensures { result ≡ specs.vm_bytes port cid }
+{
+    let mut bytes = Vec::new();
+    bytes.push(40);
+    bytes.push(0);
+    bytes.push(0);
+    bytes.push(0);
+    bytes.push((port % 256) as u8);
+    bytes.push(((port / 256) % 256) as u8);
+    bytes.push(((port / 65536) % 256) as u8);
+    bytes.push(((port / 16777216) % 256) as u8);
+    bytes.push((cid % 256) as u8);
+    bytes.push(((cid / 256) % 256) as u8);
+    bytes.push(((cid / 65536) % 256) as u8);
+    bytes.push(((cid / 16777216) % 256) as u8);
+    bytes.push(0);
+    bytes.push(0);
+    bytes.push(0);
+    bytes.push(0);
+    bytes
+}
+
+/// The confinement flags of one confine-and-exec request (§1.2(a)).
+/// The bits are the layer's own, assigned in `ffi_shim`'s contract:
+/// 1 new mount namespace, 2 new network namespace, 4 new PID
+/// namespace, 8 new user namespace, 16 no-new-privs, 32 drop
+/// capabilities and the caller's privileges. The known bits are
+/// exactly the low six, so a request is valid iff it names no other.
+pub const CONFINE_KNOWN_LIMIT: u32 = 64;
+
+/// Whether a confinement-flag word names only known operations. The
+/// proved side checks this before the word crosses the boundary; an
+/// invalid word never reaches the foreign side.
+pub fn confine_flags_valid(flags: u32) -> bool
+    ensures { result ≡ specs.confine_ok flags }
+{
+    flags < CONFINE_KNOWN_LIMIT
+}
+
+/// Whether a spawn path is in the form the foreign side takes: a
+/// non-empty byte string of at most 4096 bytes, ending in a NUL. The
+/// foreign side reads the path up to the first NUL.
+pub fn spawn_path_valid(path: &[u8]) -> bool
+    ensures { result ≡ specs.spawn_path_ok path.now }
+{
+    if path.is_empty() {
+        return false;
+    }
+    if path.len() > 4096 {
+        return false;
+    }
+    path[path.len() - 1] == 0
+}
+
+/// An owned descriptor or handle on the proved side (§2.3): one owner,
+/// closed exactly once by the listed close operation. The state is a
+/// value, so a second close or a use after close is representable and
+/// answerable, in the same way a malformed verdict frame is a `Deny`
+/// rather than a trap.
+#[derive(Clone, Copy)]
+pub enum Handle {
+    Open(u32),
+    Closed,
+}
+
+/// The descriptor a handle owns, if it is still open.
+pub fn handle_fd(handle: Handle) -> Option<u32>
+    ensures { result ≡ specs.handle_fd handle }
+{
+    match handle {
+        Handle::Open(fd) => Some(fd),
+        Handle::Closed => None,
+    }
+}
+
+/// The handle after a close: always `Closed`.
+pub fn handle_after_close(handle: Handle) -> Handle
+    ensures { result ≡ specs.handle_closed handle }
+{
+    match handle {
+        Handle::Open(_) => Handle::Closed,
+        Handle::Closed => Handle::Closed,
+    }
+}
+
+/// Whether a close actually closed something: true exactly when the
+/// handle was open. A second close reports false, and the caller must
+/// account for it — it is how a double close is caught.
+pub fn handle_close_reported(handle: Handle) -> bool
+    ensures { result ≡ specs.handle_reported handle }
+{
+    match handle {
+        Handle::Open(_) => true,
+        Handle::Closed => false,
+    }
+}
+
+#[test]
+fn errno_decoding_is_lossless() {
+    assert!(matches!(decode_errno(0), Errno::Success));
+    assert!(matches!(decode_errno(2), Errno::NoEntry));
+    assert!(matches!(decode_errno(13), Errno::Access));
+    assert!(matches!(decode_errno(19), Errno::NoDevice));
+    assert!(matches!(decode_errno(38), Errno::NoSys));
+    match decode_errno(4242) {
+        Errno::Unknown(raw) => assert!(raw == 4242),
+        _ => panic!(),
+    }
+    assert!(errno_is_ok(0));
+    assert!(!errno_is_ok(22));
+}
+
+#[test]
+fn exit_structures_decode_totally() {
+    assert!(matches!(parse_exit(&[1, 0, 0, 7, 0, 0, 0, 0]), ExitState::Exited(7)));
+    assert!(matches!(parse_exit(&[2, 1, 0, 9, 0, 0, 0, 0]), ExitState::Signalled(9)));
+    assert!(exit_core_dumped(&[2, 1, 0, 9, 0, 0, 0, 0]));
+    assert!(!exit_core_dumped(&[2, 0, 0, 9, 0, 0, 0, 0]));
+    assert!(matches!(parse_exit(&[]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[1, 0, 0, 7]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[1, 0, 0, 7, 0, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[1, 1, 0, 7, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[3, 0, 0, 7, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[2, 2, 0, 9, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[2, 1, 0, 9, 1, 0, 0, 0]), ExitState::ExitInvalid));
+}
+
+#[test]
+fn kvm_exit_structures_decode_totally() {
+    assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0]), KvmExit::KvmIo));
+    assert!(matches!(parse_kvm_exit(&[6, 0, 0, 0]), KvmExit::KvmMmio));
+    assert!(matches!(parse_kvm_exit(&[8, 0, 0, 0]), KvmExit::KvmShutdown));
+    match parse_kvm_exit(&[99, 0, 0, 0]) {
+        KvmExit::KvmUnknown(reason) => assert!(reason == 99),
+        _ => panic!(),
+    }
+    assert!(matches!(parse_kvm_exit(&[2, 0, 0]), KvmExit::KvmInvalid));
+    assert!(matches!(parse_kvm_exit(&[2, 1, 0, 0]), KvmExit::KvmInvalid));
+}
+
+#[test]
+fn vsock_addresses_marshal_byte_exactly() {
+    let bytes = sockaddr_vm(1024, 3);
+    assert!(bytes.len() == 16);
+    assert!(bytes[0] == 40 && bytes[1] == 0);
+    assert!(bytes[4] == 0 && bytes[5] == 4 && bytes[6] == 0 && bytes[7] == 0);
+    assert!(bytes[8] == 3 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0);
+    assert!(bytes[12] == 0 && bytes[15] == 0);
+}
+
+#[test]
+fn confinement_and_spawn_forms_are_checked() {
+    assert!(confine_flags_valid(0));
+    assert!(confine_flags_valid(63));
+    assert!(!confine_flags_valid(64));
+    assert!(!confine_flags_valid(4294967295));
+    assert!(spawn_path_valid(b"/bin/true\0"));
+    assert!(!spawn_path_valid(b""));
+    assert!(!spawn_path_valid(b"/bin/true"));
+}
+
+#[test]
+fn handles_close_exactly_once() {
+    let handle = Handle::Open(7);
+    assert!(handle_fd(handle) == Some(7));
+    assert!(handle_close_reported(handle));
+    let closed = handle_after_close(handle);
+    assert!(handle_fd(closed).is_none());
+    assert!(!handle_close_reported(closed));
+    assert!(matches!(handle_after_close(closed), Handle::Closed));
+}

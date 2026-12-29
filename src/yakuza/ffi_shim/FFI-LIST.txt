@@ -1,0 +1,27 @@
+# FFI-LIST — the Phase 16 foreign-function inventory as data (plan §1.3).
+# One line per foreign call: name, contract reference, test reference.
+# toolchain/check-ffi-list.sh requires this list, the extern declarations
+# in ffi_shim/src/lib.rt and the .axioms output of the ffi_probe verdict
+# to name exactly the same set (RTL-03 made mechanical). A foreign call
+# that is not listed here is not part of the layer (plan §2.4).
+# name                          contract (ffi_shim/src/lib.rt)   test (toolchain/test-ffi.sh via ffi_selftest / ffi_probe)
+yakuza_ffi_version              lib.rt:yakuza_ffi_version        ffi_probe step 1, ffi_selftest
+yakuza_ffi_spawn                lib.rt:yakuza_ffi_spawn          ffi_selftest spawn/wait, ffi_probe step 2
+yakuza_ffi_confine_and_exec     lib.rt:yakuza_ffi_confine_and_exec ffi_selftest confine flags 0
+yakuza_ffi_wait                 lib.rt:yakuza_ffi_wait           ffi_selftest spawn/wait
+yakuza_ffi_close                lib.rt:yakuza_ffi_close          ffi_selftest, ffi_probe
+yakuza_ffi_mmap_anon            lib.rt:yakuza_ffi_mmap_anon      ffi_selftest mmap, ffi_probe
+yakuza_ffi_mmap_file            lib.rt:yakuza_ffi_mmap_file      ffi_selftest mmap_file
+yakuza_ffi_munmap               lib.rt:yakuza_ffi_munmap         ffi_selftest mmap, ffi_probe
+yakuza_ffi_mprotect             lib.rt:yakuza_ffi_mprotect       ffi_selftest mmap, ffi_probe
+yakuza_ffi_kvm_open             lib.rt:yakuza_ffi_kvm_open       ffi_selftest kvm, ffi_probe
+yakuza_ffi_kvm_api_version      lib.rt:yakuza_ffi_kvm_api_version ffi_selftest kvm (when /dev/kvm opens)
+yakuza_ffi_kvm_create_vm        lib.rt:yakuza_ffi_kvm_create_vm  ffi_selftest kvm (when /dev/kvm opens)
+yakuza_ffi_kvm_create_vcpu      lib.rt:yakuza_ffi_kvm_create_vcpu ffi_selftest kvm (when /dev/kvm opens)
+yakuza_ffi_kvm_set_memory_region lib.rt:yakuza_ffi_kvm_set_memory_region ffi_selftest kvm (bad-length case always; region case when /dev/kvm opens)
+yakuza_ffi_kvm_run              lib.rt:yakuza_ffi_kvm_run        ffi_selftest kvm (bad-length case always)
+yakuza_ffi_kvm_irq_line         lib.rt:yakuza_ffi_kvm_irq_line   ffi_selftest kvm (when /dev/kvm opens)
+yakuza_ffi_kvm_ioeventfd        lib.rt:yakuza_ffi_kvm_ioeventfd  ffi_selftest kvm (bad-length case always)
+yakuza_ffi_kvm_irqfd            lib.rt:yakuza_ffi_kvm_irqfd      ffi_selftest kvm (when /dev/kvm opens)
+yakuza_ffi_send_fds             lib.rt:yakuza_ffi_send_fds       ffi_selftest fd passing
+yakuza_ffi_recv_fds             lib.rt:yakuza_ffi_recv_fds       ffi_selftest fd passing

@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# The proved carrier of the layer's axioms. Its verdict lists every
+# foreign contract it assumes in ffi_probe.verdict.axioms, which
+# toolchain/check-ffi-list.sh diffs against ffi_shim/FFI-LIST.txt.
+rattle_binary(
+    name = "ffi_probe",
+    axioms = ["ffi_shim::*"],
+    cc_deps = [],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ffi",
+        "//ffi_shim",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "ffi_probe_test",
+    crate = ":ffi_probe",
+    proved = False,
+)

@@ -1,0 +1,106 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the FFI marshalling core promises. This file and the contracts in
+-- src/ are the claim; proofs/ only shows that the code meets it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌
+from Rattle.ffi.types use Access, Again, BadFd, Busy, Closed, Errno, Exist, ExitInvalid, ExitState, Exited, Handle, Interrupted, Invalid, Io, IsDir, KvmExit, KvmFailEntry, KvmHlt, KvmHypercall, KvmIntr, KvmInvalid, KvmIo, KvmMmio, KvmShutdown, KvmUnknown, NoDevice, NoEntry, NoMemory, NoProcess, NoSpace, NoSys, NotDir, NotSupported, Open, Range, Signalled, Success, Unknown
+
+-- The lossless error decoding: zero is success, each named errno has its
+-- case, and any other value keeps its number under `Unknown`.
+abbrev pub errno : ℕ → Errno
+errno raw =
+  cond (eqb raw 0) Success
+  (cond (eqb raw 2) NoEntry
+  (cond (eqb raw 3) NoProcess
+  (cond (eqb raw 4) Interrupted
+  (cond (eqb raw 5) Io
+  (cond (eqb raw 9) BadFd
+  (cond (eqb raw 11) Again
+  (cond (eqb raw 12) NoMemory
+  (cond (eqb raw 13) Access
+  (cond (eqb raw 16) Busy
+  (cond (eqb raw 17) Exist
+  (cond (eqb raw 19) NoDevice
+  (cond (eqb raw 20) NotDir
+  (cond (eqb raw 21) IsDir
+  (cond (eqb raw 22) Invalid
+  (cond (eqb raw 28) NoSpace
+  (cond (eqb raw 34) Range
+  (cond (eqb raw 38) NoSys
+  (cond (eqb raw 95) NotSupported
+    (Unknown raw)))))))))))))))))))
+
+abbrev pub errno_ok : ℕ → Bool
+errno_ok raw = eqb raw 0
+
+-- An exit structure is exactly eight bytes: kind, core bit, the code or
+-- signal most significant byte first, then four zero bytes. An exited
+-- process (kind 1) has no core bit; a signalled one (kind 2) may.
+abbrev pub exit : List ℕ → ExitState
+exit (kind ∷ core ∷ high ∷ low ∷ a ∷ b ∷ c ∷ d ∷ []) =
+  cond (eqb a 0 && eqb b 0 && eqb c 0 && eqb d 0)
+    (cond (eqb kind 1)
+      (cond (eqb core 0) (Exited (high * 256 + low)) ExitInvalid)
+      (cond (eqb kind 2)
+        (cond (eqb core 0 || eqb core 1) (Signalled (high * 256 + low)) ExitInvalid)
+        ExitInvalid))
+    ExitInvalid
+exit _ = ExitInvalid
+
+abbrev pub core_dumped : List ℕ → Bool
+core_dumped bytes =
+  cond (eqb (length bytes) 8)
+    (eqb (get_or bytes 0 0) 2 && eqb (get_or bytes 1 0) 1)
+    false
+
+-- A `KVM_RUN` exit structure is exactly four bytes: the reason, then
+-- three zero bytes.
+abbrev pub kvm_exit : List ℕ → KvmExit
+kvm_exit (reason ∷ a ∷ b ∷ c ∷ []) =
+  cond (eqb a 0 && eqb b 0 && eqb c 0)
+    (cond (eqb reason 2) KvmIo
+    (cond (eqb reason 3) KvmHypercall
+    (cond (eqb reason 5) KvmHlt
+    (cond (eqb reason 6) KvmMmio
+    (cond (eqb reason 8) KvmShutdown
+    (cond (eqb reason 9) KvmFailEntry
+    (cond (eqb reason 10) KvmIntr
+      (KvmUnknown reason))))))))
+    KvmInvalid
+kvm_exit _ = KvmInvalid
+
+-- The `sockaddr_vm` bytes: family 40, a reserved zero word, the port and
+-- the CID each least significant byte first, then four zero bytes.
+abbrev pub vm_bytes : ℕ → ℕ → List ℕ
+vm_bytes port cid =
+  40 ∷ 0 ∷ 0 ∷ 0 ∷
+  (port % 256) ∷ ((port / 256) % 256) ∷ ((port / 65536) % 256) ∷ ((port / 16777216) % 256) ∷
+  (cid % 256) ∷ ((cid / 256) % 256) ∷ ((cid / 65536) % 256) ∷ ((cid / 16777216) % 256) ∷
+  0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+-- The known confinement bits are the low six.
+abbrev pub confine_ok : ℕ → Bool
+confine_ok flags = ltb flags 64
+
+-- A spawn path is non-empty, at most 4096 bytes, and ends in a NUL.
+abbrev pub spawn_path_ok : List ℕ → Bool
+spawn_path_ok path =
+  cond (ltb 0 (length path) && leb (length path) 4096)
+    (eqb (get_or path (length path - 1) 1) 0)
+    false
+
+abbrev pub handle_fd : Handle → Option ℕ
+handle_fd (Open fd) = Some fd
+handle_fd Closed = None
+
+abbrev pub handle_closed : Handle → Handle
+handle_closed _ = Closed
+
+abbrev pub handle_reported : Handle → Bool
+handle_reported (Open _) = true
+handle_reported Closed = false

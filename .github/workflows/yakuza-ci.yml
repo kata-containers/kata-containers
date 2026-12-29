@@ -97,6 +97,16 @@ jobs:
       # Building checks every proof; testing runs the crates' tests and the toolchain's own.
       - run: bazel --bazelrc="$PWD/user.bazelrc" build //...
       - run: bazel --bazelrc="$PWD/user.bazelrc" test //...
+      # Phase 16 (plan §5.2): the FFI legs. The list leg diffs FFI-LIST, the
+      # declarations and the ffi_probe verdict's .axioms; the test leg runs the
+      # proved probe and the self-test against the real foreign side; the
+      # false-contract leg requires the deliberately false contract to fail.
+      - name: Check the FFI list against the declarations and the axioms
+        run: toolchain/check-ffi-list.sh "$PWD/bazel-bin/ffi_probe/ffi_probe.verdict.axioms"
+      - name: Run the FFI probe and self-test
+        run: toolchain/test-ffi.sh
+      - name: Require the deliberately false FFI contract to fail
+        run: toolchain/test-ffi-false-contract.sh
       # The server that a gated guest image installs (tools/osbuilder, YAKUZA_VERDICTD): the very
       # binary that was just built, proved and tested.
       - run: install -D -m0755 bazel-bin/verdictd/verdictd "$RUNNER_TEMP/dist/yakuza-verdictd"

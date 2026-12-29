@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The proved program that carries the FFI layer's axioms: it calls
+//! the listed foreign operations whose observable cases hold on any
+//! host (the shim's version, a spawn and wait, an anonymous mapping,
+//! and a KVM open that may honestly fail), through the proved decoding
+//! in `ffi`. Its verdict's `.axioms` file is the set of foreign
+//! contracts the program rests on, and CI diffs that set against
+//! `ffi_shim/FFI-LIST.txt` (plan §5.2, the FFI list leg).
+//!
+//! The full per-operation cases — KVM with a device present, fd
+//! passing, confinement — are `ffi_selftest`'s, and the exhaustive
+//! boundary tests are unit 16-03's. This program is the scaffolding
+//! smoke: if a step's decoded result is not the one named, it exits
+//! with that step's number plus ten, and CI fails.
+
+#![targets("x86_64-linux")]
+#![total]
+
+fn main() -> u8 {
+    // 1: the shim is the layer this crate lists.
+    if ffi_shim::yakuza_ffi_version() != 1 {
+        return 11;
+    }
+    // 2: spawn /bin/true and wait for its exit.
+    let mut pidfd: i32 = -1;
+    let raw = ffi_shim::yakuza_ffi_spawn(b"/bin/true\0", b"", &mut pidfd);
+    if !matches!(ffi::decode_errno(raw), ffi::Errno::Success) {
+        return 12;
+    }
+    if pidfd < 0 {
+        return 13;
+    }
+    let mut status: Vec<u8> = Vec::new();
+    status.push(0);
+    status.push(0);
+    status.push(0);
+    status.push(0);
+    status.push(0);
+    status.push(0);
+    status.push(0);
+    status.push(0);
+    let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+    if !matches!(ffi::decode_errno(raw), ffi::Errno::Success) {
+        return 14;
+    }
+    if !matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)) {
+        return 15;
+    }
+    if !matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::Success) {
+        return 16;
+    }
+    // 3: an anonymous mapping, reprotected, then unmapped.
+    let mut addr: usize = 0;
+    let raw = ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut addr);
+    if !matches!(ffi::decode_errno(raw), ffi::Errno::Success) {
+        return 17;
+    }
+    if addr == 0 {
+        return 18;
+    }
+    if !matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_mprotect(addr, 4096, 1)), ffi::Errno::Success) {
+        return 19;
+    }
+    if !matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_munmap(addr, 4096)), ffi::Errno::Success) {
+        return 20;
+    }
+    // 4: KVM may be absent on the runner. Opening it is the call; the
+    // decoded error (NoDevice, Access, or a carried Unknown) is a
+    // lossless answer, and only an undecodable one would fail here —
+    // the axiom already bounds the raw value, and decode is total.
+    let mut kvm: i32 = -1;
+    let raw = ffi_shim::yakuza_ffi_kvm_open(&mut kvm);
+    match ffi::decode_errno(raw) {
+        ffi::Errno::Success => {
+            if kvm < 0 {
+                return 21;
+            }
+            if !matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(kvm)), ffi::Errno::Success) {
+                return 22;
+            }
+        }
+        ffi::Errno::NoDevice | ffi::Errno::Access | ffi::Errno::Unknown(_) => {}
+        _ => {
+            return 23;
+        }
+    }
+    0
+}
