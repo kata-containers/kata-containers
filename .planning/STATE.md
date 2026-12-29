@@ -29,3 +29,57 @@
 - Tracking: this .planning record is the record for Yakuza. (The earlier
   "Linear and Notion: not synced" line is dropped; write-backs go against the
   repo record only.)
+
+## W2 housekeeping and small evidence (2026-12-29, Kata-in-Rattle continuation)
+
+Executed by the W2 seat under a fresh Realm binding PASS for this
+workspace (receipt: sota-realm-bound evidence,
+yakuza-binding-receipt-2026-12-29-provision.json; the sandbox was
+brought up by the provisioning run and the probe that followed it
+passed).
+
+- PR #31 (osv-scanner 2.8.1): a review score DOES exist, correcting
+  the W1 review's note — driver 3/5 on head f3e43f641, three findings,
+  all dispositioned by the author as evidenced stale at head. W2
+  recorded the score as achieved, dispositioned the findings, and
+  marked the PR ready (comment 8169982531). Its merge holds on the
+  owner's D-A decision (this repo's FND-03 driver-score gate versus
+  the standing merge-on-green-CI rule — the same tension STATE.md
+  already records for Phase 1 criterion 2).
+- OSV-Scanner (Scheduled) failing on main: root cause found, not a
+  rerun. With scanner 2.3.8 and --call-analysis=none, the scanner
+  still attempts Go call analysis on src/runtime/go.mod; the image's
+  Go 1.26.2 (GOTOOLCHAIN=local) cannot load a module requiring Go
+  1.26.12, the scan records an error and exits 127 despite zero
+  findings. The fix is PR #31 (2.8.1 plus --no-call-analysis=all);
+  ablation in the dispatch history isolates the flag change as the
+  fix. Proof: run 52422480583, scheduled workflow dispatched on the
+  fix branch, success. Main goes green when #31 merges.
+- Phase 5 criterion 1 evidence (PR #32): the frame parser is fuzzed
+  over its whole input space — all 16,777,216 three-byte frames
+  against two policies, every shorter frame, and 50,000 deterministic
+  random frames and policy texts — in CI, where the theorem step also
+  proves the tests as written: Rattle build and proofs job, run
+  52428380359, success; verdict_test PASSED in 0.2s. Review history
+  on the PR: reviewer 5/5, driver 3.5/5 from four findings that are
+  fixed or evidenced stale at head and are carried verbatim by the
+  review ledger without re-verification (the defect also seen on
+  Ultrathink #625/#629). The PR's merge holds on D-A with #31.
+- Phase 8 evidence (scratch, /data/administrator/scratch/yakuza-w2):
+  verdictd refuses to start on a one-byte change to a method line of
+  the shipped policy (nothing served, no ledger created; comment
+  bytes are not read by the format; a digit-to-digit change parses
+  and would silently alter the policy — the file's protection is the
+  measured image). Twin gated rootfs builds of this commit: file
+  manifests identical (7,004 entries) and 5,735 of 5,737 files
+  byte-identical, the kata-agent binary included; the two differing
+  files are /etc/hostname (the builder container's ID) and
+  osbuilder.yaml's rootfs-creation-time, both by construction.
+- D-B evidence: the published Rattle compiler for the pinned release
+  dies with SIGILL on the Texas host (no AVX2) in the bodies step for
+  @rattle//library/core; the rattle README puts a from-source
+  bootstrap at 4-6 hours and it also needs AVX2. Local Rattle builds
+  and tests are not possible on Texas; GitHub-hosted CI is the only
+  execution surface, which is where the Phase 5 evidence above ran.
+- W3 (Phase 2 baseline) not started: it is owner-gated on D-C (root
+  setup on the Texas build host).
