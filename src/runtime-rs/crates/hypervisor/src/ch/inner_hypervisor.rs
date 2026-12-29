@@ -544,8 +544,8 @@ impl CloudHypervisorInner {
         unsafe {
             let _pre = cmd.pre_exec(move || {
                 if let Some(netns_path) = &netns {
-                    let netns_fd = std::fs::File::open(netns_path);
-                    let _ = setns(&netns_fd?, CloneFlags::CLONE_NEWNET).context("set netns failed");
+                    let netns_fd = std::fs::File::open(netns_path)?;
+                    setns(&netns_fd, CloneFlags::CLONE_NEWNET).map_err(std::io::Error::from)?;
                 }
                 if let Some(user) = &user {
                     set_process_credentials(user)
@@ -1382,6 +1382,37 @@ mod tests {
             nix::sys::signal::kill(pid, None),
             Err(nix::errno::Errno::ESRCH)
         );
+    }
+
+    #[actix_rt::test]
+    async fn cloud_hypervisor_launch_rejects_invalid_network_namespace() {
+        let netns = Builder::new()
+            .prefix("kata-invalid-netns-")
+            .tempfile()
+            .unwrap();
+        let (exit_tx, _exit_rx) = mpsc::channel(1);
+        let mut ch = CloudHypervisorInner::new(Some(exit_tx));
+        ch.id = netns
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        ch.config.path = "/bin/true".to_string();
+        ch.netns = Some(netns.path().to_str().unwrap().to_string());
+
+        let error = ch.cloud_hypervisor_launch(0).await.unwrap_err();
+
+        assert!(error.to_string().contains("clh spawn failed"));
+        let errno = error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error();
+        // Unprivileged test runners may reject setns before checking the fd.
+        assert!(matches!(errno, Some(libc::EINVAL) | Some(libc::EPERM)));
+        assert!(ch.pid.is_none());
+        assert!(ch.tasks.is_none());
     }
 
     #[actix_rt::test]
