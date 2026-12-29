@@ -1422,13 +1422,23 @@ pub struct Netdev {
 }
 
 impl Netdev {
-    fn new(id: &str, host_if_name: &str, num_queues: u32) -> Result<Netdev> {
+    fn new(
+        id: &str,
+        host_if_name: &str,
+        num_queues: u32,
+        disable_vhost_net: bool,
+    ) -> Result<Netdev> {
+        let vhost_fds = if disable_vhost_net {
+            Vec::new()
+        } else {
+            create_vhost_net_fds(num_queues)?
+        };
         let fds = HashMap::from([
             (
                 "fds".to_owned(),
                 open_named_tuntap(host_if_name, num_queues)?,
             ),
-            ("vhostfds".to_owned(), create_vhost_net_fds(num_queues)?),
+            ("vhostfds".to_owned(), vhost_fds),
         ]);
         for file in fds.values().flatten() {
             clear_cloexec(file.as_raw_fd()).context("clearing O_CLOEXEC failed")?;
@@ -1437,13 +1447,8 @@ impl Netdev {
         Ok(Netdev {
             id: id.to_owned(),
             fds,
-            disable_vhost_net: false,
+            disable_vhost_net,
         })
-    }
-
-    fn set_disable_vhost_net(&mut self, disable_vhost_net: bool) -> &mut Self {
-        self.disable_vhost_net = disable_vhost_net;
-        self
     }
 
     pub fn get_id(&self) -> &String {
@@ -4047,14 +4052,12 @@ pub fn get_network_device(
     ccw_subchannel: &mut Option<CcwSubChannel>,
     num_queues: u32,
 ) -> Result<(Netdev, DeviceVirtioNet)> {
-    let mut netdev = Netdev::new(
+    let netdev = Netdev::new(
         &format!("network-{host_dev_name}"),
         host_dev_name,
         num_queues,
+        config.network_info.disable_vhost_net,
     )?;
-    if config.network_info.disable_vhost_net {
-        netdev.set_disable_vhost_net(true);
-    }
 
     let devno = get_devno_ccw(ccw_subchannel, &netdev.id);
     let mut virtio_net_device = DeviceVirtioNet::new(&netdev.id, guest_mac, bus_type(), devno);
