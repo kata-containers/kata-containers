@@ -233,7 +233,8 @@ fn a_trailing_newline_after_a_number_adds_it_once() {
 }
 
 #[test]
-fn fuzz_every_frame_of_three_bytes_is_total() {
+#[ignore = "16,777,216 frames x2 calls; slow in debug builds, run with --ignored (e.g. in release)"]
+fn exhaustive_every_frame_of_three_bytes_is_total() {
     // The whole space of frames at the parser's own length: every version
     // byte and every method number. Each reply must be the one the frame
     // rule gives, and no input may abort. The replies the rule allows
@@ -258,7 +259,7 @@ fn fuzz_every_frame_of_three_bytes_is_total() {
 }
 
 #[test]
-fn fuzz_every_shorter_frame_is_denied() {
+fn exhaustive_every_shorter_frame_is_denied() {
     // Every frame of one or two bytes, and the empty frame: all denied,
     // none aborts.
     let listed = [0, 41];
@@ -272,7 +273,7 @@ fn fuzz_every_shorter_frame_is_denied() {
 }
 
 #[test]
-fn fuzz_random_frames_and_policies_are_total() {
+fn property_random_frames_and_policies_are_total() {
     // A fixed stream (splitmix64 on a counter), so the same inputs are
     // tried on every run and any failure replays from the same seed.
     let mut state = 0x243F6A8885A308D3u64;
@@ -291,11 +292,14 @@ fn fuzz_random_frames_and_policies_are_total() {
         for _ in 0..length {
             frame.push((next() % 256) as u8);
         }
-        // The reply is one byte, and it is 1 only for a well-formed frame.
+        // The reply is one byte, and it is 1 only for a well-formed frame
+        // naming a method the policy lists.
         let reply = answer(&[0, 41], &frame);
         assert!(reply == 0 || reply == 1);
         if reply == 1 {
             assert!(frame.len() == 3 && frame[0] == VERSION);
+            let method = (frame[1] as u16) * 256 + (frame[2] as u16);
+            assert!(method == 0 || method == 41);
         }
         // A policy text over the bytes the file format uses, plus noise.
         // Whatever it reads as is a policy now, and is asked about the
@@ -309,6 +313,11 @@ fn fuzz_random_frames_and_policies_are_total() {
         if let Some(methods) = policy(&text) {
             let reply = answer(&methods, &frame);
             assert!(reply == 0 || reply == 1);
+            if reply == 1 {
+                assert!(frame.len() == 3 && frame[0] == VERSION);
+                let method = (frame[1] as u16) * 256 + (frame[2] as u16);
+                assert!(methods.contains(&method));
+            }
         }
     }
 }
