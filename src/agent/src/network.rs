@@ -30,14 +30,21 @@ pub fn copy_sandbox_files(spec: &mut Spec, bundle: &path::Path) -> Result<Vec<pa
     copy_sandbox_files_from(spec, bundle, path::Path::new(KATA_GUEST_SANDBOX_DIR))
 }
 
-pub fn remove_sandbox_files(files: &[path::PathBuf]) {
-    for file in files {
-        if let Err(err) = fs::remove_file(file) {
+pub fn remove_sandbox_files(paths: &[path::PathBuf]) {
+    for path in paths {
+        let result = fs::remove_file(path).or_else(|err| {
+            if err.kind() == std::io::ErrorKind::IsADirectory {
+                fs::remove_dir(path)
+            } else {
+                Err(err)
+            }
+        });
+        if let Err(err) = result {
             if err.kind() != std::io::ErrorKind::NotFound {
                 warn!(
                     sl(),
-                    "failed to remove private sandbox file {}: {:?}",
-                    file.display(),
+                    "failed to remove private sandbox mount source {}: {:?}",
+                    path.display(),
                     err
                 );
             }

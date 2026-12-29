@@ -38,6 +38,9 @@ drop-in only when targeting a Rust runtime that has explicitly enabled guest
 file mounts and uses `shared_fs = "none"`. This choice is independent of the
 platform base.
 
+The guest-file overlay also expects guest-created directories for empty image
+volumes and `subPathExpr` mounts in block-backed `emptyDir` configurations.
+
 Recognized Kubernetes hosts and termination-log mounts and containerd hostname and
 resolver mounts can reach the agent without a source. If the runtime cannot
 convert a mount (for example, because no guest DNS template exists), it still

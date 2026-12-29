@@ -300,7 +300,13 @@ fn get_guest_empty_dir_mount_and_storage(
         });
     }
 
-    let source = if yaml_mount.subPathExpr.is_some() {
+    let guest_directory =
+        block_emptydir && yaml_mount.subPathExpr.is_some() && settings.guest_directories;
+
+    let source = if guest_directory {
+        // The agent creates an empty directory as the source of the mount.
+        "^$".to_string()
+    } else if yaml_mount.subPathExpr.is_some() {
         let file_name = Path::new(&yaml_mount.mountPath).file_name().unwrap();
         let name = OsString::from(file_name).into_string().unwrap();
         format!("{}{name}$", settings.volumes.configMap.mount_source)
@@ -324,15 +330,20 @@ fn get_guest_empty_dir_mount_and_storage(
         _ => "rw",
     };
 
+    let mut options = vec![
+        "rbind".to_string(),
+        "rprivate".to_string(),
+        access.to_string(),
+    ];
+    if guest_directory {
+        options.push(settings::GUEST_DIRECTORY_OPTION.to_string());
+    }
+
     p_mounts.push(policy::KataMount {
         destination: yaml_mount.mountPath.to_string(),
         type_: mount_type.to_string(),
         source,
-        options: vec![
-            "rbind".to_string(),
-            "rprivate".to_string(),
-            access.to_string(),
-        ],
+        options,
     });
 }
 
@@ -601,14 +612,24 @@ pub fn get_image_mount_and_storage(
         settings_image
     );
 
-    let file_name = Path::new(&destination_string).file_name().unwrap();
-    let name = OsString::from(file_name).into_string().unwrap();
-    let source = format!("{}{name}$", settings_image.mount_source);
+    let (source, options) = if settings.guest_directories {
+        // The agent creates an empty directory as the source of the mount.
+        let mut options = settings_image.options.clone();
+        options.push(settings::GUEST_DIRECTORY_OPTION.to_string());
+        ("^$".to_string(), options)
+    } else {
+        let file_name = Path::new(&destination_string).file_name().unwrap();
+        let name = OsString::from(file_name).into_string().unwrap();
+        (
+            format!("{}{name}$", settings_image.mount_source),
+            settings_image.options.clone(),
+        )
+    };
 
     p_mounts.push(policy::KataMount {
         destination: destination_string,
         type_: settings_image.fstype.clone(),
         source,
-        options: settings_image.options.clone(),
+        options,
     });
 }

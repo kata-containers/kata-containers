@@ -681,13 +681,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_volumes_emptydir_subpath() {
+        runtests_variant(
+            "createcontainer/volumes/emptydir_subpath",
+            &Variant {
+                settings_patch: guest_file_mounts_patch(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_create_container_volumes_config_map() {
         runtests("createcontainer/volumes/config_map").await;
     }
 
     #[tokio::test]
     async fn test_create_container_volumes_container_image() {
-        runtests("createcontainer/volumes/container_image").await;
+        runtests_variant(
+            "createcontainer/volumes/container_image",
+            &Variant {
+                settings_patch: guest_file_mounts_patch(),
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

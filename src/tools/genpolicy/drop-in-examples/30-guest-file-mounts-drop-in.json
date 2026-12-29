@@ -8,5 +8,10 @@
       "/etc/hostname",
       "/etc/resolv.conf"
     ]
+  },
+  {
+    "op": "replace",
+    "path": "/guest_directories",
+    "value": true
   }
 ]

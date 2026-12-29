@@ -280,6 +280,7 @@
         ]
     },
     "guest_file_mounts": [],
+    "guest_directories": false,
     "sandbox": {
         "storages": [
             {
