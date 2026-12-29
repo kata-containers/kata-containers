@@ -8,7 +8,7 @@
 - **FND-05**: A behaviour test suite records the baseline that replacements must match.
 
 ## Rattle
-- **RTL-01**: The Rattle toolchain is pinned and builds natively on an AVX2 host.
+- **RTL-01**: The Rattle toolchain is pinned; its builds and proofs run on GitHub-hosted AVX2 runners. Local execution on the Texas build host is not required — Texas has no AVX2 and the pinned compiler dies with SIGILL there.
 - **RTL-02**: CI checks every Rattle proof; no `--unproved` artifact is released.
 - **RTL-03**: Every foreign call is listed, has a stated contract and is tested.
 

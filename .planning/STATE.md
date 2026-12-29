@@ -83,3 +83,11 @@ passed).
   execution surface, which is where the Phase 5 evidence above ran.
 - W3 (Phase 2 baseline) not started: it is owner-gated on D-C (root
   setup on the Texas build host).
+- D-B settled (owner ruling, 2026-12-29): RTL-01 is amended in
+  REQUIREMENTS.md — Rattle builds and proofs run on GitHub-hosted
+  AVX2 runners and local execution on the Texas build host is not
+  required. ROADMAP Phase 3's "an AVX2 build host" dependency is read
+  as those runners. D-A was settled the same day (the standing merge
+  rule governs over FND-03): PRs #31, #32 and this write-back's
+  predecessor #33 merged on green CI with their scores recorded as
+  achieved.
