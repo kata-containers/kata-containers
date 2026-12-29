@@ -25,7 +25,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{split, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
-use tokio::sync::Notify;
 
 macro_rules! close_process_stream {
     ($self: ident, $stream:ident, $stream_type: ident) => {
@@ -98,7 +97,6 @@ pub struct Process {
     pub exit_watchers: Vec<Sender<i32>>,
     pub oci: OCIProcess,
     pub logger: Logger,
-    pub term_exit_notifier: Arc<Notify>,
 
     readers: HashMap<StreamType, Reader>,
     writers: HashMap<StreamType, Writer>,
@@ -159,7 +157,6 @@ impl Process {
             exit_watchers: Vec::new(),
             oci: ocip.clone(),
             logger: logger.clone(),
-            term_exit_notifier: Arc::new(Notify::new()),
             readers: HashMap::new(),
             writers: HashMap::new(),
             proc_io,
@@ -194,11 +191,6 @@ impl Process {
         Ok(p)
     }
 
-    pub fn notify_term_close(&mut self) {
-        let notify = self.term_exit_notifier.clone();
-        notify.notify_waiters();
-    }
-
     pub async fn close_stdin(&mut self) {
         close_process_stream!(self, term_master, TermMaster);
         close_process_stream!(self, parent_stdin, ParentStdin);
@@ -216,8 +208,6 @@ impl Process {
         close_process_stream!(self, parent_stdout, ParentStdout);
         close_process_stream!(self, parent_stderr, ParentStderr);
         close_process_stream!(self, term_master, TermMaster);
-
-        self.notify_term_close();
     }
 
     fn get_fd(&self, stream_type: &StreamType) -> Option<RawFd> {
