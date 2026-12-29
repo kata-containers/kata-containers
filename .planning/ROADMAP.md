@@ -215,7 +215,22 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [RTL-03, RW-01]
 **Success Criteria** (what must be TRUE):
   1. Process start, mmap and KVM ioctls work from Rattle and are tested
-**Plans**: TBD
+**Plans**: 6 (`.planning/phase-16-plan.md`)
+- [ ] 16-01: The FFI inventory made exhaustive from the tree — every foreign call the shim, runtime,
+  agent and Dragonball call sites need, classified native or FFI with its contract sketched — as the
+  FFI-LIST data file the CI list check reads. Docs and list only
+- [ ] 16-02: FFI scaffolding: the `ffi` crates in the security-core shape (proved marshalling core,
+  the listed foreign calls in a thin shim, Bazel targets), with the proofs, the false-contract leg
+  and the axioms-diff leg green in CI
+- [ ] 16-03: Boundary tests: totality and lossless-error tests over every boundary function, and
+  ownership tests (double-close, use-after-close), against the real foreign side in CI
+- [ ] 16-04: Parity harness mechanics: the harness runs the frozen baseline suite as an artefact
+  and records per-area results; fixture runs only, recorded as structural, never as parity
+- [ ] 16-05: Parity execution, behind the in-phase gate (a real baseline exists: FND-04 evidenced,
+  FND-05 three consecutive passes recorded): process start, mmap and KVM ioctls from Rattle through
+  the layer, and the baseline suite run against the FFI-layer environment, recorded per area
+- [ ] 16-06: Evidence write-back and the downstream freeze: boundary version v1 frozen with its
+  FFI-LIST hash; a boundary change re-opens parity for every consumer (Phases 17-20)
 
 #### Phase 17: Shim and runtime
 **Goal**: The containerd shim and runtime are Rattle
