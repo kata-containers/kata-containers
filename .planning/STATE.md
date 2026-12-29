@@ -3,8 +3,9 @@
 - Milestone: v1.0 Foundation. Its code is landed; the phases that follow it in
   ROADMAP.md have landed as code too, and a phase is marked complete there only
   when its own success criteria are evidenced.
-- Current position (2026-12-30): main carries PRs #1 to #34 (head
-  `2d1c36ca`). In place: the repository and merge gates (#1, #6, #14), the
+- Current position (2026-12-30): main carries PRs #1 to #35 (PR #35,
+  the Phase 16 phase plan, landed while this write-back was in flight;
+  this branch merged it in before merging). In place: the repository and merge gates (#1, #6, #14), the
   threat model (#2), the verdict core and service (#3), the Rattle proof CI
   on GitHub-hosted runners (#5, #22), the guest agent's verdict gate and
   deny-by-default policy (#7, #9), the gated guest image (#8), the
