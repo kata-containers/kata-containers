@@ -233,13 +233,13 @@ fn a_trailing_newline_after_a_number_adds_it_once() {
 }
 
 #[test]
-#[ignore = "16,777,216 frames x2 calls; slow in debug builds, run with --ignored (e.g. in release)"]
 fn exhaustive_every_frame_of_three_bytes_is_total() {
     // The whole space of frames at the parser's own length: every version
     // byte and every method number. Each reply must be the one the frame
-    // rule gives, and no input may abort. The replies the rule allows
-    // under this policy are exactly two of the 16,777,216 frames —
-    // [1, 0, 0] and [1, 0, 41] — and the per-frame checks pin each one.
+    // rule gives, and no input may abort. Under this policy the rule
+    // allows exactly two of the 16,777,216 frames — the ones carrying
+    // VERSION with method 0 or method 41 — and the per-frame checks pin
+    // each one (so a VERSION change cannot let this comment drift).
     let listed = [0, 41];
     for version in 0..256u32 {
         for high in 0..256u32 {
@@ -285,18 +285,42 @@ fn property_random_frames_and_policies_are_total() {
         z ^ (z >> 31)
     };
     let alphabet: &[u8] = b"0123456789\n#ab -\r";
+    let mut allowed = 0u32;
     for _round in 0..50_000u32 {
-        // A frame of a random length, most of them not three bytes.
-        let length = (next() % 81) as usize;
+        // One frame in four is a well-formed candidate (length 3, the
+        // VERSION byte); the rest are random lengths, most not three
+        // bytes. Random bytes alone would almost never produce the
+        // former, so the reply == 1 branch would go unexercised.
+        let well_formed = next() % 4 == 0;
+        let length = if well_formed { 3 } else { (next() % 81) as usize };
         let mut frame = Vec::new();
         for _ in 0..length {
             frame.push((next() % 256) as u8);
+        }
+        if well_formed {
+            frame[0] = VERSION;
+            // Bias the method toward the listed ones (and, sometimes, a
+            // real method or a random one) so reply == 1 and the
+            // method-membership checks below actually fire.
+            let pick = next() % 4;
+            let method = if pick == 0 {
+                0
+            } else if pick == 1 {
+                41
+            } else if pick == 2 {
+                (next() % u64::from(METHOD_COUNT)) as u16
+            } else {
+                (next() % 65536) as u16
+            };
+            frame[1] = (method >> 8) as u8;
+            frame[2] = method as u8;
         }
         // The reply is one byte, and it is 1 only for a well-formed frame
         // naming a method the policy lists.
         let reply = answer(&[0, 41], &frame);
         assert!(reply == 0 || reply == 1);
         if reply == 1 {
+            allowed += 1;
             assert!(frame.len() == 3 && frame[0] == VERSION);
             let method = (frame[1] as u16) * 256 + (frame[2] as u16);
             assert!(method == 0 || method == 41);
@@ -320,4 +344,7 @@ fn property_random_frames_and_policies_are_total() {
             }
         }
     }
+    // The biased frames above must have produced some allows, or the
+    // reply == 1 checks were never exercised.
+    assert!(allowed > 0);
 }
