@@ -3,16 +3,26 @@
 - Milestone: v1.0 Foundation. Its code is landed; the phases that follow it in
   ROADMAP.md have landed as code too, and a phase is marked complete there only
   when its own success criteria are evidenced.
-- Current position (2026-12-26): main carries PRs #1 to #27. In place: the
-  repository and merge gates (#1, #6, #14), the threat model (#2), the verdict
-  core and service (#3), the Rattle proof CI on GitHub-hosted runners (#5,
-  #22), the guest agent's verdict gate and deny-by-default policy (#7, #9),
-  the gated guest image (#8), the tamper-evident ledger (Phase 7: plans 07-01
-  to 07-03, PRs #11, #12, #13, and the wave-2 ledger commits in #27), the
-  two-chain anchoring (#16 to #19) and deploy admission and revocation (#23
-  to #25).
+- Current position (2026-12-30): main carries PRs #1 to #35 (PR #35,
+  the Phase 16 phase plan, landed while this write-back was in flight;
+  this branch merged it in before merging). In place: the repository and merge gates (#1, #6, #14), the
+  threat model (#2), the verdict core and service (#3), the Rattle proof CI
+  on GitHub-hosted runners (#5, #22), the guest agent's verdict gate and
+  deny-by-default policy (#7, #9), the gated guest image (#8), the
+  tamper-evident ledger (Phase 7: plans 07-01 to 07-03, PRs #11, #12, #13,
+  and the wave-2 ledger commits in #27), the two-chain anchoring (#16 to
+  #19) and deploy admission and revocation (#23 to #25). Since the
+  2026-12-26 position: the post-finish write-back (#28), guest admission
+  (#29), the zbus 6.9 move (#30), the osv-scanner 2.8.1 fix (#31), the
+  Phase 5 frame-parser fuzz evidence (#32), the W2 write-back (#33) and
+  the RTL-01 amendment under the owner's D-B ruling (#34).
 - Phase 2 (Kata baseline on KVM) is still blocked on root setup on the build
-  host by the owner. Several later phases' success criteria call for runtime
+  host by the owner (decision D-C). Its preparation is complete (W3-prep,
+  below): the baseline suite is authored and frozen in `tests/baseline/`,
+  the Kata 4.5.0 release artefacts are staged on the host, and the D-C
+  switch enumerates every remaining privileged step, so the owner's root
+  setup is the only step between the current state and the FND-04/FND-05
+  runs. Several later phases' success criteria call for runtime
   evidence (a baseline suite run, a KVM guest run) that has not been recorded,
   so their ROADMAP checkboxes stay open until it is. Phase 1's second
   criterion is also not met as written while the owner's merge-on-green-CI
@@ -92,6 +102,69 @@ passed).
   predecessor #33 merged on green CI with their scores recorded as
   achieved.
 
+## W3-prep — Phase 2 preparation (2026-12-30, Kata-in-Rattle continuation)
+
+Executed by the W3-prep seat under a fresh Realm binding PASS for this
+workspace (receipt: sota-realm-bound evidence,
+yakuza-binding-receipt-2026-12-30-w3prep.json, verdict pass, checked
+2026-12-29T21:42:17Z; the sandbox was already active and the probe that
+followed provisioning passed). Texas build governor: advisory PASS
+(lane yakuza-w3prep).
+
+- Main health: CI on main is green at `2d1c36ca` — the `CI` workflow's
+  latest main-push run (52439475771, PR #34) succeeded, and the
+  OSV-Scanner (Scheduled) run on the same push (52439475671) succeeded.
+  One earlier main-push CI run failed (52434748857, the PR #32 merge);
+  the two main-push CI runs after it (#33, #34) are green, so main's
+  current state is green and no other lane's work was touched.
+- Baseline suite (FND-05's record, authored before its first run and
+  frozen under the rule in its README): `tests/baseline/` —
+  `baseline_suite.sh` plus `README.md`. It runs unmodified Kata 4.5.0
+  (the version in this repo's `VERSION` file) through create, start,
+  the FND-04 guest proof (guest kernel != host kernel), exec, the
+  named refusal points (exec before start / after stop, duplicate
+  create, delete of a running container, unregistered runtime) and
+  the recorded guest-agent policy points, then stop and delete. The
+  workload image is pinned by digest; every step has a fixed timeout;
+  the only network step is the pinned pull. `--passes 3` is the
+  FND-05 record run. A `--dry-run` mode exercises the suite's
+  structure with no guest and runs in CI as the `baseline-dry-run`
+  job, wired into the `Yakuza CI` gate; it passed on the build host
+  during this prep (runtime registration correctly reported as not
+  yet done).
+- Host inventory (read-only, unprivileged; nothing on the host was
+  changed): Ubuntu 26.04.1 LTS, kernel 7.0.0-48-generic, 48 cores
+  (Xeon E5-2697 v2, vmx present, no AVX2 as recorded). `/dev/kvm`
+  exists; `administrator` is in the `kvm` group. containerd 2.2.2 is
+  running as a standalone service (no `/etc/containerd/config.toml`
+  exists yet; the default config imports `/etc/containerd/conf.d/*.toml`,
+  so a handler can be added as a drop-in). Its socket is root-only, so
+  `ctr` inventory is not readable unprivileged. Docker serves ~29
+  running containers (all runc) with runtimes runc, kata-linux and
+  kata-asterinas registered in `/etc/docker/daemon.json`. An existing
+  Kata 3.28.0 install lives at `/opt/kata` (a custom Wanda/Asterinas
+  build: its default config is the Asterinas one, `/etc/kata-containers/`
+  holds only `wanda-*.toml`, and `kata-runtime kata-env` finds no
+  usable default config) — it is NOT the stock 4.5.0 baseline and the
+  D-C switch leaves it untouched. QEMU is present (system
+  qemu-system-x86_64 10.2.1 and the /opt/kata build). `kata-check`
+  against the existing install's QEMU config fails on exactly one
+  item: the `vhost_net` kernel module is not loaded (a root step,
+  in the switch). /data has 634G free.
+- Staged artefacts (download only, no installation):
+  /data/administrator/scratch/yakuza-w3prep/kata-static-4.5.0-amd64.tar.zst
+  (upstream Kata Containers 4.5.0 release, the repo's pinned version),
+  with its sha256 recorded in the programme's W3-PREP-RECORD.md.
+- D-C switch: the programme folder's DC-SWITCH.md enumerates every
+  privileged step (kernel modules, extraction to a new
+  /opt/kata-4.5.0 tree that does not overwrite the existing install,
+  one ADDITIVE containerd drop-in handler plus one ADDITIVE Docker
+  runtime entry, daemon restarts), each with its expected state, a
+  paste-back post-check, a rollback, and a diagnostic ladder.
+  Phase 2's gate is now D-C only.
+- W3-exec (gated on D-C) runs the suite: FND-04 guest proof, then
+  three consecutive passes for FND-05, with the Phase 6 criterion 2
+  and Phase 10-03/10-04 real-host/guest riders.
 ## W4 plan-first: Phase 16 phase plan (2026-12-30, Kata-in-Rattle continuation)
 
 Executed by the W4 seat under a fresh Realm binding PASS for this

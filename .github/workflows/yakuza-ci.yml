@@ -307,10 +307,26 @@ jobs:
           fi
           cargo test --locked -p runtimes --features yakuza-admission --lib admission -- "${ignored[@]}"
 
+  baseline-dry-run:
+    name: Phase 2 baseline suite (dry-run)
+    # The Phase 2 baseline suite's structure, exercised without a guest:
+    # no KVM or Kata is needed, and no existing job is changed.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dry-run the baseline suite
+        run: bash tests/baseline/baseline_suite.sh --dry-run
+
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -329,6 +345,7 @@ jobs:
           ICP: ${{ needs.icp-anchor.result }}
           EVM: ${{ needs.evm-witness.result }}
           RUNTIME: ${{ needs.runtime-gate.result }}
+          BASELINE: ${{ needs.baseline-dry-run.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -342,6 +359,7 @@ jobs:
           [[ "$AGENT_GATE" == success ]] || fail "The agent tests with the verdict gate did not pass: $AGENT_GATE"
           [[ "$REPO_CHECKS" == success ]] || fail "The policy coverage and protocol binding checks did not pass: $REPO_CHECKS"
           [[ "$RUNTIME" == success ]] || fail "The runtime admission gate did not pass: $RUNTIME"
+          [[ "$BASELINE" == success ]] || fail "The Phase 2 baseline suite dry-run did not pass: $BASELINE"
           if [[ "$RATTLE" == success ]]; then
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
             [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
