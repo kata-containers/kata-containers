@@ -502,6 +502,12 @@ mod tests {
         async fn create_sandbox(&self, _: agent::CreateSandboxRequest) -> Result<agent::Empty> {
             unimplemented!()
         }
+        async fn set_sandbox_hosts(
+            &self,
+            _: agent::SetSandboxHostsRequest,
+        ) -> Result<agent::Empty> {
+            unimplemented!()
+        }
         async fn destroy_sandbox(&self, _: agent::Empty) -> Result<agent::Empty> {
             unimplemented!()
         }

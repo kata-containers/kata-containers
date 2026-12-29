@@ -160,7 +160,7 @@
                 "nodev",
                 "noexec"
               ],
-              "source": "/run/kata-containers/shared/containers/4bae4a8e74302a8edfe17424aff0b632cae893687f4d9ad2f2115666899f9a12-b3930b9af7125931-resolv.conf",
+              "source": "",
               "type_": "bind"
             }
           ],

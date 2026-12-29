@@ -259,6 +259,12 @@
         "resource-field": false,
         "missing-annotation": false
     },
+    "guest_file_mounts": [
+        "/etc/hosts",
+        "/dev/termination-log",
+        "/etc/hostname",
+        "/etc/resolv.conf"
+    ],
     "sandbox": {
         "storages": [
             {

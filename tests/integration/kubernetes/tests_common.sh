@@ -543,7 +543,7 @@ kill_vmm_and_wait_for_cleanup() {
 
 # Copy the right combination of drop-ins from drop-in-examples/ into
 # genpolicy-settings.d/. Drop-ins are layered: 10-* for platform base,
-# 20-* for OCI version and other overlays.
+# 20-* for OCI version and 30-* for runtime overlays.
 install_genpolicy_drop_ins() {
 	local -r settings_d="$1"
 	local -r examples_dir="$2"
@@ -564,6 +564,12 @@ install_genpolicy_drop_ins() {
 		cp "${examples_dir}/20-oci-1.3.0-drop-in.json" "${settings_d}/"
 	elif is_k3s_or_rke2 || is_nvidia_gpu_platform || is_snp_hypervisor "${KATA_HYPERVISOR}" || is_tdx_hypervisor "${KATA_HYPERVISOR}" || [[ -n "${CONTAINER_ENGINE_VERSION:-}" ]] || is_arm64_host; then
 		cp "${examples_dir}/20-oci-1.3.0-drop-in.json" "${settings_d}/"
+	fi
+
+	# Only runtime-rs configurations without a shared filesystem create
+	# these file sources in the guest.
+	if ! is_runtime_rs || ! is_shared_fs_none_runtime_class; then
+		cp "${examples_dir}/30-no-guest-files-drop-in.json" "${settings_d}/"
 	fi
 }
 

@@ -616,12 +616,14 @@ impl ResourceManagerInner {
         &self,
         cid: &str,
         spec: &oci::Spec,
+        sandbox_files: &[&str],
     ) -> Result<Vec<Arc<dyn Volume>>> {
         let capabilities = self.hypervisor.capabilities().await?;
         let ctx = crate::volume::VolumeContext {
             share_fs: &self.share_fs,
             d: self.device_manager.as_ref(),
             sid: &self.sid,
+            sandbox_files,
             agent: self.agent.clone(),
             emptydir_mode: &self.toml_config.runtime.emptydir_mode,
             fs_sharing_supported: capabilities.is_fs_sharing_supported(),

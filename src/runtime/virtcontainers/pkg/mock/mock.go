@@ -157,6 +157,10 @@ func (p *HybridVSockTTRPCMockImp) CreateSandbox(ctx context.Context, req *pb.Cre
 	return emptyResp, nil
 }
 
+func (p *HybridVSockTTRPCMockImp) SetSandboxHosts(ctx context.Context, req *pb.SetSandboxHostsRequest) (*gpb.Empty, error) {
+	return emptyResp, nil
+}
+
 func (p *HybridVSockTTRPCMockImp) DestroySandbox(ctx context.Context, req *pb.DestroySandboxRequest) (*gpb.Empty, error) {
 	return emptyResp, nil
 }

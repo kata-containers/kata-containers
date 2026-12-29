@@ -48,11 +48,34 @@ pub fn get_policy_mounts(
             let mut mount = s_mount.clone();
             adjust_termination_path(&mut mount, yaml_container);
 
+            let guest_file_mount = mount.source.is_empty()
+                && mount.type_.eq("bind")
+                && settings.guest_file_mounts.contains(&s_mount.destination);
+            if guest_file_mount
+                && yaml_container
+                    .volumeMounts
+                    .as_ref()
+                    .is_some_and(|mounts| mounts.iter().any(|m| m.mountPath == mount.destination))
+            {
+                // Generate the explicit volume's mount instead of an implicit guest file.
+                continue;
+            }
+
             if mount.source.is_empty() && mount.type_.eq("bind") {
-                if let Some(file_name) = Path::new(&mount.destination).file_name() {
-                    if let Some(file_name) = file_name.to_str() {
-                        mount.source = format!("$(sfprefix){}$", regex::escape(file_name));
-                    }
+                if let Some(file_name) = Path::new(&mount.destination)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                {
+                    mount.source = format!("$(sfprefix){}$", regex::escape(file_name));
+                }
+                if guest_file_mount {
+                    // Fall back to the copy path for mounts the runtime cannot
+                    // convert, such as a resolver bind without a guest template.
+                    mount.source = if mount.source.is_empty() {
+                        "^$".to_string()
+                    } else {
+                        format!("(?:^$|{})", mount.source)
+                    };
                 }
             }
 
@@ -62,13 +85,18 @@ pub fn get_policy_mounts(
                 if let Some(guest_source) =
                     settings.sandbox_api_mount_sources.get(&mount.destination)
                 {
-                    mount.source = guest_source.clone();
+                    mount.source = if guest_file_mount {
+                        // The runtime can also synthesize a mount of the guest template.
+                        format!("(?:{}|{guest_source})", mount.source)
+                    } else {
+                        guest_source.clone()
+                    };
                 }
             }
 
             if let Some(policy_mount) = p_mounts
                 .iter_mut()
-                .find(|m| m.destination.eq(&s_mount.destination))
+                .find(|m| m.destination.eq(&mount.destination))
             {
                 // Update an already existing mount.
                 policy_mount.type_.clone_from(&mount.type_);

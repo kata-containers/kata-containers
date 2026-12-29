@@ -16,7 +16,7 @@ genpolicy -j my-settings/ ...
 
 Each drop-in is an [RFC 6902 JSON Patch](https://datatracker.ietf.org/doc/html/rfc6902): a JSON array of operations (`add`, `remove`, `replace`, `move`, `copy`, `test`). Use `replace` for existing paths, `add` for new keys or array append (path ending in `/-`), and optional `test` to assert values before changing them.
 
-Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay OCI version and other adjustments, and `30-*` files select the runtime API. You can combine multiple drop-ins (e.g. `10-non-coco-drop-in.json` + `20-oci-1.2.1-drop-in.json`).
+Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay OCI version and other adjustments, and `30-*` files adjust runtime settings, including the runtime API. You can combine multiple drop-ins (e.g. `10-non-coco-drop-in.json` + `20-oci-1.2.1-drop-in.json`).
 
 | Drop-in file | Use case |
 |--------------|----------|
@@ -27,9 +27,25 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 | `20-oci-1.2.1-drop-in.json` | OCI bundle version 1.2.1 (e.g. k3s, rke2, NVIDIA GPU) |
 | `20-oci-1.3.0-drop-in.json` | OCI bundle version 1.3.0 (e.g. containerd 2.2.x, CBL-Mariner) |
 | `30-allow-unsafe-variables-drop-in.json` | Pods reading `spec.nodeName`, `metadata.uid`, `resourceFieldRef` or unresolved annotations |
+| `30-no-guest-files-drop-in.json` | Guest using the Go runtime or a shared filesystem, where Kata does not create source-less network-file and termination-log mounts |
 | `30-sandbox-api-drop-in.json` | Pods created through the Sandbox API (containerd `shim` sandboxer) |
 
-`cluster_config.runtime_api` states which API creates the pods, and a policy only admits pods created through that one. It is `task` in `genpolicy-settings.json`, for containerd's default `podsandbox` sandboxer and for CRI-O: the policy allows the host-shared sources for `/etc/hostname` and `/etc/resolv.conf`, and has an entry for the pause container. With `sandbox`, for handlers that use containerd's `shim` sandboxer, it allows the guest-local sources instead and has no pause container entry. There is no setting that admits both, so pods of a handler whose sandboxer does not match the policy are rejected.
+`cluster_config.runtime_api` selects the container manager API. The default, `task`, is for containerd's `podsandbox` sandboxer and CRI-O; it includes a pause container. Use `sandbox` for containerd's `shim` sandboxer, which has no pause container and can mount guest-local hostname and DNS templates directly.
+
+Select the guest-file drop-in independently of the platform base. For example,
+the non-confidential NVIDIA Rust configurations with `shared_fs = "none"` do
+not need `30-no-guest-files-drop-in.json`.
+
+The default `guest_file_mounts` list covers Rust runtimes without a shared filesystem.
+Recognized Kubernetes hosts and termination-log mounts and containerd hostname and
+resolver mounts can reach the agent without a source. If the runtime cannot
+convert a mount (for example, because no guest DNS template exists), it still
+uses the original copy path. Explicit workload volumes keep their own mount
+policy. With the Sandbox API, the agent receives the pod name and namespace
+with `SetSandboxHosts` before creating the first container and validates them
+against the policy.
+
+Genpolicy checks sandbox lifecycle and identity for `SetSandboxHosts`, not the host-provided `/etc/hosts` entries. The agent chooses the template path and rejects changes after the first successful write.
 
 Request/exec overrides (e.g. allowing `kubectl exec` or specific ttRPC requests) are not shipped as drop-in examples; build your own drop-in or merge the needed `request_defaults` into a local file in `genpolicy-settings.d/`.
 

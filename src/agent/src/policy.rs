@@ -66,6 +66,7 @@ impl PolicyStateGuard {
 /// - CreateSandboxRequest
 /// - ExecProcessRequest
 /// - RemoveContainerRequest
+/// - SetSandboxHostsRequest
 ///
 /// E.g., a typical caller's code flow is:
 ///

@@ -162,7 +162,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-dc49e1ba3ec278c5-hosts",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -172,7 +172,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-2e8b2725e7ce6844-termination-log",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -182,7 +182,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-717ad4c50963e851-hostname",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -192,7 +192,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-d8f5f7c88a297469-resolv.conf",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -468,7 +468,7 @@
                 "nodev",
                 "noexec"
               ],
-              "source": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-8f7f27d37e8af290-resolv.conf",
+              "source": "",
               "type_": "bind"
             }
           ],

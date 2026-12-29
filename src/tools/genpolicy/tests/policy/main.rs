@@ -19,7 +19,8 @@ mod tests {
     use json_patch::{patch, Patch};
     use protocols::agent::{
         AddARPNeighborsRequest, CreateContainerRequest, CreateSandboxRequest, ExecProcessRequest,
-        RemoveContainerRequest, UpdateInterfaceRequest, UpdateRoutesRequest,
+        RemoveContainerRequest, SetSandboxHostsRequest, UpdateInterfaceRequest,
+        UpdateRoutesRequest,
     };
     use serde::{Deserialize, Serialize};
 
@@ -90,6 +91,7 @@ mod tests {
         CreateSandboxRequest(CreateSandboxRequest),
         ExecProcessRequest(ExecProcessRequest),
         RemoveContainerRequest(RemoveContainerRequest),
+        SetSandboxHostsRequest(SetSandboxHostsRequest),
         UpdateInterfaceRequest(UpdateInterfaceRequest),
         UpdateRoutesRequest(UpdateRoutesRequest),
         AddARPNeighborsRequest(AddARPNeighborsRequest),
@@ -103,6 +105,7 @@ mod tests {
                 TestRequest::CreateSandboxRequest(_) => write!(f, "CreateSandboxRequest"),
                 TestRequest::ExecProcessRequest(_) => write!(f, "ExecProcessRequest"),
                 TestRequest::RemoveContainerRequest(_) => write!(f, "RemoveContainerRequest"),
+                TestRequest::SetSandboxHostsRequest(_) => write!(f, "SetSandboxHostsRequest"),
                 TestRequest::UpdateInterfaceRequest(_) => write!(f, "UpdateInterfaceRequest"),
                 TestRequest::UpdateRoutesRequest(_) => write!(f, "UpdateRoutesRequest"),
                 TestRequest::AddARPNeighborsRequest(_) => write!(f, "AddARPNeighborsRequest"),
@@ -118,6 +121,7 @@ mod tests {
                     | Self::CreateSandboxRequest(_)
                     | Self::ExecProcessRequest(_)
                     | Self::RemoveContainerRequest(_)
+                    | Self::SetSandboxHostsRequest(_)
             )
         }
     }
@@ -521,8 +525,23 @@ mod tests {
         runtests_variant(
             dir,
             &Variant {
-                settings_patch: runtime_api_patch("task"),
+                settings_patch: json_patch(serde_json::json!([
+                    {"op": "replace", "path": "/cluster_config/runtime_api", "value": "task"},
+                    {"op": "replace", "path": "/guest_file_mounts", "value": []}
+                ])),
+                request_patch: json_patch(serde_json::json!([
+                    {"op": "replace", "path": "/OCI/Mounts/6/source", "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-4a4c20d48254d738-hosts"},
+                    {"op": "replace", "path": "/OCI/Mounts/7/source", "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-72cfcc0e64a0d1af-termination-log"}
+                ])),
                 cases: "testcases-task-api.json",
+                ..Default::default()
+            },
+        )
+        .await;
+        runtests_variant(
+            dir,
+            &Variant {
+                cases: "testcases-set-hosts.json",
                 ..Default::default()
             },
         )
@@ -574,6 +593,11 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_state_set_sandbox_hosts() {
+        runtests("state/setsandboxhosts").await;
     }
 
     #[tokio::test]

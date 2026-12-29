@@ -11,23 +11,12 @@ use std::fs;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path;
 
-const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
+pub(crate) const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
 const GUEST_DNS_FILE: &str = "/etc/resolv.conf";
-const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
+pub(crate) const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
 
 fn sl() -> slog::Logger {
     slog_scope::logger().new(o!("subsystem" => "network"))
-}
-
-pub fn setup_guest_hostname(hostname: &str) -> Result<()> {
-    if !hostname.is_empty() {
-        fs::create_dir_all(KATA_GUEST_SANDBOX_DIR)?;
-        fs::write(
-            path::Path::new(KATA_GUEST_SANDBOX_DIR).join("hostname"),
-            format!("{hostname}\n"),
-        )?;
-    }
-    Ok(())
 }
 
 // Validate the incoming mount against policy before replacing its source with
@@ -36,7 +25,7 @@ pub fn setup_guest_hostname(hostname: &str) -> Result<()> {
 //
 // The returned files must be passed to remove_sandbox_files() if the container
 // is not created: the bundle is only removed when a registered container is
-// destroyed, and leftover files make a retry with the same ID fail.
+// destroyed.
 pub fn copy_sandbox_files(spec: &mut Spec, bundle: &path::Path) -> Result<Vec<path::PathBuf>> {
     copy_sandbox_files_from(spec, bundle, path::Path::new(KATA_GUEST_SANDBOX_DIR))
 }
@@ -86,7 +75,7 @@ fn copy_sandbox_files_into(
 ) -> Result<()> {
     if let Some(mounts) = spec.mounts_mut() {
         for mount in mounts {
-            for filename in ["resolv.conf", "hostname"] {
+            for filename in ["resolv.conf", "hostname", "hosts"] {
                 let source = sandbox.join(filename);
                 let destination = path::Path::new("/etc").join(filename);
                 if mount.source().as_ref() != Some(&source)
@@ -95,7 +84,7 @@ fn copy_sandbox_files_into(
                 {
                     continue;
                 }
-                let target = bundle.join(filename);
+                let target = crate::guest_files::random_mount_source(bundle)?;
                 let mut input = fs::File::open(&source).context("open sandbox file template")?;
                 let mut output = fs::OpenOptions::new()
                     .write(true)
@@ -171,6 +160,7 @@ fn do_setup_guest_dns(logger: Logger, dns_list: &[String], src: &str, dst: &str)
     fs::write(src, content)?;
 
     match fs::metadata(dst) {
+        Ok(metadata) if metadata.is_dir() => return Err(anyhow!("{dst} is a directory")),
         Ok(_) => (),
         // A guest without a resolver file has nothing to mount this on.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -200,7 +190,8 @@ mod tests {
         let second = tempdir().unwrap();
         let mut spec = Spec::default();
         let mut mounts = Vec::new();
-        for filename in ["resolv.conf", "hostname"] {
+        let filenames = ["resolv.conf", "hostname", "hosts"];
+        for filename in filenames {
             fs::write(sandbox.path().join(filename), "original\n").unwrap();
             mounts.push(
                 oci_spec::runtime::MountBuilder::default()
@@ -214,25 +205,24 @@ mod tests {
         }
         spec.set_mounts(Some(mounts));
         let mut sibling = spec.clone();
-        copy_sandbox_files_from(&mut spec, first.path(), sandbox.path()).unwrap();
-        copy_sandbox_files_from(&mut sibling, second.path(), sandbox.path()).unwrap();
-        for (index, filename) in ["resolv.conf", "hostname"].iter().enumerate() {
-            fs::write(first.path().join(filename), "changed\n").unwrap();
+        let first_copies =
+            copy_sandbox_files_from(&mut spec, first.path(), sandbox.path()).unwrap();
+        let second_copies =
+            copy_sandbox_files_from(&mut sibling, second.path(), sandbox.path()).unwrap();
+        for (index, filename) in filenames.iter().enumerate() {
+            fs::write(&first_copies[index], "changed\n").unwrap();
             assert_eq!(
                 fs::read_to_string(sandbox.path().join(filename)).unwrap(),
                 "original\n"
             );
             assert_eq!(
-                fs::read_to_string(second.path().join(filename)).unwrap(),
+                fs::read_to_string(&second_copies[index]).unwrap(),
                 "original\n"
             );
-            let copy = fs::metadata(second.path().join(filename)).unwrap();
+            let copy = fs::metadata(&second_copies[index]).unwrap();
             assert_eq!(copy.permissions().mode() & 0o777, 0o644);
             let mount = &spec.mounts().as_ref().unwrap()[index];
-            assert_eq!(
-                mount.source().as_ref().unwrap(),
-                &first.path().join(filename)
-            );
+            assert_eq!(mount.source().as_ref(), Some(&first_copies[index]));
             assert_eq!(
                 mount.options().as_ref().unwrap(),
                 &vec!["rbind", "rprivate", "rw"]
@@ -255,13 +245,14 @@ mod tests {
             mount.set_typ(typ.map(str::to_string));
             let mut spec = Spec::default();
             spec.set_mounts(Some(vec![mount]));
-            copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).unwrap();
+            let files = copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).unwrap();
+            assert_eq!(files.len(), 1);
             assert_eq!(
                 spec.mounts().as_ref().unwrap()[0]
                     .source()
                     .as_ref()
                     .unwrap(),
-                &bundle.path().join("resolv.conf")
+                &files[0]
             );
         }
     }
@@ -280,11 +271,11 @@ mod tests {
         spec.set_mounts(Some(vec![mount.clone()]));
         copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).unwrap();
         assert_eq!(spec.mounts().as_ref().unwrap(), &vec![mount]);
-        assert!(!bundle.path().join("resolv.conf").exists());
+        assert_eq!(fs::read_dir(bundle.path()).unwrap().count(), 0);
     }
 
     #[test]
-    fn sandbox_file_copy_rejects_existing_target() {
+    fn sandbox_file_copy_does_not_use_legacy_target() {
         let sandbox = tempdir().unwrap();
         let bundle = tempdir().unwrap();
         fs::write(sandbox.path().join("resolv.conf"), "template").unwrap();
@@ -298,7 +289,9 @@ mod tests {
             .typ("bind")
             .build()
             .unwrap()]));
-        assert!(copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).is_err());
+        let files = copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_ne!(files[0], bundle.path().join("resolv.conf"));
         assert_eq!(fs::read_to_string(protected).unwrap(), "preserve");
     }
 
@@ -327,7 +320,7 @@ mod tests {
         fs::write(sandbox.path().join("resolv.conf"), "template").unwrap();
         let mut spec = sandbox_file_mounts(sandbox.path());
         assert!(copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).is_err());
-        assert!(!bundle.path().join("resolv.conf").exists());
+        assert_eq!(fs::read_dir(bundle.path()).unwrap().count(), 0);
 
         fs::write(sandbox.path().join("hostname"), "template").unwrap();
         let mut spec = sandbox_file_mounts(sandbox.path());
@@ -336,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_file_removal_allows_same_bundle_retry() {
+    fn sandbox_file_removal_preserves_other_copies() {
         let sandbox = tempdir().unwrap();
         let bundle = tempdir().unwrap();
         for filename in ["resolv.conf", "hostname"] {
@@ -344,20 +337,20 @@ mod tests {
         }
         let mut spec = sandbox_file_mounts(sandbox.path());
         let files = copy_sandbox_files_from(&mut spec, bundle.path(), sandbox.path()).unwrap();
-        assert_eq!(
-            files,
-            vec![
-                bundle.path().join("resolv.conf"),
-                bundle.path().join("hostname")
-            ]
-        );
+        assert_eq!(files.len(), 2);
+        assert!(files
+            .iter()
+            .all(|path| path.parent() == Some(bundle.path())));
 
         let mut retry = sandbox_file_mounts(sandbox.path());
-        assert!(copy_sandbox_files_from(&mut retry, bundle.path(), sandbox.path()).is_err());
+        let retry_files =
+            copy_sandbox_files_from(&mut retry, bundle.path(), sandbox.path()).unwrap();
+        assert_eq!(retry_files.len(), 2);
+        assert!(retry_files.iter().all(|path| !files.contains(path)));
 
         remove_sandbox_files(&files);
-        let mut retry = sandbox_file_mounts(sandbox.path());
-        copy_sandbox_files_from(&mut retry, bundle.path(), sandbox.path()).unwrap();
+        assert!(files.iter().all(|path| !path.exists()));
+        assert!(retry_files.iter().all(|path| path.is_file()));
     }
 
     #[test]

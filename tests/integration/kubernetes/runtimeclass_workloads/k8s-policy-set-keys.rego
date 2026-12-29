@@ -1,3 +1,7 @@
+# Copyright (c) 2023 Microsoft Corporation
+#
+# SPDX-License-Identifier: Apache-2.0
+#
 package agent_policy
 
 default AddARPNeighborsRequest := true
@@ -24,6 +28,7 @@ default ReseedRandomDevRequest := true
 default ResumeContainerRequest := true
 default SetGuestDateTimeRequest := true
 default SetPolicyRequest := true
+default SetSandboxHostsRequest := true
 default SignalProcessRequest := true
 default StartContainerRequest := true
 default StartTracingRequest := true

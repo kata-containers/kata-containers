@@ -42,6 +42,7 @@ default ResumeContainerRequest := false
 default SetGuestDateTimeRequest := false
 default SetIPTablesRequest := false
 default SetPolicyRequest := false
+default SetSandboxHostsRequest := false
 default SignalProcessRequest := true
 default StartContainerRequest := true
 default StartTracingRequest := false
@@ -94,7 +95,7 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
     p_oci := p_container.OCI
 
     # check sandbox name and namespace
-    identity := allow_sandbox_identity(p_oci, i_oci, ops_builder)
+    identity := allow_sandbox_identity(p_oci, i_oci.Annotations[S_NAME_KEY], i_oci.Annotations[S_NAMESPACE_KEY], ops_builder)
 
     print("CreateContainerRequest: p Version =", p_oci.Version, "i Version =", i_oci.Version)
     p_oci.Version == i_oci.Version
@@ -160,15 +161,13 @@ allow_create_container_input if {
 # policy container. Returns the validated name and namespace, and the state
 # operations (appended to ops) that pin them for the remaining containers of
 # the pod.
-allow_sandbox_identity(p_oci, i_oci, ops) := result if {
+allow_sandbox_identity(p_oci, i_name, i_namespace, ops) := result if {
     p_name_re := p_oci.Annotations[S_NAME_KEY]
-    i_name := i_oci.Annotations[S_NAME_KEY]
     print("allow_sandbox_identity: p_name_re =", p_name_re, "i_name =", i_name)
     regex.match(p_name_re, i_name)
     add_name_to_state := state_allows("sandbox_name", i_name)
 
     p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
     print("allow_sandbox_identity: p_namespace =", p_namespace, "i_namespace =", i_namespace)
     # If there was no namespace on the original resource p_namespace is empty and we allow any namespace.
     p_namespace in ["", i_namespace]
@@ -1690,6 +1689,30 @@ allow_sandbox_hostname(i_hostname) if {
     p_hostname := policy_data.sandbox.hostname
     print("allow_sandbox_hostname: p_hostname =", p_hostname, "i_hostname =", i_hostname)
     regex.match(p_hostname, i_hostname)
+}
+
+# The legacy CopyFile policy constrained the destination, not the hosts file
+# contents. Keep the sandbox identity check without depending on kubelet's
+# file format. The agent chooses the destination and rejects later changes.
+SetSandboxHostsRequest := {"ops": identity.ops, "allowed": true} if {
+    identity := sandbox_hosts_identity
+}
+
+sandbox_hosts_identity := identity if {
+    policy_data.cluster_config.runtime_api == "task"
+    name := get_state_val("sandbox_name")
+    namespace := get_state_val("namespace")
+    identity := {"name": name, "namespace": namespace, "ops": []}
+}
+
+sandbox_hosts_identity := identity if {
+    policy_data.cluster_config.runtime_api == "sandbox"
+    get_state_val("sandbox_created") == true
+    name := input.sandbox_name
+    namespace := input.sandbox_namespace
+    regex.match("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", namespace)
+    # The generated policy has the same pod identity constraints on every container.
+    identity := allow_sandbox_identity(policy_data.containers[0].OCI, name, namespace, [])
 }
 
 allow_exec(p_container, i_process) if {

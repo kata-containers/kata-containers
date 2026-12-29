@@ -481,7 +481,6 @@ pub struct ClusterConfig {
     /// Runtime API used to create the pod sandbox. The generated policy only
     /// allows the requests and mount sources of that API. There is no default,
     /// and no value allowing both: a policy states which API its pods use.
-    #[serde(skip_serializing)]
     pub runtime_api: RuntimeApi,
 }
 
@@ -489,8 +488,7 @@ pub struct ClusterConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuntimeApi {
-    /// Task API (containerd podsandbox, CRI-O): a pause container is
-    /// created and system files are shared from the host.
+    /// Task API (containerd podsandbox, CRI-O): a pause container is created.
     Task,
     /// Sandbox API (containerd shim sandboxer): no pause container, and
     /// system files are written by the agent in the guest.

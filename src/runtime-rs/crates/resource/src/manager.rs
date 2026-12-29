@@ -253,9 +253,10 @@ impl ResourceManager {
         &self,
         cid: &str,
         spec: &oci::Spec,
+        sandbox_files: &[&str],
     ) -> Result<Vec<Arc<dyn Volume>>> {
         let inner = self.inner.read().await;
-        inner.handler_volumes(cid, spec).await
+        inner.handler_volumes(cid, spec, sandbox_files).await
     }
 
     pub async fn handler_devices(

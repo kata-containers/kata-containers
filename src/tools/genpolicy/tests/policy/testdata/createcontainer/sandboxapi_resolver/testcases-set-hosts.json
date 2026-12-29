@@ -1,0 +1,81 @@
+{
+  "bases": {
+    "create-sandbox": {
+      "kind": "CreateSandboxRequest",
+      "request": {
+        "hostname": "gid-experiment"
+      }
+    },
+    "set-hosts": {
+      "kind": "SetSandboxHostsRequest",
+      "request": {
+        "sandbox_name": "gid-experiment",
+        "sandbox_namespace": "default",
+        "hosts": [
+          "# Kubernetes-managed hosts file.",
+          "127.0.0.1\tlocalhost",
+          "::1\tlocalhost ip6-localhost ip6-loopback",
+          "fe00::0\tip6-localnet",
+          "fe00::0\tip6-mcastprefix",
+          "fe00::1\tip6-allnodes",
+          "fe00::2\tip6-allrouters",
+          "10.244.0.5\tgid-experiment"
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "description": "reject hosts before creating the sandbox",
+      "base": "set-hosts",
+      "allowed": false
+    },
+    {
+      "description": "create the sandbox without a pause container",
+      "base": "create-sandbox",
+      "allowed": true
+    },
+    {
+      "description": "reject a pod name outside the generated policy",
+      "base": "set-hosts",
+      "allowed": false,
+      "patch": [
+        {"op": "replace", "path": "/sandbox_name", "value": "other-pod"},
+        {"op": "replace", "path": "/hosts/7", "value": "10.244.0.5\tother-pod"}
+      ]
+    },
+    {
+      "description": "reject an invalid namespace without pinning it",
+      "base": "set-hosts",
+      "allowed": false,
+      "patch": [
+        {"op": "replace", "path": "/sandbox_namespace", "value": "Invalid"}
+      ]
+    },
+    {
+      "description": "accept hosts and pin the pod identity before creating a workload",
+      "base": "set-hosts",
+      "allowed": true,
+      "patch": [
+        {"op": "replace", "path": "/hosts", "value": ["127.0.0.1 localhost", "10.244.0.5 gid-experiment"]}
+      ]
+    },
+    {
+      "description": "reject a workload that does not match the pinned namespace",
+      "base": "sandbox-rw",
+      "allowed": false,
+      "patch": [
+        {"op": "replace", "path": "/OCI/Annotations/io.kubernetes.cri.sandbox-namespace", "value": "other"}
+      ]
+    },
+    {
+      "description": "admit the matching workload with source-less network mounts",
+      "base": "sandbox-rw",
+      "allowed": true,
+      "patch": [
+        {"op": "replace", "path": "/OCI/Mounts/8/source", "value": ""},
+        {"op": "replace", "path": "/OCI/Mounts/9/source", "value": ""}
+      ]
+    }
+  ]
+}

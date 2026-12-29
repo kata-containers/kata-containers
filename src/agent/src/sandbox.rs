@@ -122,6 +122,9 @@ pub struct Sandbox {
     pub logger: Logger,
     pub id: String,
     pub hostname: String,
+    /// Lines of the hosts file from SetSandboxHostsRequest, which cannot be
+    /// changed once set.
+    pub hosts: Option<Vec<String>>,
     pub containers: HashMap<String, LinuxContainer>,
     pub network: Network,
     pub mounts: Vec<String>,
@@ -159,6 +162,7 @@ impl Sandbox {
             logger: logger.clone(),
             id: String::new(),
             hostname: String::new(),
+            hosts: None,
             network: Network::new(),
             containers: HashMap::new(),
             mounts: Vec::new(),
