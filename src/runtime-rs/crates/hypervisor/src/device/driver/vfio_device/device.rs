@@ -15,7 +15,7 @@ use crate::device::util::{do_decrease_count, do_increase_count};
 use crate::device::{Device, DeviceType, PCIeDevice};
 use crate::vfio_device::core::{
     discover_vfio_ap_device, discover_vfio_device, discover_vfio_group_device, is_vfio_ap_device,
-    VfioDevice, VfioDeviceType,
+    DeviceAddress, VfioDevice, VfioDeviceType,
 };
 use crate::Hypervisor;
 
@@ -87,6 +87,10 @@ pub struct VfioDeviceModern {
     /// Indicates if the host device has been allocated to a specific guest
     pub is_allocated: bool,
 
+    /// Whether this device was registered as a sandbox-level cold-plug device
+    /// before the VM started.
+    pub is_cold_plugged: bool,
+
     /// Reference count for active attachments
     pub attach_count: u64,
 }
@@ -103,6 +107,37 @@ fn vfio_modern_group_discovery_path(base: &VfioDeviceBase) -> PathBuf {
 }
 
 impl VfioDeviceModern {
+    /// Returns the guest PCI path assignments for the PCI functions actually
+    /// attached to the hypervisor, as `(host_bdf, Option<guest_pci_path>)`.
+    pub fn guest_pci_path_assignments(&self) -> Vec<(String, Option<String>)> {
+        let parsed: Vec<(String, Option<String>)> = self
+            .device_options
+            .iter()
+            .filter_map(|option| {
+                option
+                    .split_once('=')
+                    .map(|(bdf, path)| (bdf.to_string(), Some(path.to_string())))
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+
+        if self.config.host_bdf.is_empty() {
+            return Vec::new();
+        }
+        vec![(
+            self.config.host_bdf.clone(),
+            self.config.guest_pci_path.as_ref().map(ToString::to_string),
+        )]
+    }
+
+    /// Record the guest PCI slot assigned to the primary PCI function.
+    pub fn set_primary_guest_pci_path(&mut self, path: PciPath) {
+        self.device_options = vec![format!("{}={}", self.device.primary.addr, path)];
+        self.config.guest_pci_path = Some(path);
+    }
+
     pub fn new(device_id: String, base: &VfioDeviceBase) -> Result<Self> {
         let group_path = vfio_modern_group_discovery_path(base);
 
@@ -124,6 +159,7 @@ impl VfioDeviceModern {
                 config,
                 device_options: Vec::new(),
                 is_allocated: false,
+                is_cold_plugged: false,
                 attach_count: 0,
             });
         }
@@ -139,12 +175,34 @@ impl VfioDeviceModern {
         } else {
             discover_vfio_group_device(group_path)?
         };
+
+        // Record the host BDF(s) so callers can recognise the same physical
+        // device regardless of which node named it (legacy `/dev/vfio/N`
+        // group node or its IOMMUFD cdev).
+        let mut config = base.clone();
+        let pci_bdf = |addr: &DeviceAddress| match addr {
+            DeviceAddress::Pci(bdf) => Some(bdf.to_string()),
+            DeviceAddress::Ccw(_) | DeviceAddress::Mmio(_) | DeviceAddress::MdevUuid(_) => None,
+        };
+        if let Some(host_bdf) = pci_bdf(&device.primary.addr) {
+            config.host_bdfs = device
+                .devices
+                .iter()
+                .filter_map(|dev| pci_bdf(&dev.addr))
+                .collect();
+            if config.host_bdfs.is_empty() {
+                config.host_bdfs.push(host_bdf.clone());
+            }
+            config.host_bdf = host_bdf;
+        }
+
         Ok(Self {
             device_id,
             device,
-            config: base.clone(),
+            config,
             device_options: Vec::new(),
             is_allocated: false,
+            is_cold_plugged: false,
             attach_count: 0,
         })
     }
@@ -231,10 +289,32 @@ impl Device for VfioDeviceModernHandle {
             .with(|d| d.device.device_type == VfioDeviceType::MediatedAp)
             .await;
 
+        // Attach directly to the flat PCI root bus (no root/switch port) when
+        // the hypervisor exposes one and the selected topology is NoPort.
+        // QEMU/CH rely on root/switch ports and keep the default capability.
+        let flat_root = !is_ap
+            && h.supports_flat_pci_root()
+            && pcie_topo
+                .as_deref()
+                .and_then(|t| t.get_pcie_port())
+                .map(|(p, _)| p == PCIePort::NoPort)
+                .unwrap_or(true);
+
         if is_ap {
             // AP devices have no PCIe topology; call the hypervisor directly.
             if let Err(e) = h.add_device(DeviceType::VfioModern(self.arc())).await {
                 error!(sl!(), "failed to attach vfio-ap device: {:?}", e);
+                self.decrease_attach_count().await?;
+                return Err(e);
+            }
+        } else if flat_root {
+            // The hypervisor exposes a flat PCI root bus (e.g. Dragonball) and
+            // registers pass-through devices directly on it. No root/switch
+            // port needs to be reserved, so skip topology registration. The
+            // guest PCI slot is assigned by the VMM at boot (cold-plug) and
+            // read back afterwards.
+            if let Err(e) = h.add_device(DeviceType::VfioModern(self.arc())).await {
+                error!(sl!(), "failed to attach vfio device: {:?}", e);
                 self.decrease_attach_count().await?;
                 return Err(e);
             }
@@ -376,9 +456,61 @@ impl PCIeDevice for VfioDeviceModernHandle {
             d.is_allocated = false;
             d.config.bus_port_id.0.clear();
             d.config.guest_pci_path = None;
+            d.device_options.clear();
         })
         .await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::TryFrom;
+
+    #[test]
+    fn test_guest_pci_path_assignments_uses_per_function_options() {
+        let mut device = VfioDeviceModern::default();
+        device.config.host_bdf = "0000:01:00.0".to_string();
+        device.config.host_bdfs = vec!["0000:01:00.0".to_string(), "0000:01:00.1".to_string()];
+        device.config.guest_pci_path = Some(PciPath::try_from("05").unwrap());
+        device.device_options = vec![
+            "0000:01:00.0=05/00.0".to_string(),
+            "0000:01:00.1=05/00.1".to_string(),
+        ];
+
+        assert_eq!(
+            device.guest_pci_path_assignments(),
+            vec![
+                ("0000:01:00.0".to_string(), Some("05/00.0".to_string())),
+                ("0000:01:00.1".to_string(), Some("05/00.1".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_guest_pci_path_assignments_falls_back_to_primary_only() {
+        let mut device = VfioDeviceModern::default();
+        device.config.host_bdf = "0000:01:00.0".to_string();
+        device.config.host_bdfs = vec!["0000:01:00.0".to_string(), "0000:01:00.1".to_string()];
+        device.config.guest_pci_path = Some(PciPath::try_from("05").unwrap());
+
+        assert_eq!(
+            device.guest_pci_path_assignments(),
+            vec![("0000:01:00.0".to_string(), Some("05".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_set_primary_guest_pci_path_records_agent_option() {
+        let mut device = VfioDeviceModern::default();
+        device.device.primary.addr = DeviceAddress::Pci(Default::default());
+        let path = PciPath::try_from(5u32).unwrap();
+
+        device.set_primary_guest_pci_path(path.clone());
+
+        assert_eq!(device.config.guest_pci_path, Some(path));
+        assert_eq!(device.device_options, vec!["0000:00:00.0=05".to_string()]);
     }
 }

@@ -236,6 +236,30 @@ impl DeviceManager {
         ))
     }
 
+    /// Find a registered VFIO device with the same host BDF as `device`.
+    ///
+    /// A physical PCI device can be addressed through both its legacy IOMMU
+    /// group node and its IOMMUFD cdev; both discover to the same host BDF.
+    async fn find_vfio_device_by_host_bdf(
+        &self,
+        device: &VfioDeviceModernHandle,
+    ) -> Option<String> {
+        let host_bdf = device.with(|d| d.config.host_bdf.clone()).await;
+        if host_bdf.is_empty() {
+            return None;
+        }
+
+        for (device_id, dev) in &self.devices {
+            if let DeviceType::VfioModern(existing) = dev.lock().await.get_device_info().await {
+                if existing.lock().await.config.host_bdf == host_bdf {
+                    return Some(device_id.to_string());
+                }
+            }
+        }
+
+        None
+    }
+
     async fn find_device(&self, host_path: String) -> Option<String> {
         for (device_id, dev) in &self.devices {
             match dev.lock().await.get_device_info().await {
@@ -346,15 +370,39 @@ impl DeviceManager {
                 vfio_base.iommu_group_devnode = PathBuf::from(dev_host_path);
                 vfio_base.virt_path = virt_path;
 
-                match VfioDeviceModernHandle::new(device_id.clone(), &vfio_base) {
-                    Ok(device) => Arc::new(Mutex::new(device)),
+                let vfio_device = match VfioDeviceModernHandle::new(device_id.clone(), &vfio_base) {
+                    Ok(device) => device,
                     Err(err) => {
                         if let Some((index, _)) = vfio_base.virt_path.as_ref() {
                             self.shared_info.release_device_index(*index, false);
                         }
                         return Err(err);
                     }
+                };
+
+                // One physical device can be reached through more than one
+                // node: the legacy IOMMU group (`/dev/vfio/N`) and its
+                // IOMMUFD cdev (`/dev/vfio/devices/vfioX`). Both discover to
+                // the same host BDF, so reuse the device already registered
+                // under either alias. Otherwise the hypervisor is asked to
+                // assign the same host device twice and fails with
+                // `DeviceAlreadyInUse`.
+                if let Some(device_matched_id) =
+                    self.find_vfio_device_by_host_bdf(&vfio_device).await
+                {
+                    if let Some((index, _)) = vfio_base.virt_path.as_ref() {
+                        self.shared_info.release_device_index(*index, false);
+                    }
+                    info!(
+                        sl!(),
+                        "vfio device with host BDF {:?} is already registered as {:?}, reusing it",
+                        vfio_device.with(|d| d.config.host_bdf.clone()).await,
+                        device_matched_id
+                    );
+                    return Ok(device_matched_id);
                 }
+
+                Arc::new(Mutex::new(vfio_device))
             }
             DeviceConfig::VhostUserBlkCfg(config) => {
                 // try to find the device, found and just return id.
@@ -698,7 +746,8 @@ pub async fn find_cold_plugged_vfio_ap(
     for dev in devices {
         if let DeviceType::VfioModern(inner) = dev.lock().await.get_device_info().await {
             let guard = inner.lock().await;
-            if guard.device.device_type == VfioDeviceType::MediatedAp
+            if guard.is_cold_plugged
+                && guard.device.device_type == VfioDeviceType::MediatedAp
                 && guard.config.iommu_group_devnode == Path::new(host_path)
             {
                 return Some(guard.config.ap_devices.clone());
@@ -706,6 +755,55 @@ pub async fn find_cold_plugged_vfio_ap(
         }
     }
     None
+}
+
+/// A PCI function of a sandbox-level cold-plugged VFIO device together with
+/// the device metadata needed to build the agent/CDI entry.
+#[derive(Clone, Debug, Default)]
+pub struct ColdPluggedVfioDevice {
+    pub host_bdf: String,
+    pub guest_pci_path: Option<String>,
+    pub vendor_id: Option<String>,
+    pub class_code: Option<u32>,
+}
+
+/// Returns every PCI function actually attached by a sandbox-level
+/// cold-plugged VFIO device.
+///
+/// These devices are injected before VM boot (so they are already present in
+/// the guest) and their slots are read back after boot. `handler_devices` uses
+/// this to skip `do_handle_device` for a container's `/dev/vfio/*` node that
+/// belongs to such a device, mirroring the network-endpoint cold-plug skip,
+/// while preserving the registered device metadata for CDI annotation.
+/// Only functions with an actual guest slot assignment are returned, so a
+/// multi-function host group never advertises a secondary function at the
+/// primary function's slot.
+pub async fn list_cold_plugged_vfio_devices(
+    d: &RwLock<DeviceManager>,
+) -> Vec<ColdPluggedVfioDevice> {
+    // Avoid holding the DeviceManager read-lock across .await points.
+    let devices: Vec<ArcMutexDevice> = {
+        let dm = d.read().await;
+        dm.devices.values().cloned().collect()
+    };
+    let mut result = Vec::new();
+    for dev in devices {
+        if let DeviceType::VfioModern(inner) = dev.lock().await.get_device_info().await {
+            let guard = inner.lock().await;
+            if !guard.is_cold_plugged || guard.device.device_type != VfioDeviceType::Normal {
+                continue;
+            }
+            for (host_bdf, guest_pci_path) in guard.guest_pci_path_assignments() {
+                result.push(ColdPluggedVfioDevice {
+                    host_bdf,
+                    guest_pci_path,
+                    vendor_id: guard.device.primary.vendor_id.clone(),
+                    class_code: guard.device.primary.class_code,
+                });
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1000,5 +1098,137 @@ mod tests {
                 "qdev ID must start with an ASCII alphabetic character for QEMU"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cold_plug_queries_ignore_hot_plugged_vfio_devices() {
+        use super::{find_cold_plugged_vfio_ap, list_cold_plugged_vfio_devices};
+        use crate::vfio_device::{
+            VfioDevice, VfioDeviceBase, VfioDeviceModern, VfioDeviceModernHandle, VfioDeviceType,
+        };
+        use std::path::PathBuf;
+
+        let vfio_handle = |device: VfioDeviceModern| {
+            Arc::new(Mutex::new(VfioDeviceModernHandle {
+                inner: Arc::new(Mutex::new(device)),
+            }))
+        };
+
+        let mut manager = DeviceManager::new(Arc::new(Qemu::new()), None)
+            .await
+            .unwrap();
+
+        let hot_pci = VfioDeviceModern {
+            device_id: "hot_pci".into(),
+            config: VfioDeviceBase {
+                host_bdf: "0000:01:00.0".into(),
+                host_bdfs: vec!["0000:01:00.0".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        manager
+            .devices
+            .insert("hot_pci".into(), vfio_handle(hot_pci));
+
+        let cold_pci = VfioDeviceModern {
+            device_id: "cold_pci".into(),
+            config: VfioDeviceBase {
+                host_bdf: "0000:02:00.0".into(),
+                host_bdfs: vec!["0000:02:00.0".into()],
+                ..Default::default()
+            },
+            is_cold_plugged: true,
+            ..Default::default()
+        };
+        manager
+            .devices
+            .insert("cold_pci".into(), vfio_handle(cold_pci));
+
+        let hot_ap = VfioDeviceModern {
+            device_id: "hot_ap".into(),
+            device: VfioDevice {
+                device_type: VfioDeviceType::MediatedAp,
+                ..Default::default()
+            },
+            config: VfioDeviceBase {
+                iommu_group_devnode: PathBuf::from("/dev/vfio/hot_ap"),
+                ap_devices: vec!["0a.0001".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        manager.devices.insert("hot_ap".into(), vfio_handle(hot_ap));
+
+        let cold_ap = VfioDeviceModern {
+            device_id: "cold_ap".into(),
+            device: VfioDevice {
+                device_type: VfioDeviceType::MediatedAp,
+                ..Default::default()
+            },
+            config: VfioDeviceBase {
+                iommu_group_devnode: PathBuf::from("/dev/vfio/cold_ap"),
+                ap_devices: vec!["0b.0002".into()],
+                ..Default::default()
+            },
+            is_cold_plugged: true,
+            ..Default::default()
+        };
+        manager
+            .devices
+            .insert("cold_ap".into(), vfio_handle(cold_ap));
+
+        let manager = RwLock::new(manager);
+
+        let devices = list_cold_plugged_vfio_devices(&manager).await;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].host_bdf, "0000:02:00.0");
+
+        assert_eq!(
+            find_cold_plugged_vfio_ap(&manager, "/dev/vfio/hot_ap").await,
+            None
+        );
+        assert_eq!(
+            find_cold_plugged_vfio_ap(&manager, "/dev/vfio/cold_ap").await,
+            Some(vec!["0b.0002".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_plug_queries_preserve_per_function_guest_paths() {
+        use super::list_cold_plugged_vfio_devices;
+        use crate::device::pci_path::PciPath;
+        use crate::vfio_device::{VfioDeviceBase, VfioDeviceModern, VfioDeviceModernHandle};
+        use std::convert::TryFrom;
+
+        let mut manager = DeviceManager::new(Arc::new(Qemu::new()), None)
+            .await
+            .unwrap();
+        let cold_pci = VfioDeviceModern {
+            device_id: "cold_group".into(),
+            config: VfioDeviceBase {
+                host_bdf: "0000:01:00.0".into(),
+                host_bdfs: vec!["0000:01:00.0".into(), "0000:01:00.1".into()],
+                guest_pci_path: Some(PciPath::try_from("0b/00").unwrap()),
+                ..Default::default()
+            },
+            device_options: vec!["0000:01:00.0=0b/00.0".into(), "0000:01:00.1=0b/00.1".into()],
+            is_cold_plugged: true,
+            ..Default::default()
+        };
+        manager.devices.insert(
+            "cold_group".into(),
+            Arc::new(Mutex::new(VfioDeviceModernHandle {
+                inner: Arc::new(Mutex::new(cold_pci)),
+            })),
+        );
+
+        let manager = RwLock::new(manager);
+        let devices = list_cold_plugged_vfio_devices(&manager).await;
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].host_bdf, "0000:01:00.0");
+        assert_eq!(devices[0].guest_pci_path.as_deref(), Some("0b/00.0"));
+        assert_eq!(devices[1].host_bdf, "0000:01:00.1");
+        assert_eq!(devices[1].guest_pci_path.as_deref(), Some("0b/00.1"));
     }
 }

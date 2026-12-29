@@ -258,8 +258,7 @@ impl CloudHypervisorInner {
                 let path = Self::clh_pci_info_to_path(bdf)?;
                 self.device_ids
                     .insert(vfio.device_id.clone(), vfio.device_id.clone());
-                vfio.device_options = vec![format!("{}={path}", vfio.device.primary.addr)];
-                vfio.config.guest_pci_path = Some(path);
+                vfio.set_primary_guest_pci_path(path);
             }
         }
 

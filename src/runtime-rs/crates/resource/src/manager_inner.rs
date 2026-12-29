@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use hypervisor::{
     device::{
         device_manager::{
-            do_handle_device, find_cold_plugged_vfio_ap, get_block_device_info, DeviceManager,
+            do_handle_device, find_cold_plugged_vfio_ap, get_block_device_info,
+            list_cold_plugged_vfio_devices, ColdPluggedVfioDevice, DeviceManager,
         },
         util::{get_host_path, DEVICE_TYPE_BLOCK, DEVICE_TYPE_CHAR},
         DeviceConfig, DeviceType,
@@ -279,9 +280,15 @@ impl ResourceManagerInner {
                         .context("do handle initdata block device failed.")?;
                 }
                 ResourceConfig::VfioDeviceModern(vfiobase) => {
-                    do_handle_device(&self.device_manager, &DeviceConfig::VfioModernCfg(vfiobase))
-                        .await
-                        .context("do handle vfio device failed.")?;
+                    let device_info = do_handle_device(
+                        &self.device_manager,
+                        &DeviceConfig::VfioModernCfg(vfiobase),
+                    )
+                    .await
+                    .context("do handle vfio device failed.")?;
+                    if let DeviceType::VfioModern(vfio_device) = device_info {
+                        vfio_device.lock().await.is_cold_plugged = true;
+                    }
                 }
             };
         }
@@ -658,16 +665,42 @@ impl ResourceManagerInner {
         // hot-plug path and fail with ENOENT.
         let mut cold_plug_bdfs: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
+        // Only network endpoints participate in the unmatched-device fallback
+        // injection at the end of this function. Ordinary cold-plugged VFIO
+        // devices must only be matched against devices actually requested by
+        // the current container.
+        let mut network_endpoint_bdfs: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
         if let Some(network) = &self.network {
             for endpoint in network.endpoints().await {
                 if let Some(bdf) = endpoint.host_bdf().await {
                     let path = endpoint.guest_pci_path().await;
+                    network_endpoint_bdfs.insert(bdf.clone(), path.clone());
                     cold_plug_bdfs.insert(bdf, path);
                 }
             }
         }
 
+        // Sandbox-level cold-plugged VFIO PCI devices (e.g. GPUs passed via
+        // cold plug) are already present in the guest and have their slot read
+        // back after boot. Add their BDFs so a container's matching /dev/vfio/*
+        // node skips the hot-plug path below, and keep the registered metadata
+        // so the reused entry can still produce CDI annotations.
+        let mut cold_plug_devices: HashMap<String, ColdPluggedVfioDevice> = HashMap::new();
+        for device in list_cold_plugged_vfio_devices(&self.device_manager).await {
+            cold_plug_bdfs
+                .entry(device.host_bdf.clone())
+                .or_insert(device.guest_pci_path.clone());
+            cold_plug_devices
+                .entry(device.host_bdf.clone())
+                .or_insert(device);
+        }
+
         let linux_devices = linux.devices().clone().unwrap_or_default();
+        // A cold-plugged device can appear under several nodes (legacy IOMMU
+        // group and IOMMUFD cdev); the guest only needs one agent entry.
+        let mut seen_cold_plug_bdfs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for d in linux_devices.iter() {
             match d.typ() {
                 LinuxDeviceType::B => {
@@ -761,13 +794,29 @@ impl ResourceManagerInner {
                     // the group so a legacy multi-device group is matched
                     // deterministically.  The skip depends only on BDF
                     // membership, never on the guest PCI path being resolved.
-                    let matched_bdf = vfio_path_to_bdfs(&host_path)
+                    let matched_bdfs: Vec<String> = vfio_path_to_bdfs(&host_path)
                         .into_iter()
-                        .find(|bdf| cold_plug_bdfs.contains_key(bdf));
-                    if let Some(host_bdf) = matched_bdf {
-                        // unwrap: contains_key above guarantees presence
-                        let maybe_guest_path = cold_plug_bdfs.get(&host_bdf).unwrap();
-                        if let Some(guest_pci_path) = maybe_guest_path {
+                        .filter(|bdf| cold_plug_bdfs.contains_key(bdf))
+                        .collect();
+                    if !matched_bdfs.is_empty() {
+                        if matched_bdfs
+                            .iter()
+                            .any(|bdf| seen_cold_plug_bdfs.contains(bdf))
+                        {
+                            debug!(
+                                sl!(),
+                                "handler_devices: cold-plugged VFIO device already added under \
+                                 another node, skipping duplicate";
+                                "host_bdfs" => ?matched_bdfs,
+                                "host_path" => &host_path,
+                            );
+                            continue;
+                        }
+                        for bdf in &matched_bdfs {
+                            seen_cold_plug_bdfs.insert(bdf.clone());
+                        }
+                        let options = vfio_agent_options_for_bdfs(&matched_bdfs, &cold_plug_bdfs);
+                        if !options.is_empty() {
                             let container_path = d.path().display().to_string();
                             let group_num = d
                                 .path()
@@ -779,11 +828,16 @@ impl ResourceManagerInner {
                                 id: group_num,
                                 container_path,
                                 field_type: vfio_mode.to_string(),
-                                options: vec![format!("{}={}", host_bdf, guest_pci_path)],
+                                options,
                                 ..Default::default()
                             };
+                            let device_info = cold_plugged_device_info(
+                                &matched_bdfs,
+                                &cold_plug_devices,
+                                d.path().clone(),
+                            );
                             devices.push(ContainerDevice {
-                                device_info: None,
+                                device_info,
                                 device: agent_device,
                             });
                         } else {
@@ -791,7 +845,7 @@ impl ResourceManagerInner {
                                 sl!(),
                                 "handler_devices: cold-plug VFIO device has no \
                                  resolved guest PCI path, skipping agent device entry";
-                                "host_bdf" => &host_bdf,
+                                "host_bdfs" => ?matched_bdfs,
                             );
                         }
                         // Always skip do_handle_device for cold-plugged devices.
@@ -919,59 +973,36 @@ impl ResourceManagerInner {
         // mirroring what the Go runtime does in appendPhysicalEndpointDevices.
         let seen_bdfs: std::collections::HashSet<String> = devices
             .iter()
-            .filter_map(|cd| {
-                cd.device.options.first().and_then(|opt| {
-                    let bdf_part = opt.split('=').next()?;
-                    // strip leading "0000:" to get "BB:DD.F"
-                    let stripped = bdf_part.trim_start_matches("0000:");
-                    Some(format!("0000:{}", stripped))
-                })
+            .flat_map(|cd| cd.device.options.iter())
+            .filter_map(|opt| {
+                let bdf_part = opt.split('=').next()?;
+                // strip leading "0000:" to get "BB:DD.F"
+                let stripped = bdf_part.trim_start_matches("0000:");
+                Some(format!("0000:{}", stripped))
             })
             .collect();
 
         let vfio_mode = vfio_pci_driver(&self.toml_config.runtime.vfio_mode);
 
-        for (host_bdf, maybe_guest_path) in &cold_plug_bdfs {
+        let mut pending_groups: HashMap<String, Vec<String>> = HashMap::new();
+        for (host_bdf, maybe_guest_path) in &network_endpoint_bdfs {
             if seen_bdfs.contains(host_bdf) {
                 continue;
             }
-            let guest_pci_path = match maybe_guest_path {
-                Some(p) => p,
-                None => {
-                    warn!(
-                        sl!(),
-                        "handler_devices: cold-plug physical endpoint has no resolved \
-                         guest PCI path, skipping VFIO device exposure";
-                        "host_bdf" => host_bdf,
-                    );
-                    continue;
-                }
-            };
-            if let Some(vfio_group_path) = bdf_to_vfio_group_path(host_bdf) {
-                let group_num = std::path::Path::new(&vfio_group_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                info!(
+            if maybe_guest_path.is_none() {
+                warn!(
                     sl!(),
-                    "handler_devices: injecting vfio-pci-gk entry for cold-plug \
-                     physical endpoint";
+                    "handler_devices: cold-plug physical endpoint has no resolved \
+                     guest PCI path, skipping VFIO device exposure";
                     "host_bdf" => host_bdf,
-                    "guest_pci_path" => guest_pci_path,
-                    "vfio_group" => &vfio_group_path,
                 );
-                let agent_device = Device {
-                    id: group_num,
-                    container_path: vfio_group_path,
-                    field_type: vfio_mode.to_string(),
-                    options: vec![format!("{}={}", host_bdf, guest_pci_path)],
-                    ..Default::default()
-                };
-                devices.push(ContainerDevice {
-                    device_info: None,
-                    device: agent_device,
-                });
+                continue;
+            }
+            if let Some(vfio_group_path) = bdf_to_vfio_group_path(host_bdf) {
+                pending_groups
+                    .entry(vfio_group_path)
+                    .or_default()
+                    .push(host_bdf.clone());
             } else {
                 warn!(
                     sl!(),
@@ -979,6 +1010,42 @@ impl ResourceManagerInner {
                     host_bdf
                 );
             }
+        }
+
+        for (vfio_group_path, mut host_bdfs) in pending_groups {
+            host_bdfs.sort();
+            let options = vfio_agent_options_for_bdfs(&host_bdfs, &cold_plug_bdfs);
+            if options.is_empty() {
+                continue;
+            }
+            let group_num = Path::new(&vfio_group_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            info!(
+                sl!(),
+                "handler_devices: injecting vfio-pci-gk entry for cold-plug physical endpoint";
+                "host_bdfs" => ?host_bdfs,
+                "vfio_group" => &vfio_group_path,
+                "options" => ?options,
+            );
+            let device_info = cold_plugged_device_info(
+                &host_bdfs,
+                &cold_plug_devices,
+                PathBuf::from(&vfio_group_path),
+            );
+            let agent_device = Device {
+                id: group_num,
+                container_path: vfio_group_path,
+                field_type: vfio_mode.to_string(),
+                options,
+                ..Default::default()
+            };
+            devices.push(ContainerDevice {
+                device_info,
+                device: agent_device,
+            });
         }
 
         Ok(devices)
@@ -1437,6 +1504,36 @@ fn bdf_to_vfio_group_path(bdf: &str) -> Option<String> {
     }
 }
 
+fn cold_plugged_device_info(
+    bdfs: &[String],
+    cold_plug_devices: &HashMap<String, ColdPluggedVfioDevice>,
+    host_path: PathBuf,
+) -> Option<DeviceInfo> {
+    bdfs.iter()
+        .find_map(|bdf| cold_plug_devices.get(bdf))
+        .map(|device| DeviceInfo {
+            vendor_id: device.vendor_id.clone().unwrap_or_default(),
+            class_id: format!("{:#08x}", device.class_code.unwrap_or_default()),
+            host_path,
+        })
+}
+
+fn vfio_agent_options_for_bdfs(
+    bdfs: &[String],
+    cold_plug_bdfs: &HashMap<String, Option<String>>,
+) -> Vec<String> {
+    let options: Vec<String> = bdfs
+        .iter()
+        .filter_map(|bdf| {
+            cold_plug_bdfs
+                .get(bdf)
+                .and_then(|path| path.as_ref())
+                .map(|path| format!("{}={}", bdf, path))
+        })
+        .collect();
+    sort_options_by_pcipath(options)
+}
+
 /// Resolve a VFIO char device path to *all* host PCI BDFs it exposes.
 ///
 /// Handles two formats:
@@ -1627,12 +1724,17 @@ fn vfio_pci_driver(mode: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::device_cgroup_access_is_readonly;
+    use super::{
+        cold_plugged_device_info, device_cgroup_access_is_readonly, vfio_agent_options_for_bdfs,
+        ColdPluggedVfioDevice,
+    };
     use oci_spec::runtime::{
         Linux, LinuxBuilder, LinuxDeviceCgroup, LinuxDeviceCgroupBuilder, LinuxDeviceType,
         LinuxResourcesBuilder,
     };
     use rstest::rstest;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
 
     const MAJOR: i64 = 8;
     const MINOR: i64 = 0;
@@ -1707,5 +1809,56 @@ mod tests {
             MAJOR,
             MINOR
         ));
+    }
+
+    #[test]
+    fn test_vfio_agent_options_aggregates_per_function_paths() {
+        let mut cold_plug_bdfs = HashMap::new();
+        cold_plug_bdfs.insert("0000:01:00.1".to_string(), Some("bb/00.1".to_string()));
+        cold_plug_bdfs.insert("0000:01:00.0".to_string(), Some("bb/00.0".to_string()));
+        let bdfs = vec!["0000:01:00.0".to_string(), "0000:01:00.1".to_string()];
+
+        assert_eq!(
+            vfio_agent_options_for_bdfs(&bdfs, &cold_plug_bdfs),
+            vec![
+                "0000:01:00.0=bb/00.0".to_string(),
+                "0000:01:00.1=bb/00.1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_vfio_agent_options_skips_unresolved_paths() {
+        let mut cold_plug_bdfs = HashMap::new();
+        cold_plug_bdfs.insert("0000:01:00.0".to_string(), None);
+        cold_plug_bdfs.insert("0000:01:00.1".to_string(), Some("bb/00.1".to_string()));
+        let bdfs = vec!["0000:01:00.0".to_string(), "0000:01:00.1".to_string()];
+
+        assert_eq!(
+            vfio_agent_options_for_bdfs(&bdfs, &cold_plug_bdfs),
+            vec!["0000:01:00.1=bb/00.1".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_cold_plugged_device_info_preserves_metadata() {
+        let mut cold_plug_devices = HashMap::new();
+        cold_plug_devices.insert(
+            "0000:01:00.0".to_string(),
+            ColdPluggedVfioDevice {
+                host_bdf: "0000:01:00.0".to_string(),
+                guest_pci_path: Some("bb/00.0".to_string()),
+                vendor_id: Some("0x10de".to_string()),
+                class_code: Some(0x030000),
+            },
+        );
+        let bdfs = vec!["0000:01:00.0".to_string()];
+        let host_path = PathBuf::from("/dev/vfio/devices/vfio0");
+
+        let info = cold_plugged_device_info(&bdfs, &cold_plug_devices, host_path.clone()).unwrap();
+
+        assert_eq!(info.vendor_id, "0x10de");
+        assert_eq!(info.class_id, "0x030000");
+        assert_eq!(info.host_path, host_path);
     }
 }

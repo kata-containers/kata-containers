@@ -1602,9 +1602,7 @@ impl QemuInner {
                     let mut vfio_device = vfiodev.lock().await;
                     if device_type != VfioDeviceType::MediatedAp {
                         if let Some(pci_path) = guest_pci_path {
-                            vfio_device.config.guest_pci_path = Some(pci_path.clone());
-                            vfio_device.device_options =
-                                vec![format!("{}={}", vfio_device.device.primary.addr, pci_path)];
+                            vfio_device.set_primary_guest_pci_path(pci_path);
                         }
                     }
                     info!(
