@@ -24,7 +24,7 @@
 //! being misinterpreted.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use serde_derive::{Deserialize, Serialize};
@@ -227,15 +227,22 @@ impl MicrovmState {
     /// that an incompatible snapshot fails with [`PersistError::EpochMismatch`]
     /// instead of an obscure deserialization error.
     pub fn load_from_file(path: &Path) -> std::result::Result<Self, PersistError> {
-        let file = File::open(path)?;
-        let value: serde_json::Value = serde_json::from_reader(BufReader::new(file))?;
-        let found = value
-            .get("header")
-            .and_then(|h| h.get("format_epoch"))
+        // Skip the large vCPU and device states during the epoch check.
+        #[derive(Deserialize)]
+        struct HeaderOnly {
+            #[serde(default)]
+            header: serde_json::Value,
+        }
+
+        let data = std::fs::read(path)?;
+        let HeaderOnly { header } = serde_json::from_slice(&data)?;
+        let found = header
+            .get("format_epoch")
             .and_then(|e| e.as_u64())
             .unwrap_or(0);
         check_epoch(found, FORMAT_EPOCH)?;
-        Ok(serde_json::from_value(value)?)
+
+        Ok(serde_json::from_slice(&data)?)
     }
 
     /// Validate the state that must be present before a restored VM can run.
@@ -319,7 +326,8 @@ mod tests {
         let file = TempFile::new().unwrap();
         let json = serde_json::json!({
             "header": { "format_epoch": FORMAT_EPOCH + 1 },
-            "vcpu_states": [],
+            // The epoch mismatch must take precedence over an incompatible layout.
+            "vcpu_states": "unknown layout",
         });
         serde_json::to_writer(File::create(file.as_path()).unwrap(), &json).unwrap();
 
