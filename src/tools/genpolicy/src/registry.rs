@@ -74,18 +74,14 @@ pub struct ImageLayer {
     pub diff_id: String,
     pub passwd: String,
     pub group: String,
-    /// The dm-verity root hash the host's EROFS snapshotter will produce for this layer,
-    /// derived locally by rebuilding the layer image. Empty when image layer verification
-    /// is off.
+    /// The dm-verity root hash of the layer's EROFS image. Empty without image layer verification.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verity_hash: String,
-    /// The byte offset of the dm-verity hash area in that layer image. Zero when image
-    /// layer verification is off.
+    /// The byte offset of the hash area in that image. Zero without image layer verification.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub verity_hash_offset: u64,
-    /// The compressed layer digest the root hash was derived for. containerd writes a UUID
-    /// derived from it into the layer image, so the same diff_id compressed differently
-    /// has a different root hash.
+    /// The layer digest the root hash was derived for. The image's UUID depends on it, so the
+    /// same diff_id compressed differently has a different root hash.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verity_layer_digest: String,
     /// The `mkfs.erofs` the layer image was rebuilt with.
@@ -696,9 +692,8 @@ async fn get_users_from_layer(
     }
 }
 
-/// Whether genpolicy reads a layer of this media type. Other layers are skipped, except
-/// with image layer verification, where the policy must declare every layer the host
-/// presents.
+/// Whether genpolicy can read a layer of this media type. With image layer verification, other
+/// types are an error, because the policy must declare every layer.
 pub fn is_readable_layer(media_type: &str, digest: &str, derive_verity: bool) -> Result<bool> {
     if media_type == manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE
         || media_type == manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
