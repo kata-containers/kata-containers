@@ -259,6 +259,7 @@
         "resource-field": false,
         "missing-annotation": false
     },
+    "guest_file_mounts": [],
     "sandbox": {
         "storages": [
             {

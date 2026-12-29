@@ -497,6 +497,13 @@ function cleanup() {
 	cleanup_kata_deploy
 }
 
+function is_hosted_coco_dev_canary() {
+	[[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && "${RUNNER_ARCH:-}" == "X64" && \
+		"${KUBERNETES}" == "vanilla" && "${KATA_HYPERVISOR}" == "qemu-coco-dev-runtime-rs" && \
+		"${SNAPSHOTTER}" == "nydus" && "${PULL_TYPE}" == "guest-pull" && \
+		"${AUTO_GENERATE_POLICY}" == "yes" ]]
+}
+
 function main() {
 	export KATA_HOST_OS="${KATA_HOST_OS:-}"
 	export K8S_TEST_HOST_TYPE="${K8S_TEST_HOST_TYPE:-}"
@@ -520,6 +527,15 @@ function main() {
 
 	info "Exporting AUTO_GENERATE_POLICY=${AUTO_GENERATE_POLICY}"
 	export AUTO_GENERATE_POLICY
+
+	# Both deploy-kata and run-tests run this PR checkout, even when the
+	# workflow itself comes from the base branch.
+	KATA_TEST_GUEST_FILE_MOUNTS="${KATA_TEST_GUEST_FILE_MOUNTS:-false}"
+	if is_hosted_coco_dev_canary; then
+		KATA_TEST_GUEST_FILE_MOUNTS=true
+	fi
+	info "Exporting KATA_TEST_GUEST_FILE_MOUNTS=${KATA_TEST_GUEST_FILE_MOUNTS}"
+	export KATA_TEST_GUEST_FILE_MOUNTS
 
 	action="${1:-}"
 

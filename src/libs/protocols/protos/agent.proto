@@ -65,6 +65,7 @@ service AgentService {
 
 	// misc (TODO: some rpcs can be replaced by hyperstart-exec)
 	rpc CreateSandbox(CreateSandboxRequest) returns (google.protobuf.Empty);
+	rpc SetSandboxHosts(SetSandboxHostsRequest) returns (google.protobuf.Empty);
 	rpc DestroySandbox(DestroySandboxRequest) returns (google.protobuf.Empty);
 	rpc OnlineCPUMem(OnlineCPUMemRequest) returns (google.protobuf.Empty);
 	rpc ReseedRandomDev(ReseedRandomDevRequest) returns (google.protobuf.Empty);
@@ -320,6 +321,23 @@ message CreateSandboxRequest {
 	string guest_hook_path = 6;
 	// This field is the list of kernel modules to be loaded in the guest kernel.
 	repeated KernelModule kernel_modules = 7;
+}
+
+message SetSandboxHostsRequest {
+	// The lines of the pod's hosts file, in order.
+	//
+	// The agent uses these lines as a template for each container in the
+	// sandbox that mounts /etc/hosts without a source. The template cannot
+	// be changed once written: sending different lines later is
+	// an error. Unlike hostname and dns, these cannot be part of
+	// CreateSandboxRequest, because the host only learns about the hosts
+	// file from the container specs.
+	repeated string hosts = 1;
+	// Pod identity from the OCI annotations. Sandbox API pods supply it
+	// before their first CreateContainerRequest; Task API policy already
+	// knows it from the pause container.
+	string sandbox_name = 2;
+	string sandbox_namespace = 3;
 }
 
 message DestroySandboxRequest {

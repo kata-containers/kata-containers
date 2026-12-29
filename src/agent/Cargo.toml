@@ -83,6 +83,7 @@ safe-path.workspace = true
 # to be modified at runtime.
 logging.workspace = true
 pathrs.workspace = true
+rand.workspace = true
 vsock-exporter.workspace = true
 
 # Initdata

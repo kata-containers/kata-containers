@@ -1035,6 +1035,12 @@ function helm_helper() {
 	# Copy the base values file to the temporary file
 	cp "${base_values_file}" "${values_yaml}"
 
+	if [[ "${KATA_TEST_GUEST_FILE_MOUNTS:-false}" == "true" ]]; then
+		[[ "${KATA_HYPERVISOR}" == "qemu-coco-dev-runtime-rs" ]] || \
+			die "The guest file mounts CI canary requires qemu-coco-dev-runtime-rs"
+		yq -i '.shims.qemu-coco-dev-runtime-rs.dropIn = "[runtime]\nenable_guest_file_mounts = true\n"' "${values_yaml}"
+	fi
+
 	# Enable node-feature-discovery deployment
 	yq -i ".node-feature-discovery.enabled = true" "${values_yaml}"
 

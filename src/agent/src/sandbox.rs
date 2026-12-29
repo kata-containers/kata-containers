@@ -42,7 +42,7 @@ use crate::linux_abi::*;
 use crate::mount::{get_mount_fs_type, TYPE_ROOTFS};
 use crate::namespace::{Namespace, PidNamespaceKeeper};
 use crate::netlink::Handle;
-use crate::network::Network;
+use crate::network::{Network, KATA_GUEST_SANDBOX_DIR};
 use crate::pci;
 use crate::storage::StorageDeviceGeneric;
 use crate::uevent::{Uevent, UeventMatcher};
@@ -122,6 +122,10 @@ pub struct Sandbox {
     pub logger: Logger,
     pub id: String,
     pub hostname: String,
+    pub(crate) sandbox_dir: PathBuf,
+    /// Lines of the hosts file from SetSandboxHostsRequest, which cannot be
+    /// changed once set.
+    pub hosts: Option<Vec<String>>,
     pub containers: HashMap<String, LinuxContainer>,
     pub network: Network,
     pub mounts: Vec<String>,
@@ -159,6 +163,8 @@ impl Sandbox {
             logger: logger.clone(),
             id: String::new(),
             hostname: String::new(),
+            sandbox_dir: PathBuf::from(KATA_GUEST_SANDBOX_DIR),
+            hosts: None,
             network: Network::new(),
             containers: HashMap::new(),
             mounts: Vec::new(),

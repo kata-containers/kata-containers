@@ -165,7 +165,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-4a4c20d48254d738-hosts",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -175,7 +175,7 @@
                 "rprivate",
                 "rw"
               ],
-              "source": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-72cfcc0e64a0d1af-termination-log",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -340,9 +340,9 @@
       "patch": []
     },
     {
-      "description": "Shared filesystem system files are rejected",
+      "description": "Copied CRI network files are admitted when guest templates are unavailable",
       "base": "sandbox-rw",
-      "allowed": false,
+      "allowed": true,
       "patch": [
         {
           "op": "replace",
@@ -353,6 +353,18 @@
           "op": "replace",
           "path": "/OCI/Mounts/8/source",
           "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-89f0faae823d569c-hostname"
+        }
+      ]
+    },
+    {
+      "description": "Copied resolver source must use the current container's bundle ID",
+      "base": "sandbox-rw",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Mounts/9/source",
+          "value": "/run/kata-containers/shared/containers/b10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-8c0d97703dbbb30e-resolv.conf"
         }
       ]
     },

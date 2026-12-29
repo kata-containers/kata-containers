@@ -79,12 +79,11 @@ use crate::device::{
     update_env_pci,
 };
 use crate::features::get_build_features;
+use crate::guest_files::{setup_guest_file_mounts, setup_guest_hostname, setup_guest_hosts};
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
-use crate::network::{
-    copy_sandbox_files, remove_sandbox_files, setup_guest_dns, setup_guest_hostname,
-};
+use crate::network::{copy_sandbox_files, remove_sandbox_files, setup_guest_dns};
 use crate::passfd_io;
 use crate::pci;
 use crate::random;
@@ -1599,6 +1598,37 @@ impl agent_ttrpc::AgentService for AgentService {
         Ok(Empty::new())
     }
 
+    async fn set_sandbox_hosts(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::SetSandboxHostsRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "set_sandbox_hosts", req);
+        let policy_state = is_allowed_stateful(&req).await?;
+
+        {
+            let mut s = self.sandbox.lock().await;
+            match &s.hosts {
+                // The runtime sends the hosts file for each container, and it
+                // has to be the same each time.
+                Some(hosts) if *hosts == req.hosts => {}
+                Some(_) => {
+                    return Err(ttrpc_error(
+                        ttrpc::Code::INVALID_ARGUMENT,
+                        "the sandbox hosts file cannot be changed",
+                    ))
+                }
+                None => {
+                    setup_guest_hosts(&s.sandbox_dir, &req.hosts).map_ttrpc_err(same)?;
+                    s.hosts = Some(req.hosts);
+                }
+            }
+        }
+
+        policy_state.commit().await?;
+        Ok(Empty::new())
+    }
+
     async fn destroy_sandbox(
         &self,
         ctx: &TtrpcContext,
@@ -2538,8 +2568,8 @@ async fn do_add_swap_path(req: &AddSwapPathRequest) -> Result<()> {
 // - config.json at /<CONTAINER_BASE>/<cid>/config.json
 // - container rootfs bind mounted at /<CONTAINER_BASE>/<cid>/rootfs
 // - modify container spec root to point to /<CONTAINER_BASE>/<cid>/rootfs
-// Returns the previous cwd and the private sandbox files created in the
-// bundle, which the caller must remove if the container is not created.
+// Returns the previous cwd and the guest files created in the bundle,
+// which the caller must remove if the container is not created.
 pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<(PathBuf, Vec<PathBuf>)> {
     let spec_root = if let Some(sr) = &spec.root() {
         sr
@@ -2575,7 +2605,9 @@ pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<(PathBuf, Vec<PathBuf>
     oci_root.set_readonly(spec_root.readonly());
     spec.set_root(Some(oci_root));
 
-    let sandbox_files = copy_sandbox_files(spec, &bundle_path)?;
+    let mut sandbox_files = scopeguard::guard(Vec::new(), |files| remove_sandbox_files(&files));
+    setup_guest_file_mounts(&bundle_path, spec, &mut sandbox_files)?;
+    sandbox_files.extend(copy_sandbox_files(spec, &bundle_path)?);
 
     let enter_bundle = || -> Result<PathBuf> {
         let _ = spec.save(
@@ -2592,9 +2624,8 @@ pub fn setup_bundle(cid: &str, spec: &mut Spec) -> Result<(PathBuf, Vec<PathBuf>
         )?;
         Ok(olddir)
     };
-    let olddir = enter_bundle().inspect_err(|_| remove_sandbox_files(&sandbox_files))?;
-
-    Ok((olddir, sandbox_files))
+    let olddir = enter_bundle()?;
+    Ok((olddir, scopeguard::ScopeGuard::into_inner(sandbox_files)))
 }
 
 fn load_kernel_module(module: &protocols::agent::KernelModule) -> Result<()> {
@@ -2764,7 +2795,6 @@ async fn cdh_handler_sealed_secrets(oci: &mut Spec) -> Result<()> {
 
     for m in mounts.iter_mut() {
         let Some(source_path) = m.source().as_ref().and_then(|p| p.to_str()) else {
-            warn!(sl(), "Mount source is None or invalid");
             continue;
         };
 
@@ -2835,6 +2865,86 @@ mod tests {
             metadata: std::collections::HashMap::new(),
             timeout_nano: 0,
         }
+    }
+
+    #[cfg(not(feature = "agent-policy"))]
+    fn sandbox_hosts_service(dir: &Path) -> AgentService {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        sandbox.sandbox_dir = dir.to_path_buf();
+        AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        }
+    }
+
+    #[cfg(not(feature = "agent-policy"))]
+    #[tokio::test]
+    async fn test_set_sandbox_hosts_is_write_once() {
+        for hosts in [vec!["127.0.0.1 localhost".to_string()], vec![]] {
+            check_set_sandbox_hosts_is_write_once(hosts).await;
+        }
+    }
+
+    #[cfg(not(feature = "agent-policy"))]
+    async fn check_set_sandbox_hosts_is_write_once(hosts: Vec<String>) {
+        let dir = tempdir().unwrap();
+        let service = sandbox_hosts_service(dir.path());
+        let ctx = mk_ttrpc_context();
+        let path = dir.path().join("hosts");
+        let expected = if hosts.is_empty() {
+            ""
+        } else {
+            "127.0.0.1 localhost\n"
+        };
+        let request = protocols::agent::SetSandboxHostsRequest {
+            hosts,
+            ..Default::default()
+        };
+
+        service
+            .set_sandbox_hosts(&ctx, request.clone())
+            .await
+            .unwrap();
+        let template = fs::File::options().write(true).open(&path).unwrap();
+        template.set_modified(UNIX_EPOCH).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        service.set_sandbox_hosts(&ctx, request).await.unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        let changed = protocols::agent::SetSandboxHostsRequest {
+            hosts: vec!["127.0.0.1 different".to_string()],
+            ..Default::default()
+        };
+        let err = service.set_sandbox_hosts(&ctx, changed).await.unwrap_err();
+        assert!(matches!(err, ttrpc::Error::RpcStatus(status)
+            if status.code() == ttrpc::Code::INVALID_ARGUMENT));
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[cfg(not(feature = "agent-policy"))]
+    #[tokio::test]
+    async fn test_set_sandbox_hosts_recovers_after_invalid_first_request() {
+        let dir = tempdir().unwrap();
+        let service = sandbox_hosts_service(dir.path());
+        let ctx = mk_ttrpc_context();
+        let path = dir.path().join("hosts");
+        let invalid = protocols::agent::SetSandboxHostsRequest {
+            hosts: vec!["127.0.0.1 localhost\n".to_string()],
+            ..Default::default()
+        };
+
+        assert!(service.set_sandbox_hosts(&ctx, invalid).await.is_err());
+        assert!(!path.exists());
+
+        let valid = protocols::agent::SetSandboxHostsRequest {
+            hosts: vec!["127.0.0.1 localhost".to_string()],
+            ..Default::default()
+        };
+        service.set_sandbox_hosts(&ctx, valid).await.unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "127.0.0.1 localhost\n");
     }
 
     fn create_dummy_opts() -> CreateOpts {

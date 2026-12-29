@@ -40,6 +40,28 @@
           "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-8c0d97703dbbb30e-resolv.conf"
         }
       ]
+    },
+    {
+      "description": "Default settings reject a source-less hosts mount",
+      "base": "sandbox-rw",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Mounts/6/source",
+          "value": ""
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Mounts/8/source",
+          "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-89f0faae823d569c-hostname"
+        },
+        {
+          "op": "replace",
+          "path": "/OCI/Mounts/9/source",
+          "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-8c0d97703dbbb30e-resolv.conf"
+        }
+      ]
     }
   ]
 }
