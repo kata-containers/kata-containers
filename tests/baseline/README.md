@@ -76,7 +76,9 @@ not observe:
 - The guest agent refuses a policy change requested from inside the
   workload (`SetPolicy` is always refused by the gated agent,
   Phases 6/18). With `BASELINE_POLICY_PROBES=require` the suite probes
-  for it and fails if it cannot.
+  for it and fails if it cannot; require mode needs a gated guest
+  workload image that carries the probe tool, supplied via
+  `BASELINE_IMAGE` (the pinned stock image has none, by design).
 - A sandbox without a deploy admission does not start, and a revoked
   sandbox stops (Phase 10, plans 10-03/10-04). These need the Yakuza
   gated guest image and are evidenced with Phase 2's host in W3-exec;

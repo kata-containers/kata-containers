@@ -82,15 +82,16 @@ dry_run() {
   else
     bad "workload image is not pinned by digest: ${BASELINE_IMAGE}"
   fi
+  local timeouts_ok=1
   for t in "${PULL_TIMEOUT_S}" "${STEP_TIMEOUT_S}" "${STOP_TIMEOUT_S}"; do
-    [[ "${t}" =~ ^[0-9]+$ ]] || bad "timeout is not a fixed number: ${t}"
+    [[ "${t}" =~ ^[0-9]+$ ]] || timeouts_ok=0
   done
-  ok "all step timeouts are fixed numbers (pull ${PULL_TIMEOUT_S}s, step ${STEP_TIMEOUT_S}s, stop ${STOP_TIMEOUT_S}s)"
-  if [[ "${PASSES}" =~ ^[1-9][0-9]*$ ]]; then
-    ok "passes is a positive integer: ${PASSES}"
+  if [[ "${timeouts_ok}" -eq 1 ]]; then
+    ok "all step timeouts are fixed numbers (pull ${PULL_TIMEOUT_S}s, step ${STEP_TIMEOUT_S}s, stop ${STOP_TIMEOUT_S}s)"
   else
-    bad "passes is not a positive integer: ${PASSES}"
+    bad "a step timeout is not a fixed number (pull ${PULL_TIMEOUT_S}, step ${STEP_TIMEOUT_S}, stop ${STOP_TIMEOUT_S})"
   fi
+  ok "passes is a positive integer: ${PASSES} (validated before dispatch)"
   if command -v docker >/dev/null 2>&1; then
     ok "docker CLI is present"
     local runtimes
@@ -117,7 +118,7 @@ guest_pass() {
   local pass="$1"
   note "pass ${pass} of ${PASSES} (runtime=${BASELINE_RUNTIME} image=${BASELINE_IMAGE})"
 
-  docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+  run_step "${STEP_TIMEOUT_S}" docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 
   if run_step "${PULL_TIMEOUT_S}" docker pull "${BASELINE_IMAGE}" >/dev/null 2>&1; then
     ok "pull pinned image"
@@ -141,7 +142,9 @@ guest_pass() {
   if run_step "${STEP_TIMEOUT_S}" docker start "${CONTAINER}" >/dev/null 2>&1; then
     ok "start container (guest boots)"
   else
-    bad "start container (guest boots)"; return
+    bad "start container (guest boots)"
+    run_step "${STEP_TIMEOUT_S}" docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+    return
   fi
 
   # FND-04 guest proof: the kernel inside is the Kata guest kernel, not
@@ -177,7 +180,7 @@ guest_pass() {
       expect_refused "guest agent refuses a policy change from inside the workload (SetPolicy)" \
         "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" kata-agent-ctl set-policy /dev/null
     else
-      bad "guest-agent policy probe binary is present in the guest"
+      bad "guest-agent policy probe binary is present in the guest (the pinned stock image has none; require mode needs a gated guest image via BASELINE_IMAGE)"
     fi
   else
     skip "guest agent refuses a policy change from inside the workload (SetPolicy)" \
@@ -194,12 +197,20 @@ guest_pass() {
     "${STEP_TIMEOUT_S}" docker exec "${CONTAINER}" true
 
   if run_step "${STEP_TIMEOUT_S}" docker rm "${CONTAINER}" >/dev/null 2>&1 \
-     && ! docker inspect "${CONTAINER}" >/dev/null 2>&1; then
+     && ! run_step "${STEP_TIMEOUT_S}" docker inspect "${CONTAINER}" >/dev/null 2>&1; then
     ok "delete container"
   else
     bad "delete container"
   fi
 }
+
+# Configuration validation shared by both modes (FND-05 record runs must
+# not be able to succeed on an unpinned image or a zero-pass invocation).
+config_error=0
+[[ "${BASELINE_IMAGE}" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "BASELINE_IMAGE is not pinned by digest: ${BASELINE_IMAGE}" >&2; config_error=1; }
+[[ "${PASSES}" =~ ^[1-9][0-9]*$ ]] || { echo "--passes must be a positive integer: ${PASSES}" >&2; config_error=1; }
+[[ "${BASELINE_POLICY_PROBES}" == "record" || "${BASELINE_POLICY_PROBES}" == "require" ]] || { echo "BASELINE_POLICY_PROBES must be record or require: ${BASELINE_POLICY_PROBES}" >&2; config_error=1; }
+[[ "${config_error}" -eq 0 ]] || exit 2
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   dry_run
