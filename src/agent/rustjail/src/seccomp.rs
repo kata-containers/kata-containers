@@ -120,6 +120,14 @@ pub fn init_seccomp(scmp: &LinuxSeccomp) -> Result<()> {
         filter.set_filter_attr(scmp_attr, 1)?;
     }
 
+    // Ensure unmentioned clone3 returns ENOSYS instead of EPERM for glibc fallback compatibility.
+    let has_clone3 = scmp.syscalls().iter().flatten().any(|s| s.names().iter().any(|n| n == "clone3"));
+    if !has_clone3 && matches!(def_action, ScmpAction::Errno(_)) {
+        if let Ok(clone3) = ScmpSyscall::from_name("clone3") {
+            let _ = filter.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3);
+        }
+    }
+
     // Load the filter
     filter.load()?;
 
