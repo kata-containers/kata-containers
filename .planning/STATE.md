@@ -91,3 +91,34 @@ passed).
   rule governs over FND-03): PRs #31, #32 and this write-back's
   predecessor #33 merged on green CI with their scores recorded as
   achieved.
+
+## W4 plan-first: Phase 16 phase plan (2026-12-30, Kata-in-Rattle continuation)
+
+Executed by the W4 seat under a fresh Realm binding PASS for this
+workspace (receipt: sota-realm-bound evidence,
+yakuza-binding-receipt-2026-12-30-w4plan.json, verdict pass; the
+provisioning run reported the workspace PROVEN and the probe that
+followed it passed). Texas governor: advisory PASS for lane
+yakuza-kata-rattle-2026-12-29-w4plan (window closed, mode advisory).
+
+- Phase 16's phase plan is authored at `.planning/phase-16-plan.md`
+  and the ROADMAP Phase 16 Plans line now names its six units
+  (16-01 to 16-06). This unit is plan authoring only: no FFI code and
+  no harness code were written.
+- The plan grounds its FFI inventory in the tree as it stands
+  (src/runtime-rs incl. the shim crates, src/agent incl. rustjail,
+  src/dragonball incl. its crates) and its capability claims in the
+  pinned Rattle release (RATTLE_COMMIT 3237c149). Two findings shape
+  the design and are recorded in the plan (section 7): the pinned
+  library cannot start a process and has no mmap or generic ioctl —
+  the phase criterion calls are exactly the foreign ones — and a
+  program foreign code calls into cannot be proved, which makes the
+  boundary one-way for proved code and constrains Phase 17's shim
+  shape.
+- The parity gate is drawn inside the phase (unit 16-05): parity
+  execution waits on W3-exec (FND-04/FND-05, owner-gated on D-C);
+  units 16-01 to 16-04 proceed without it and their fixture runs are
+  recorded as structural, never as parity evidence.
+- W4 continues from this plan: FFI scaffolding (16-02) and harness
+  mechanics (16-04) are the next units; parity execution (16-05)
+  remains gated on D-C.
