@@ -45,7 +45,7 @@ PASSES=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
-    --passes) PASSES="$2"; shift ;;
+    --passes) [[ $# -ge 2 ]] || { echo "--passes requires a value" >&2; exit 2; }; PASSES="$2"; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
