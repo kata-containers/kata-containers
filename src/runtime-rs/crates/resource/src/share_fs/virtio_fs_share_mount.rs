@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use hypervisor::utils::remove_dir_all_if_exists;
 use kata_sys_util::mount::{bind_remount, get_mount_points_under, umount_all, umount_timeout};
 use kata_types::k8s::is_watchable_mount;
+use nix::mount::MsFlags;
 use std::fs;
 use std::path::Path;
 
@@ -55,6 +56,7 @@ impl ShareFsMount for VirtiofsShareMount {
             config.readonly,
             false,
             config.is_rafs,
+            MsFlags::MS_SLAVE,
         )
         .context("share to guest")?;
         Ok(ShareFsMountResult {
@@ -64,6 +66,10 @@ impl ShareFsMount for VirtiofsShareMount {
     }
 
     async fn share_volume(&self, config: &ShareFsVolumeConfig) -> Result<ShareFsMountResult> {
+        // MS_PRIVATE matches the Go runtime's bindMount(..., "private"): it severs
+        // propagation from the volume source (e.g. a CSI staging mount), so an
+        // unmount of the source does not remove the bind mount from the shared
+        // directory while the sandbox is still running.
         let mut guest_path = utils::share_to_guest(
             &config.source,
             &config.target,
@@ -72,6 +78,7 @@ impl ShareFsMount for VirtiofsShareMount {
             config.readonly,
             true,
             config.is_rafs,
+            MsFlags::MS_PRIVATE,
         )
         .context("share to guest")?;
 
@@ -156,8 +163,17 @@ impl ShareFsMount for VirtiofsShareMount {
 
     async fn umount_volume(&self, file_name: &str) -> Result<()> {
         let host_dest = do_get_host_path(file_name, &self.id, "", true, false);
+        let host_ro_dest = do_get_host_path(file_name, &self.id, "", true, true);
+        debug!(
+            sl!(),
+            "umount volume: file_name = {}, rw = {}, ro = {}", file_name, host_dest, host_ro_dest
+        );
+
+        // The volume is bind mounted MS_PRIVATE (see share_volume), so the
+        // unmount of the RW path is not propagated to the RO copy that
+        // virtiofsd exports. Unmount the RO copy explicitly.
+        umount_timeout(&host_ro_dest, 0).context("umount volume (ro)")?;
         umount_timeout(&host_dest, 0).context("umount volume")?;
-        // Umount event will be propagated to ro directory
 
         // Remove the directory of mointpoint
         if let Ok(md) = fs::metadata(&host_dest) {
