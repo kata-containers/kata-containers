@@ -18,7 +18,8 @@ pub const SYSFS_DIR: &str = "/sys";
     target_arch = "riscv64",
     target_arch = "s390x",
     target_arch = "x86_64",
-    target_arch = "x86"
+    target_arch = "x86",
+    target_arch = "loongarch64"
 ))]
 // With NUMA, we need to make sure we use the correct root complex which is
 // defined by the pxb-pcie driver.

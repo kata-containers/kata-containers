@@ -64,6 +64,10 @@ ifneq ($(EXTRA_RUSTFEATURES),)
     override EXTRA_RUSTFEATURES := --features "$(EXTRA_RUSTFEATURES)"
 endif
 
+ifeq ($(TRIPLE),loongarch64-unknown-linux-musl)
+        override EXTRA_RUSTFLAGS += -C target-feature=+crt-static
+endif
+
 TARGET_PATH = ../../target/$(TRIPLE)/$(BUILD_TYPE)/$(TARGET)
 
 ##VAR DESTDIR=<path> is a directory prepended to each installed target file

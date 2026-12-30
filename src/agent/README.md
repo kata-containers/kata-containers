@@ -44,6 +44,8 @@ $ sudo ln -s /usr/bin/g++ /bin/musl-g++
 >
 > It is not currently possible to build using `musl` on ppc64le and s390x
 > since both platforms lack the `musl` target.
+> LoongArch64 support both `musl` and `gnu` targets, but the loongarch64-unknown-linux-musl target doesn't
+> enable static linking of the C runtime by default, so static linking must be explicitly requested.
 
 ### Build the agent binary
 
