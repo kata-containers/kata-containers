@@ -55,6 +55,7 @@ impl Stream {
             Stream::Unix(stream) | Stream::Vsock(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
+
     pub(crate) fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
         match self {
             Stream::Unix(stream) | Stream::Vsock(stream) => stream.as_fd().try_clone_to_owned(),

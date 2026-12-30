@@ -26,10 +26,7 @@ impl AgentManager for KataAgent {
     #[instrument(name = "agent.start", skip_all)]
     async fn start(&self, address: &str) -> Result<()> {
         info!(sl!(), "begin to connect agent {:?}", address);
-        self.set_socket_address(address)
-            .await
-            .context("set socket")?;
-        self.connect_agent_server()
+        self.connect_agent_server(address)
             .await
             .context("connect agent server")?;
         self.start_log_forwarder()
