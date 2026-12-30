@@ -18,7 +18,7 @@ use resource::{rootfs::Rootfs, volume::Volume};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 
-use crate::container_manager::{convert_agent_error, logger_with_process};
+use crate::container_manager::{convert_agent_error, is_termination_signal, logger_with_process};
 
 use super::{
     io::ContainerIo,
@@ -314,7 +314,20 @@ impl ContainerInner {
         all: bool,
     ) -> Result<()> {
         if self.check_state(vec![ProcessStatus::Stopped]).await.is_ok() {
-            return Ok(());
+            info!(
+                self.logger,
+                "init process has already stopped";
+                "process" => ?process,
+                "signal" => signal
+            );
+
+            // Stop requests stay idempotent; anything else cannot be delivered
+            // to a process that no longer exists. Signal 0 is a liveness query
+            // (see kill(2)): a stopped process is not alive.
+            if is_termination_signal(signal) {
+                return Ok(());
+            }
+            return Err(Error::ProcessAlreadyTerminated.into());
         }
 
         let mut process_id: agent::ContainerProcessID = process.clone().into();
