@@ -548,16 +548,7 @@ install_genpolicy_drop_ins() {
 	local -r settings_d="$1"
 	local -r examples_dir="$2"
 
-	# 10-* platform base
-	if ! is_coco_platform; then
-		if is_aks_cluster && [[ "${KATA_HOST_OS:-}" == "cbl-mariner" ]]; then
-			cp "${examples_dir}/10-non-coco-aks-cbl-mariner-drop-in.json" "${settings_d}/"
-		elif is_aks_cluster; then
-			cp "${examples_dir}/10-non-coco-aks-drop-in.json" "${settings_d}/"
-		else
-			cp "${examples_dir}/10-non-coco-drop-in.json" "${settings_d}/"
-		fi
-	fi
+	# 10-* platform base (currently, there are no such drop-in example files)
 
 	# 20-* OCI version overlay
 	if [[ "${KATA_HOST_OS:-}" == "cbl-mariner" ]]; then

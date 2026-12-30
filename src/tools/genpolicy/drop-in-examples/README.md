@@ -16,13 +16,10 @@ genpolicy -j my-settings/ ...
 
 Each drop-in is an [RFC 6902 JSON Patch](https://datatracker.ietf.org/doc/html/rfc6902): a JSON array of operations (`add`, `remove`, `replace`, `move`, `copy`, `test`). Use `replace` for existing paths, `add` for new keys or array append (path ending in `/-`), and optional `test` to assert values before changing them.
 
-Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay OCI version and other adjustments, and `30-*` files select the runtime API. You can combine multiple drop-ins (e.g. `10-non-coco-drop-in.json` + `20-oci-1.2.1-drop-in.json`).
+Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay OCI version and other adjustments, and `30-*` files select the runtime API. You can combine multiple drop-ins (e.g. `20-oci-1.2.1-drop-in.json` + `30-sandbox-api-drop-in.json`). Currently there are no `10-*` drop-in example files.
 
 | Drop-in file | Use case |
 |--------------|----------|
-| `10-non-coco-drop-in.json` | Non-confidential guest (e.g. standard VMs) |
-| `10-non-coco-aks-drop-in.json` | Non-confidential guest on AKS |
-| `10-non-coco-aks-cbl-mariner-drop-in.json` | Non-confidential guest on AKS with CBL-Mariner host |
 | `20-oci-1.2.0-drop-in.json` | OCI bundle version 1.2.0 |
 | `20-oci-1.2.1-drop-in.json` | OCI bundle version 1.2.1 (e.g. k3s, rke2, NVIDIA GPU) |
 | `20-oci-1.3.0-drop-in.json` | OCI bundle version 1.3.0 (e.g. containerd 2.2.x, CBL-Mariner) |
