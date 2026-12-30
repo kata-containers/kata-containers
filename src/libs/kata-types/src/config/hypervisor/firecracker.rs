@@ -86,6 +86,14 @@ impl ConfigPlugin for FirecrackerConfig {
                 firecracker.memory_info.default_memory =
                     default::DEFAULT_FIRECRACKER_MEMORY_SIZE_MB;
             }
+
+            // Zero means "as many as the host has", which a large host turns
+            // into more vCPUs than Firecracker supports.
+            if firecracker.cpu_info.default_maxvcpus == 0
+                || firecracker.cpu_info.default_maxvcpus > MAX_FIRECRACKER_VCPUS
+            {
+                firecracker.cpu_info.default_maxvcpus = MAX_FIRECRACKER_VCPUS;
+            }
         }
 
         Ok(())
@@ -166,5 +174,24 @@ mod tests {
                 assert!(error.to_string().contains("block_device_read_only_slots"));
             }
         }
+    }
+
+    fn adjusted(default_maxvcpus: u32) -> u32 {
+        let mut conf = TomlConfig::default();
+        let mut hv = Hypervisor::default();
+        hv.cpu_info.default_maxvcpus = default_maxvcpus;
+        conf.hypervisor
+            .insert(HYPERVISOR_NAME_FIRECRACKER.to_string(), hv);
+        FirecrackerConfig::new().adjust_config(&mut conf).unwrap();
+        conf.hypervisor[HYPERVISOR_NAME_FIRECRACKER]
+            .cpu_info
+            .default_maxvcpus
+    }
+
+    #[test]
+    fn test_adjust_config_caps_max_vcpus() {
+        assert_eq!(adjusted(0), MAX_FIRECRACKER_VCPUS);
+        assert_eq!(adjusted(MAX_FIRECRACKER_VCPUS + 1), MAX_FIRECRACKER_VCPUS);
+        assert_eq!(adjusted(4), 4);
     }
 }
