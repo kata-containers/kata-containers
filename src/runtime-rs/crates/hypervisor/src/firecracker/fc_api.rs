@@ -451,8 +451,14 @@ mod tests {
                                 async move {
                                     let method = request.method().clone();
                                     let path = request.uri().path().to_string();
-                                    let body = request.into_body().collect().await.unwrap().to_bytes();
-                                    let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                                    let body = request
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .unwrap()
+                                        .to_bytes();
+                                    let body = serde_json::from_slice::<serde_json::Value>(&body)
+                                        .unwrap();
                                     requests.send((method, path, body)).unwrap();
                                     Ok::<_, Infallible>(
                                         Response::builder()
@@ -474,6 +480,8 @@ mod tests {
             fc.vm_path = tmp.path().to_string_lossy().into_owned();
             fc.config.blockdev_info.block_device_cache_set = true;
             fc.config.blockdev_info.block_device_cache_noflush = noflush;
+            fc.config.blockdev_info.block_device_driver = "virtio-blk-mmio".into();
+            fc.config.boot_info.rootfs_type = "ext4".into();
 
             fc.prepare_vmm_resources().await.unwrap();
 
@@ -500,7 +508,10 @@ mod tests {
                 drive_puts += 1;
             }
             assert!(saw_boot, "boot source request was not observed");
-            assert!(drive_puts > 0, "placeholder drive PUT requests were not observed");
+            assert!(
+                drive_puts > 0,
+                "placeholder drive PUT requests were not observed"
+            );
             server.abort();
         }
     }
