@@ -7,10 +7,14 @@
 mod agent;
 mod trans;
 
-use std::{os::unix::io::RawFd, sync::Arc};
+use std::{
+    os::fd::{AsRawFd, OwnedFd, RawFd},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use kata_types::config::Agent as AgentConfig;
+use nix::sys::socket::{shutdown, Shutdown};
 use protocols::{agent_ttrpc_async as agent_ttrpc, health_ttrpc_async as health_ttrpc};
 use tokio::sync::RwLock;
 use ttrpc::asynchronous::Client;
@@ -28,8 +32,8 @@ pub(crate) struct KataAgentInner {
     /// TTRPC client
     pub client: Option<Client>,
 
-    /// Client fd
-    pub client_fd: RawFd,
+    /// Keep a shutdown handle even if ttrpc closes its socket first.
+    pub client_fd: Option<OwnedFd>,
 
     /// Unix domain socket address
     pub socket_address: String,
@@ -63,7 +67,7 @@ impl KataAgent {
         KataAgent {
             inner: Arc::new(RwLock::new(KataAgentInner {
                 client: None,
-                client_fd: -1,
+                client_fd: None,
                 socket_address: "".to_string(),
                 config,
                 log_forwarder: LogForwarder::new(),
@@ -77,7 +81,7 @@ impl KataAgent {
             (
                 health_ttrpc::HealthClient::new(c.clone()),
                 inner.config.health_check_request_timeout_ms as i64,
-                inner.client_fd,
+                inner.client_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             )
         })
     }
@@ -88,7 +92,7 @@ impl KataAgent {
             (
                 agent_ttrpc::AgentServiceClient::new(c.clone()),
                 inner.config.request_timeout_ms as i64,
-                inner.client_fd,
+                inner.client_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             )
         })
     }
@@ -110,17 +114,17 @@ impl KataAgent {
             sock::new(&inner.socket_address, inner.config.server_port).context("new sock")?;
         info!(sl!(), "try to connect agent server through {:?}", sock);
         let stream = sock.connect(&config).await.context("connect")?;
-        let client_fd = stream.raw_fd();
+        let client_fd = stream.try_clone_fd().context("duplicate agent socket")?;
         info!(
             sl!(),
             "get stream raw fd {:?} with socket address: {:?} and server_port {:?}",
-            client_fd,
+            client_fd.as_raw_fd(),
             &inner.socket_address,
             inner.config.server_port
         );
         let c = Client::new(stream.into_ttrpc_socket());
         inner.client = Some(c);
-        inner.client_fd = client_fd;
+        inner.client_fd = Some(client_fd);
         Ok(())
     }
 
@@ -164,10 +168,49 @@ impl KataAgent {
         let mut inner = self.inner.write().await;
         inner.log_forwarder.stop();
 
-        // If there is a valid client, drop it (closes the connection).
+        // In-flight RPCs can retain client clones after we drop our client.
+        let result = if let Some(fd) = inner.client_fd.take() {
+            match shutdown(fd.as_raw_fd(), Shutdown::Both) {
+                Ok(()) => Ok(()),
+                Err(nix::errno::Errno::ENOTCONN | nix::errno::Errno::EBADF) => {
+                    debug!(sl!(), "agent client socket is already closed");
+                    Ok(())
+                }
+                Err(err) => Err(err).context("shutdown agent client socket"),
+            }
+        } else {
+            Ok(())
+        };
         inner.client.take();
-        inner.client_fd = -1;
+        result
+    }
+}
 
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn disconnect_can_shutdown_after_transport_drop() {
+        use tokio::io::AsyncReadExt;
+        let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let stream = sock::Stream::Vsock(socket);
+        let agent = KataAgent::new(AgentConfig::default());
+        agent.inner.write().await.client_fd = Some(stream.try_clone_fd().unwrap());
+        drop(stream);
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        agent.disconnect().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(agent.inner.read().await.client_fd.is_none());
     }
 }
