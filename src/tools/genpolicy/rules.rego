@@ -1578,7 +1578,7 @@ allow_cgroups_path(i_cgroups_path) if {
 # cgroupfs format: "/path_a/path_b".
 allow_cgroups_path(i_cgroups_path) if {
     print("allow_cgroups_path 2: i_cgroups_path =", i_cgroups_path)
-    regex.match("^/([\\w.-]+/)*[\\w.-]+$", i_cgroups_path)
+    regex.match("^/([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$", i_cgroups_path)
     check_directory_traversal(i_cgroups_path)
     print("allow_cgroups_path 2: true")
 }
@@ -1588,7 +1588,7 @@ allow_cgroups_path(i_cgroups_path) if {
 # substitution as well.
 allow_cgroups_path(i_cgroups_path) if {
     print("allow_cgroups_path 3: i_cgroups_path =", i_cgroups_path)
-    regex.match("^[\\w.-]+:[\\w.-]+:[\\w.-]+$", i_cgroups_path)
+    regex.match("^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$", i_cgroups_path)
     check_directory_traversal(replace(i_cgroups_path, ":", "/"))
     print("allow_cgroups_path 3: true")
 }
