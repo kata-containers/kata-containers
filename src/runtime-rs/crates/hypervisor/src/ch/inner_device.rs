@@ -223,8 +223,8 @@ impl CloudHypervisorInner {
             // Update PCI path for the vfio host device. It is safe to directly access the slice element
             // here as we have already checked if it exists.
             // Todo: Handle vfio-ap mediated devices - return error for them.
-            device.lock().await.config.guest_pci_path =
-                Some(Self::clh_pci_info_to_path(&dev_info.bdf)?);
+            let path = Self::clh_pci_info_to_path(&dev_info.bdf)?;
+            device.lock().await.set_primary_guest_pci_path(path);
         }
 
         Ok(DeviceType::VfioModern(device))

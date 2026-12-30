@@ -248,6 +248,16 @@ impl DragonballInner {
             if vfio.device.device_type != VfioDeviceType::Normal {
                 return Err(anyhow!("dragonball does not support such vfio devices"));
             }
+            if vfio.device.devices.len() > 1 {
+                return Err(anyhow!(
+                    "dragonball does not support multi-function VFIO assignments: {:?}",
+                    vfio.device
+                        .devices
+                        .iter()
+                        .map(|dev| dev.addr.to_string())
+                        .collect::<Vec<_>>()
+                ));
+            }
             let primary = &vfio.device.primary;
             let bus_slot_func = match &primary.addr {
                 DeviceAddress::Pci(bdf) => bdf.to_short_string(),
@@ -289,10 +299,15 @@ impl DragonballInner {
             .context("insert host device failed")?;
 
         if let Some(slot) = guest_device_id {
-            device.lock().await.config.guest_pci_path = Some(PciPath::try_from(slot as u32)?);
+            device
+                .lock()
+                .await
+                .set_primary_guest_pci_path(PciPath::try_from(slot as u32)?);
         } else if self.state == VmmState::VmRunning {
             return Err(anyhow!("VFIO hotplug returned no guest PCI slot"));
         }
+        // Cold-plug (VM not running): the slot is only assigned at boot and is
+        // read back in `cold_start_vm()` after the VM has started.
 
         Ok(())
     }
