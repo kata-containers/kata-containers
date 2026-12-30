@@ -58,6 +58,45 @@ fn get_field_fn(line: &str, delimiter: &str, file_name: &str) -> Result<String> 
         Ok(String::from(val))
     }
 }
+
+// Return the value of a single os-release "KEY=value" assignment.
+// Values may be enclosed in double or single quotes. Inside double quotes the
+// backslash escapes for '$', '"', '\\' and '`' are honoured. Only the first
+// '=' separates the key from the value.
+// Ref: https://www.freedesktop.org/software/systemd/man/os-release.html
+fn get_os_release_value(line: &str, file_name: &str) -> Result<String> {
+    let (_, raw) = line
+        .split_once('=')
+        .ok_or_else(|| anyhow!("Unexpected file contents for {}", file_name))?;
+    let raw = raw.trim();
+
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let mut value = String::with_capacity(raw.len());
+        let mut chars = raw[1..raw.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                value.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some(e @ ('$' | '"' | '\\' | '`')) => value.push(e),
+                Some(e) => {
+                    value.push('\\');
+                    value.push(e);
+                }
+                None => value.push('\\'),
+            }
+        }
+        return Ok(value);
+    }
+
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return Ok(String::from(&raw[1..raw.len() - 1]));
+    }
+
+    Ok(String::from(raw))
+}
+
 // Ref: https://www.freedesktop.org/software/systemd/man/os-release.html
 pub fn get_distro_details(os_release: &str, os_release_clr: &str) -> Result<(String, String)> {
     let files = [os_release, os_release_clr];
@@ -78,9 +117,9 @@ pub fn get_distro_details(os_release: &str, os_release_clr: &str) -> Result<(Str
 
                 for line in lines {
                     if line.starts_with("NAME=") && name.is_empty() {
-                        name = get_field_fn(line, "=", release_file)?;
+                        name = get_os_release_value(line, release_file)?;
                     } else if line.starts_with("VERSION_ID=") && version.is_empty() {
-                        version = get_field_fn(line, "=", release_file)?;
+                        version = get_os_release_value(line, release_file)?;
                     }
                 }
                 if !name.is_empty() && !version.is_empty() {
@@ -262,6 +301,52 @@ mod tests {
         let (name, version) = res.unwrap();
         assert_eq!(name, "Ubuntu");
         assert_eq!(version, "20.04.4");
+    }
+
+    #[test]
+    #[serial]
+    fn test_get_distro_details_quoted_values() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("os-release");
+        let path = file_path.clone();
+        let mut file = fs::File::create(file_path).unwrap();
+        writeln!(
+            file,
+            "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\n"
+        )
+        .unwrap();
+        let res = get_distro_details(path.to_str().unwrap(), "/etc/foo.txt");
+        let (name, version) = res.unwrap();
+        assert_eq!(name, "Debian GNU/Linux");
+        assert_eq!(version, "13");
+    }
+
+    #[test]
+    fn test_get_os_release_value() {
+        let cases = [
+            ("NAME=Ubuntu", "Ubuntu"),
+            ("NAME=\"Fedora Linux\"", "Fedora Linux"),
+            ("NAME='Arch Linux'", "Arch Linux"),
+            ("VERSION_ID=\"1.0=beta\"", "1.0=beta"),
+            ("VERSION_ID=1.0=beta", "1.0=beta"),
+            (
+                "NAME=\"a \\\"b\\\" \\$c \\\\ \\`d\\`\"",
+                "a \"b\" $c \\ `d`",
+            ),
+            ("NAME=\"keep \\n\"", "keep \\n"),
+            ("NAME=\"\"", ""),
+            ("NAME=\"", "\""),
+            ("NAME=", ""),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                get_os_release_value(line, "os-release").unwrap(),
+                expected,
+                "line: {}",
+                line
+            );
+        }
+        assert!(get_os_release_value("NAME", "os-release").is_err());
     }
 
     #[test]
