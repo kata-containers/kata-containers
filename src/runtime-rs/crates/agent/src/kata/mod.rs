@@ -38,6 +38,9 @@ pub(crate) struct KataAgentInner {
     /// Keep a shutdown handle even if ttrpc closes its socket first.
     pub client_fd: Option<OwnedFd>,
 
+    // A failed disconnect may leave both RPC and log forwarding live.
+    disconnect_refused: bool,
+
     /// Unix domain socket address
     pub socket_address: String,
 
@@ -64,6 +67,7 @@ unsafe impl Sync for KataAgent {}
 #[derive(Debug)]
 pub struct KataAgent {
     pub(crate) inner: Arc<RwLock<KataAgentInner>>,
+    stdin_writes: RwLock<()>,
     connecting: Mutex<()>,
     pending_reconnect: AtomicU64,
     reconnect_generation: AtomicU64,
@@ -88,10 +92,12 @@ impl KataAgent {
             inner: Arc::new(RwLock::new(KataAgentInner {
                 client: None,
                 client_fd: None,
+                disconnect_refused: false,
                 socket_address: "".to_string(),
                 config,
                 log_forwarder: LogForwarder::new(),
             })),
+            stdin_writes: RwLock::new(()),
             connecting: Mutex::new(()),
             pending_reconnect: AtomicU64::new(0),
             reconnect_generation: AtomicU64::new(0),
@@ -121,7 +127,7 @@ impl KataAgent {
         })
     }
 
-    pub(crate) async fn connect_agent_server(&self, address: &str) -> Result<()> {
+    pub(crate) async fn connect_agent_server(&self, address: &str) -> Result<bool> {
         // One attempt owns reconnect completion, even while waiting for inner.
         let _connecting = self
             .connecting
@@ -132,6 +138,9 @@ impl KataAgent {
             generation: self.pending_reconnect.load(Ordering::Acquire),
         };
         let mut inner = self.inner.write().await;
+        if std::mem::take(&mut inner.disconnect_refused) && inner.socket_address == address {
+            return Ok(false);
+        }
         attempt.generation = self.pending_reconnect.load(Ordering::Acquire);
         inner.socket_address = address.to_string();
 
@@ -154,7 +163,7 @@ impl KataAgent {
         inner.client = Some(c);
         inner.client_fd = Some(client_fd);
 
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) async fn start_log_forwarder(&self) -> Result<()> {
@@ -196,6 +205,13 @@ impl KataAgent {
     /// Disconnect from the agent gRPC server and clean up related resources.
     pub(crate) async fn disconnect(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
+        // A frozen guest may never drain stdin. Refuse the disconnect rather
+        // than interrupt a write whose consumed byte count is unknown.
+        if self.stdin_writes.try_write().is_err() && inner.client.is_some() {
+            inner.disconnect_refused = true;
+            anyhow::bail!("cannot disconnect while stdin is being written");
+        }
+        inner.disconnect_refused = false;
         let generation = self
             .reconnect_generation
             .fetch_add(1, Ordering::AcqRel)
@@ -231,7 +247,6 @@ impl KataAgent {
         Ok(())
     }
 
-    #[cfg(test)]
     async fn reconnecting_client(&self) -> Result<(agent_ttrpc::AgentServiceClient, u64)> {
         loop {
             let notified = self.reconnected.notified();

@@ -26,12 +26,15 @@ impl AgentManager for KataAgent {
     #[instrument(name = "agent.start", skip_all)]
     async fn start(&self, address: &str) -> Result<()> {
         info!(sl!(), "begin to connect agent {:?}", address);
-        self.connect_agent_server(address)
+        let connected = self
+            .connect_agent_server(address)
             .await
             .context("connect agent server")?;
-        self.start_log_forwarder()
-            .await
-            .context("connect log forwarder")?;
+        if connected {
+            self.start_log_forwarder()
+                .await
+                .context("connect log forwarder")?;
+        }
         Ok(())
     }
 
@@ -73,6 +76,14 @@ impl_health_service!(
 );
 
 macro_rules! impl_agent {
+    (@trace $name:expr, $result:ident) => {{
+        // Background callers such as shim-mgmt have no trace to join.
+        if tracing::Span::current().is_none() {
+            $result.await
+        } else {
+            tracing::Instrument::instrument($result, tracing::info_span!($name)).await
+        }
+    }};
     ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*) => {
         #[async_trait]
         impl Agent for KataAgent {
@@ -89,13 +100,19 @@ macro_rules! impl_agent {
                     let resp = client.$name(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &r).await?;
                     Ok(resp.into())
                 };
-                // Background callers such as shim-mgmt have no trace to join.
-                if tracing::Span::current().is_none() {
-                    return result.await;
-                }
-                let span = tracing::info_span!(concat!("agent.", stringify!($name)));
-                tracing::Instrument::instrument(result, span).await
+                impl_agent!(@trace concat!("agent.", stringify!($name)), result)
             })*
+
+            async fn write_stdin(&self, req: crate::WriteStreamRequest) -> Result<crate::WriteStreamResponse> {
+                let result = async {
+                    // Wait for a planned reconnect before sending, never replay a write.
+                    let _write = self.stdin_writes.read().await;
+                    let client = self.reconnecting_client().await?.0;
+                    let resp = client.write_stdin(new_ttrpc_ctx(0), &req.into()).await?;
+                    Ok(resp.into())
+                };
+                impl_agent!(@trace "agent.write_stdin", result)
+            }
         }
     };
 }
@@ -111,7 +128,6 @@ impl_agent!(
     stats_container | crate::ContainerID | crate::StatsContainerResponse | None,
     pause_container | crate::ContainerID | crate::Empty | None,
     resume_container | crate::ContainerID | crate::Empty | None,
-    write_stdin | crate::WriteStreamRequest | crate::WriteStreamResponse | Some(0),
     read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | Some(0),
     read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | Some(0),
     close_stdin | crate::CloseStdinRequest | crate::Empty | None,
@@ -178,15 +194,21 @@ mod tests {
         // Without a guest every call fails at once, after its span is made.
         let agent = KataAgent::new(AgentConfig::default());
 
+        let process_rpcs = || async {
+            let _ = agent.write_stdin(Default::default()).await;
+        };
+
         tracing::dispatcher::with_default(&dispatch, || {
             runtime.block_on(async {
                 let _ = agent.get_metrics(Default::default()).await;
+                process_rpcs().await;
                 assert!(spans.0.lock().unwrap().is_empty());
 
                 async {
                     let _ = agent.start("").await;
                     let _ = agent.create_container(Default::default()).await;
                     let _ = agent.get_diagnostic_data(Default::default()).await;
+                    process_rpcs().await;
                 }
                 .instrument(tracing::info_span!("request"))
                 .await;
@@ -200,6 +222,7 @@ mod tests {
                 ("agent.start", 0, Some("request")),
                 ("agent.create_container", 0, Some("request")),
                 ("agent.get_diagnostic_data", 0, Some("request")),
+                ("agent.write_stdin", 0, Some("request")),
             ]
         );
     }
