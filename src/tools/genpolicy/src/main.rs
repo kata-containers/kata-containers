@@ -10,6 +10,7 @@ mod containerd;
 mod cronjob;
 mod daemon_set;
 mod deployment;
+mod erofs;
 mod job;
 mod layers_cache;
 mod list;
@@ -28,6 +29,7 @@ mod secret;
 mod settings;
 mod stateful_set;
 mod utils;
+mod verity;
 mod version;
 mod volume;
 mod yaml;
@@ -45,6 +47,11 @@ async fn main() {
             version::COMMIT_INFO
         );
         return;
+    }
+
+    if let Some(mkfs) = registry::verity_mkfs(&config) {
+        erofs::check_version(&mkfs.version).unwrap();
+        verity::check_installed().unwrap();
     }
 
     debug!("Creating policy from yaml, settings, and rules.rego files...");

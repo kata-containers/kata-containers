@@ -12,6 +12,7 @@ use crate::mount_and_storage;
 use crate::no_policy;
 use crate::pod;
 use crate::policy;
+use crate::registry;
 use crate::secret;
 use crate::utils;
 use crate::yaml;
@@ -453,7 +454,38 @@ pub struct CommonData {
 
     /// Default capabilities for a privileged container.
     pub privileged_caps: Vec<String>,
+
+    #[serde(default)]
+    pub image_layer_verification: ImageLayerVerification,
+
+    /// The erofs-utils version of the nodes' `mkfs.erofs`.
+    #[serde(default, skip_serializing)]
+    pub erofs_utils_version: String,
+
+    /// The options containerd's EROFS differ always passes to `mkfs.erofs`.
+    #[serde(default, skip_serializing)]
+    pub erofs_mkfs_fixed_options: Vec<String>,
+
+    /// The `mkfs_options` configured for the nodes' containerd EROFS differ.
+    #[serde(default, skip_serializing)]
+    pub erofs_mkfs_options: Vec<String>,
 }
+
+/// How the policy binds container image layers. Unknown values are rejected when the settings are parsed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageLayerVerification {
+    /// Image layers are not bound by the policy.
+    #[default]
+    None,
+    /// Each image layer is bound to its dm-verity root hash.
+    HostErofsDmVerity,
+}
+
+/// Driver name that marks a declared EROFS layer for rules.rego.
+///
+/// The real driver ("blk" or "scsi") is not known when the policy is generated.
+pub const EROFS_VERITY_LAYER_DRIVER: &str = "erofs-verity-layer";
 
 /// Configuration from "kubectl config".
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -777,6 +809,11 @@ impl AgentPolicy {
             &mut storages,
             yaml_container,
             &self.config.settings,
+        );
+        get_erofs_layer_storages(
+            &mut storages,
+            self.config.settings.common.image_layer_verification,
+            yaml_container.registry.get_image_layers(),
         );
 
         let mut linux = containerd::get_linux(is_privileged);
@@ -1428,6 +1465,55 @@ fn add_missing_strings(src: &Vec<String>, dest: &mut Vec<String>) {
     debug!("src = {:?}, dest = {:?}", src, dest)
 }
 
+/// Declare one storage per image layer, with the dm-verity options runtime-rs must present.
+///
+/// The root hash ties each layer to its content. It comes from rebuilding the layer's EROFS
+/// image (see `crate::erofs`).
+fn get_erofs_layer_storages(
+    storages: &mut Vec<agent::Storage>,
+    image_layer_verification: ImageLayerVerification,
+    image_layers: &[registry::ImageLayer],
+) {
+    if image_layer_verification != ImageLayerVerification::HostErofsDmVerity {
+        return;
+    }
+
+    // The runtime numbers partitions from the topmost layer; `image_layers` starts at the base.
+    for (index, layer) in image_layers.iter().rev().enumerate() {
+        // Deriving the hash fails earlier if it can't be done, so a missing one here is a bug.
+        assert!(
+            !layer.verity_hash.is_empty() && layer.verity_hash_offset != 0,
+            "layer {} of the image has no derived dm-verity root hash or hash offset, but \
+             image_layer_verification is host-erofs-dm-verity",
+            layer.diff_id,
+        );
+
+        storages.push(agent::Storage {
+            driver: EROFS_VERITY_LAYER_DRIVER.to_string(),
+            fstype: "erofs".to_string(),
+            options: vec![
+                "X-kata.overlay-lower".to_string(),
+                "X-kata.multi-layer=true".to_string(),
+                "X-kata.gpt-partitioned=true".to_string(),
+                format!("X-kata.partition-number={}", index + 1),
+                "X-kata.dmverity-enabled=true".to_string(),
+                format!("X-kata.dmverity.roothash={}", layer.verity_hash),
+                format!("X-kata.dmverity.hashoffset={}", layer.verity_hash_offset),
+                format!(
+                    "X-kata.dmverity.salt={}",
+                    crate::verity::containerd_default_salt_hex()
+                ),
+                format!(
+                    "X-kata.dmverity.no-superblock={}",
+                    crate::verity::CONTAINERD_NO_SUPERBLOCK
+                ),
+            ],
+            mount_point: "$(root_path)".to_string(),
+            ..Default::default()
+        });
+    }
+}
+
 pub fn get_kata_namespaces(
     is_pause_container: bool,
     use_host_network: bool,
@@ -1526,5 +1612,30 @@ mod tests {
         apply_pod_groups_to_process(&mut process, Some(&context), false, true);
 
         assert_eq!(additional_gids(&process), vec![997, 998, 999, 2000]);
+    }
+
+    #[test]
+    fn image_layer_verification_accepts_known_values() {
+        for (value, expected) in [
+            ("none", ImageLayerVerification::None),
+            (
+                "host-erofs-dm-verity",
+                ImageLayerVerification::HostErofsDmVerity,
+            ),
+        ] {
+            let parsed: ImageLayerVerification =
+                serde_json::from_value(serde_json::json!(value)).unwrap();
+            assert_eq!(parsed, expected, "value: {value}");
+        }
+    }
+
+    #[test]
+    fn image_layer_verification_rejects_unknown_values() {
+        for value in ["host-erofs-dmverity", "Host-EROFS-DM-Verity", ""] {
+            assert!(
+                serde_json::from_value::<ImageLayerVerification>(serde_json::json!(value)).is_err(),
+                "value: {value}"
+            );
+        }
     }
 }

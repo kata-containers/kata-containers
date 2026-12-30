@@ -1261,6 +1261,8 @@ allow_storages(p_container, i_storages, bundle_id, sandbox_id) if {
 
     img_pull_count == expected_image_guest_pull_count
     p_count == i_count - img_pull_count
+    erofs_verity_partitions_unique(i_storages)
+    erofs_verity_layers_present(p_storages, i_storages)
 
     every i_storage in i_storages {
         allow_storage(p_container, i_storage, bundle_id, sandbox_id)
@@ -1301,6 +1303,46 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
 
     print("allow_storage with image_guest_pull: true")
 }
+# An EROFS image layer with dm-verity, presented as one GPT partition of a disk.
+#
+# The disk's driver and guest path are not known when the policy is generated, so the declared
+# storage has the marker driver "erofs-verity-layer" instead.
+#
+# The options must be exactly the declared ones. Otherwise the host could add one that, for
+# example, disables verification or makes this the writable upper layer.
+allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
+    print("allow_storage with erofs verity layer: start")
+
+    erofs_verity_layer_device(i_storage)
+    i_storage.fstype == "erofs"
+    i_storage.fs_group == null
+    i_storage.shared == false
+    i_storage.mount_point == replace(policy_data.common.root_path, "$(bundle-id)", bundle_id)
+
+    some p_storage in p_container.storages
+    p_storage.driver == "erofs-verity-layer"
+
+    # Exactly the declared options, in any order.
+    every p_option in p_storage.options {
+        p_option in i_storage.options
+    }
+    every i_option in i_storage.options {
+        i_option in p_storage.options
+    }
+
+    print("allow_storage with erofs verity layer: true")
+}
+
+# The block device holding the layer partitions, attached over virtio-blk or virtio-scsi.
+erofs_verity_layer_device(i_storage) if {
+    i_storage.driver == "blk"
+    regex.match("^[0-9a-f]{2}(/[0-9a-f]{2})?$", i_storage.source)
+}
+erofs_verity_layer_device(i_storage) if {
+    i_storage.driver == "scsi"
+    regex.match("^[0-9]+:[0-9]+$", i_storage.source)
+}
+
 allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with scsi: start")
 
@@ -1320,6 +1362,30 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     allow_block_storage(p_container.storages, i_storage, bundle_id, sandbox_id)
 
     print("allow_storage with blk: true")
+}
+
+# No two layers may use the same partition, so a declared layer can't be presented twice.
+erofs_verity_partitions_unique(i_storages) if {
+    partitions := [o |
+        some s in i_storages
+        "X-kata.dmverity-enabled=true" in s.options
+        some o in s.options
+        startswith(o, "X-kata.partition-number=")
+    ]
+    count(partitions) == count({p | some p in partitions})
+}
+
+# Every declared layer must be presented, so the host can't omit one and repeat another storage
+# to keep the count.
+erofs_verity_layers_present(p_storages, i_storages) if {
+    every p_layer in [s | some s in p_storages; s.driver == "erofs-verity-layer"] {
+        some i_layer in i_storages
+        erofs_verity_layer_device(i_layer)
+        i_layer.fstype == "erofs"
+        every p_option in p_layer.options {
+            p_option in i_layer.options
+        }
+    }
 }
 
 # Validates all storage fields except driver and source.
