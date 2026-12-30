@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::sync::atomic::Ordering;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tracing::instrument;
@@ -113,6 +115,27 @@ macro_rules! impl_agent {
                 };
                 impl_agent!(@trace "agent.write_stdin", result)
             }
+
+            async fn wait_process(&self, req: crate::WaitProcessRequest) -> Result<crate::WaitProcessResponse> {
+                let result = async {
+                    let req: protocols::agent::WaitProcessRequest = req.into();
+                    loop {
+                        let (client, generation) = self.reconnecting_client().await?;
+                        match client.wait_process(new_ttrpc_ctx(0), &req).await {
+                            Ok(resp) => return Ok(resp.into()),
+                            Err(err) => {
+                                // Exec IDs can be reused. Only the init exit status survives cleanup.
+                                if !req.exec_id.is_empty()
+                                    || self.reconnect_generation.load(Ordering::Acquire) == generation
+                                {
+                                    return Err(err.into());
+                                }
+                            }
+                        }
+                    }
+                };
+                impl_agent!(@trace "agent.wait_process", result)
+            }
         }
     };
 }
@@ -123,7 +146,6 @@ impl_agent!(
     remove_container | crate::RemoveContainerRequest | crate::Empty | None,
     exec_process | crate::ExecProcessRequest | crate::Empty | None,
     signal_process | crate::SignalProcessRequest | crate::Empty | None,
-    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | Some(0),
     update_container | crate::UpdateContainerRequest | crate::Empty | None,
     stats_container | crate::ContainerID | crate::StatsContainerResponse | None,
     pause_container | crate::ContainerID | crate::Empty | None,
@@ -196,6 +218,7 @@ mod tests {
 
         let process_rpcs = || async {
             let _ = agent.write_stdin(Default::default()).await;
+            let _ = agent.wait_process(Default::default()).await;
         };
 
         tracing::dispatcher::with_default(&dispatch, || {
@@ -223,6 +246,7 @@ mod tests {
                 ("agent.create_container", 0, Some("request")),
                 ("agent.get_diagnostic_data", 0, Some("request")),
                 ("agent.write_stdin", 0, Some("request")),
+                ("agent.wait_process", 0, Some("request")),
             ]
         );
     }

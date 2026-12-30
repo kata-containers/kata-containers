@@ -129,6 +129,11 @@ impl ProcessOperations for Process {
 }
 
 impl Process {
+    pub fn add_exit_watcher(&mut self, watcher: Sender<i32>) {
+        self.exit_watchers.retain(|watcher| !watcher.is_closed());
+        self.exit_watchers.push(watcher);
+    }
+
     pub fn new(
         logger: &Logger,
         ocip: &OCIProcess,
@@ -307,6 +312,24 @@ mod tests {
         let (_, w) = create_extended_pipe(OFlag::O_CLOEXEC, max_size).unwrap();
         let actual_size = get_pipe_size(w);
         assert_eq!(max_size, actual_size);
+    }
+
+    #[tokio::test]
+    async fn registering_exit_watchers_prunes_cancelled_waits() {
+        let logger = Logger::root(slog::Discard, o!());
+        let mut process =
+            Process::new(&logger, &OCIProcess::default(), "test", true, 4096, None).unwrap();
+        let (live, mut receiver) = tokio::sync::mpsc::channel(1);
+        process.add_exit_watcher(live);
+        for _ in 0..3 {
+            let (watcher, cancelled) = tokio::sync::mpsc::channel(1);
+            process.add_exit_watcher(watcher);
+            drop(cancelled);
+            assert_eq!(process.exit_watchers.len(), 2);
+        }
+
+        process.exit_watchers[0].send(17).await.unwrap();
+        assert_eq!(receiver.recv().await, Some(17));
     }
 
     #[tokio::test]
