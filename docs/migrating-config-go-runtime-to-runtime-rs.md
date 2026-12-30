@@ -162,6 +162,17 @@ configuration-file option** in the Go runtime.
 | --- | --- |
 | `enable_network_offloads` | Turns on checksum offload, TSO and UFO (`offload_csum`, `offload_tso`, `offload_ufo`) for the `virtio-net` devices. Cloud Hypervisor turns them off by default since v54.0 (CVE-2026-99999); only enable on host kernels with Linux commit `6785011f8b16`. Default `false`, which leaves them to Cloud Hypervisor's own default. |
 
+!!! note "`enable_virtio_mem` under Cloud Hypervisor is `runtime-rs` only"
+    `runtime-rs` Cloud Hypervisor creates a `virtio-mem` device when
+    `enable_virtio_mem = true`, and rejects `enable_mem_prealloc = true`
+    because Cloud Hypervisor populates the whole `virtio-mem` region at boot.
+    The Go runtime's Cloud Hypervisor driver still hot-plugs memory through
+    ACPI and ignores the option.
+
+    Template VMs are the exception: with `boot_to_be_template = true` the
+    memory configuration is file-backed and has no hotplug region, so
+    `enable_virtio_mem` is ignored and `enable_mem_prealloc` is accepted.
+
 ### `[runtime]`
 
 | Option | Purpose in `runtime-rs` |

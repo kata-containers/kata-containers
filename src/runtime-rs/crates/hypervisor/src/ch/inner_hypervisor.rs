@@ -932,7 +932,10 @@ impl CloudHypervisorInner {
             .await
             .context("get vminfo")?;
 
-        let current_mem_size = vminfo.config.memory.size;
+        // ACPI folds hot-plugged memory into 'size'; virtio-mem reports it in
+        // 'hotplugged_size'.
+        let current_mem_size =
+            vminfo.config.memory.size + vminfo.config.memory.hotplugged_size.unwrap_or(0);
         let new_total_mem = megs_to_bytes(new_mem_mb);
 
         info!(
@@ -977,12 +980,18 @@ impl CloudHypervisorInner {
 
         let new_total_mem_aligned = new_hotplugged_mem + current_mem_size;
 
-        let max_total_mem = megs_to_bytes(self.config.memory_info.default_maxmemory);
+        // Cloud Hypervisor refuses to resize beyond the boot-time region.
+        let boot_mem_size = megs_to_bytes(self.config.memory_info.default_memory);
+        let max_total_mem = std::cmp::min(
+            megs_to_bytes(self.config.memory_info.default_maxmemory),
+            boot_mem_size + vminfo.config.memory.hotplug_size.unwrap_or(0),
+        );
+
         if new_total_mem_aligned > max_total_mem {
             return Err(anyhow!(
                 "requested memory ({} MB) is greater than maximum allowed ({} MB)",
                 bytes_to_megs(new_total_mem_aligned),
-                self.config.memory_info.default_maxmemory
+                bytes_to_megs(max_total_mem)
             ));
         }
 

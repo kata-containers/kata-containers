@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::HotplugMethod;
 use crate::NamedHypervisorConfig;
 use crate::ProtectionDevConfig;
 use crate::VmConfig;
@@ -23,7 +24,8 @@ use crate::errors::*;
 // 1 MiB
 const MIB: u64 = 1024 * 1024;
 
-const PMEM_ALIGN_BYTES: u64 = 2 * MIB;
+// Cloud Hypervisor needs virtio-mem regions to be a multiple of 128 MiB.
+const VIRTIO_MEM_ALIGN_BYTES: u64 = 128 * MIB;
 
 const DEFAULT_CH_MAX_PHYS_BITS: u8 = 46;
 
@@ -187,6 +189,11 @@ impl TryFrom<MemoryInfo> for MemoryConfig {
             return Err(MemoryConfigError::NoDefaultMemory);
         }
 
+        // Cloud Hypervisor prefaults the whole virtio-mem region, i.e. all host memory.
+        if mem.enable_virtio_mem && mem.enable_mem_prealloc {
+            return Err(MemoryConfigError::VirtioMemPrefaultUnsupported);
+        }
+
         let sysinfo = nix::sys::sysinfo::sysinfo().map_err(MemoryConfigError::SysInfoFail)?;
 
         let max_mem_bytes = sysinfo.ram_total();
@@ -207,18 +214,32 @@ impl TryFrom<MemoryInfo> for MemoryConfig {
             .ok_or(())
             .map_err(|_| MemoryConfigError::BadMemSizeForHotplug(max_mem_bytes))?;
 
-        let hotplug_size = Some(
-            checked_next_multiple_of(hotplug_size_bytes, PMEM_ALIGN_BYTES)
-                .ok_or(())
-                .map_err(|_| MemoryConfigError::BadPmemAlign(hotplug_size_bytes))?,
-        );
+        // Cloud Hypervisor needs the region aligned to VIRTIO_MEM_ALIGN_BYTES,
+        // and no region when less than one alignment unit is free.
+        let hotplug_size = if hotplug_size_bytes < VIRTIO_MEM_ALIGN_BYTES {
+            None
+        } else {
+            Some(
+                hotplug_size_bytes
+                    .checked_next_multiple_of(VIRTIO_MEM_ALIGN_BYTES)
+                    .ok_or(())
+                    .map_err(|_| MemoryConfigError::BadHotplugAlign(hotplug_size_bytes))?,
+            )
+        };
+
+        // ACPI is Cloud Hypervisor's default hotplug method.
+        let hotplug_method = if mem.enable_virtio_mem {
+            HotplugMethod::VirtioMem
+        } else {
+            HotplugMethod::Acpi
+        };
 
         let cfg = MemoryConfig {
             size: mem_bytes,
 
             // Required
             shared: true,
-
+            hotplug_method,
             hotplug_size,
 
             prefault: mem.enable_mem_prealloc,
@@ -507,7 +528,7 @@ mod tests {
     // memory config object.
     fn make_memory_objects(
         default_memory_mib: u32,
-        usable_max_mem_bytes: u64,
+        max_mem_bytes: u64,
     ) -> (MemoryInfo, MemoryConfig) {
         let mem_info = MemoryInfo {
             default_memory: default_memory_mib,
@@ -515,15 +536,14 @@ mod tests {
             ..Default::default()
         };
 
-        let hotplug_size = checked_next_multiple_of(
-            usable_max_mem_bytes - (default_memory_mib as u64 * MIB),
-            PMEM_ALIGN_BYTES,
-        );
-
         let mem_cfg = MemoryConfig {
             size: default_memory_mib as u64 * MIB,
             shared: true,
-            hotplug_size,
+            hotplug_method: HotplugMethod::Acpi,
+            hotplug_size: Some(
+                (max_mem_bytes - u64::from(default_memory_mib) * MIB)
+                    .next_multiple_of(VIRTIO_MEM_ALIGN_BYTES),
+            ),
 
             ..Default::default()
         };
@@ -1225,7 +1245,10 @@ mod tests {
         // bytes.
         let usable_max_mem_bytes = MIB.checked_mul(max_mem_mib).unwrap();
 
-        let (mem_info_std, mem_cfg_std) = make_memory_objects(79, usable_max_mem_bytes);
+        // The expectations below need one alignment unit of free memory.
+        assert!(actual_max_mem_bytes > 1024 * MIB + VIRTIO_MEM_ALIGN_BYTES);
+
+        let (mem_info_std, mem_cfg_std) = make_memory_objects(79, actual_max_mem_bytes);
 
         let tests = &[
             TestData {
@@ -1249,10 +1272,55 @@ mod tests {
                 result: Ok(MemoryConfig {
                     size: 1024_u64 * MIB,
                     shared: true,
-                    hotplug_size: checked_next_multiple_of(
-                        usable_max_mem_bytes - (1024 * MIB),
-                        PMEM_ALIGN_BYTES,
+                    hotplug_size: Some(
+                        (actual_max_mem_bytes - 1024 * MIB)
+                            .next_multiple_of(VIRTIO_MEM_ALIGN_BYTES),
                     ),
+
+                    ..Default::default()
+                }),
+            },
+            TestData {
+                mem_info: MemoryInfo {
+                    default_memory: 1024,
+                    enable_virtio_mem: true,
+
+                    ..Default::default()
+                },
+                result: Ok(MemoryConfig {
+                    size: 1024_u64 * MIB,
+                    shared: true,
+                    hotplug_method: HotplugMethod::VirtioMem,
+                    hotplug_size: Some(
+                        (actual_max_mem_bytes - 1024 * MIB)
+                            .next_multiple_of(VIRTIO_MEM_ALIGN_BYTES),
+                    ),
+
+                    ..Default::default()
+                }),
+            },
+            TestData {
+                // Cloud Hypervisor prefaults the whole virtio-mem region.
+                mem_info: MemoryInfo {
+                    default_memory: 1024,
+                    enable_virtio_mem: true,
+                    enable_mem_prealloc: true,
+
+                    ..Default::default()
+                },
+                result: Err(MemoryConfigError::VirtioMemPrefaultUnsupported),
+            },
+            TestData {
+                // No memory left to hot-plug: don't advertise a region.
+                mem_info: MemoryInfo {
+                    default_memory: max_mem_mib as u32,
+
+                    ..Default::default()
+                },
+                result: Ok(MemoryConfig {
+                    size: usable_max_mem_bytes,
+                    shared: true,
+                    hotplug_size: None,
 
                     ..Default::default()
                 }),
@@ -1283,6 +1351,43 @@ mod tests {
 
             assert!(result.is_ok(), "{}", msg);
             assert_eq!(&result.unwrap(), d.result.as_ref().unwrap(), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn test_hotplug_size_is_virtio_mem_aligned() {
+        let sysinfo = nix::sys::sysinfo::sysinfo().unwrap();
+
+        let actual_max_mem_bytes = sysinfo.ram_total();
+        let max_mem_mib = actual_max_mem_bytes.checked_div(MIB).unwrap();
+
+        for default_memory in [512, 1024, 2048, 4096] {
+            if u64::from(default_memory) > max_mem_mib {
+                continue;
+            }
+
+            let mem = MemoryInfo {
+                default_memory,
+                enable_virtio_mem: true,
+
+                ..Default::default()
+            };
+
+            let cfg = MemoryConfig::try_from(mem).unwrap();
+
+            assert_eq!(cfg.hotplug_method, HotplugMethod::VirtioMem);
+
+            let usable = actual_max_mem_bytes - u64::from(default_memory) * MIB;
+
+            // A region exists as soon as one alignment unit is free.
+            assert_eq!(cfg.hotplug_size.is_some(), usable >= VIRTIO_MEM_ALIGN_BYTES);
+
+            if let Some(hotplug_size) = cfg.hotplug_size {
+                // Aligned, and covering the free memory plus the slack.
+                assert_eq!(hotplug_size % VIRTIO_MEM_ALIGN_BYTES, 0);
+                assert!(hotplug_size >= usable);
+                assert!(hotplug_size <= usable + VIRTIO_MEM_ALIGN_BYTES);
+            }
         }
     }
 
