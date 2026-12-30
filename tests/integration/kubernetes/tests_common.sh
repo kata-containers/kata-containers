@@ -710,7 +710,7 @@ set_genpolicy_emptydir_type() {
 	auto_generate_policy_enabled || return 0
 
 	case "${emptydir_type}" in
-		shared-fs|block-encrypted|block-plain) ;;
+		block-encrypted|block-plain) ;;
 		*) die "Unsupported genpolicy emptydir_type ${emptydir_type}" ;;
 	esac
 

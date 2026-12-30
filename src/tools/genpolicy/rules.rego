@@ -1163,35 +1163,19 @@ check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {
 
 mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
     regex1 := p_mount.source
-    print("mount_source_allows 1: regex1 =", regex1)
+    print("mount_source_allows: regex1 =", regex1)
 
     regex2 := replace(regex1, "$(sfprefix)", policy_data.common.sfprefix)
-    print("mount_source_allows 1: regex2 =", regex2)
+    print("mount_source_allows: regex2 =", regex2)
 
     regex3 := replace(regex2, "$(cpath)", policy_data.common.cpath)
-    print("mount_source_allows 1: regex3 =", regex3)
+    print("mount_source_allows: regex3 =", regex3)
 
     regex4 := replace(regex3, "$(bundle-id)", bundle_id)
-    print("mount_source_allows 1: regex4 =", regex4)
+    print("mount_source_allows: regex4 =", regex4)
     regex_match_anchored(regex4, i_mount.source)
 
-    print("mount_source_allows 1: true")
-}
-mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
-    regex1 := p_mount.source
-    print("mount_source_allows 2: regex1 =", regex1)
-
-    regex2 := replace(regex1, "$(sfprefix)", policy_data.common.sfprefix)
-    print("mount_source_allows 2: regex2 =", regex2)
-
-    regex3 := replace(regex2, "$(cpath)", policy_data.common.cpath)
-    print("mount_source_allows 2: regex3 =", regex3)
-
-    regex4 := replace(regex3, "$(sandbox-id)", sandbox_id)
-    print("mount_source_allows 2: regex4 =", regex4)
-    regex_match_anchored(regex4, i_mount.source)
-
-    print("mount_source_allows 2: true")
+    print("mount_source_allows: true")
 }
 
 # regex.match succeeds on a match anywhere in the input, so a policy mount
@@ -1387,15 +1371,15 @@ allow_storage_options(p_storage, i_storage) if {
 allow_mount_point(p_storage, i_storage, bundle_id, sandbox_id) if {
     print("allow_mount_point 1: start")
 
-    p_storage.fstype == "local"
+    p_storage.fstype == "bind"
 
     mount1 := p_storage.mount_point
-    print("allow_mount_point 3: mount1 =", mount1)
+    print("allow_mount_point 1: mount1 =", mount1)
 
     mount2 := replace(mount1, "$(cpath)", policy_data.common.cpath)
     print("allow_mount_point 1: mount2 =", mount2)
 
-    mount3 := replace(mount2, "$(sandbox-id)", sandbox_id)
+    mount3 := replace(mount2, "$(bundle-id)", bundle_id)
     print("allow_mount_point 1: mount3 =", mount3)
 
     regex.match(mount3, i_storage.mount_point)
@@ -1405,48 +1389,30 @@ allow_mount_point(p_storage, i_storage, bundle_id, sandbox_id) if {
 allow_mount_point(p_storage, i_storage, bundle_id, sandbox_id) if {
     print("allow_mount_point 2: start")
 
-    p_storage.fstype == "bind"
+    p_storage.fstype == "tmpfs"
 
     mount1 := p_storage.mount_point
     print("allow_mount_point 2: mount1 =", mount1)
 
-    mount2 := replace(mount1, "$(cpath)", policy_data.common.cpath)
-    print("allow_mount_point 2: mount2 =", mount2)
-
-    mount3 := replace(mount2, "$(bundle-id)", bundle_id)
-    print("allow_mount_point 2: mount3 =", mount3)
-
-    regex.match(mount3, i_storage.mount_point)
+    regex.match(mount1, i_storage.mount_point)
 
     print("allow_mount_point 2: true")
 }
 allow_mount_point(p_storage, i_storage, bundle_id, sandbox_id) if {
     print("allow_mount_point 3: start")
 
-    p_storage.fstype == "tmpfs"
-
-    mount1 := p_storage.mount_point
-    print("allow_mount_point 3: mount1 =", mount1)
-
-    regex.match(mount1, i_storage.mount_point)
+    i_storage.driver == "blk"
+    allow_mount_point_by_device_id(p_storage, i_storage)
 
     print("allow_mount_point 3: true")
 }
 allow_mount_point(p_storage, i_storage, bundle_id, sandbox_id) if {
     print("allow_mount_point 4: start")
 
-    i_storage.driver == "blk"
-    allow_mount_point_by_device_id(p_storage, i_storage)
-
-    print("allow_mount_point 4: true")
-}
-allow_mount_point(p_storage, i_storage, bundle_id, sandbox_id) if {
-    print("allow_mount_point 5: start")
-
     i_storage.driver == "scsi"
     allow_mount_point_by_device_id(p_storage, i_storage)
 
-    print("allow_mount_point 5: true")
+    print("allow_mount_point 4: true")
 }
 
 allow_mount_point_by_device_id(p_storage, i_storage) if {

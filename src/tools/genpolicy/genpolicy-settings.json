@@ -146,19 +146,6 @@
         }
     },
     "volumes": {
-        "emptyDir": {
-            "mount_type": "local",
-            "mount_source": "^$(cpath)/$(sandbox-id)/rootfs/local/",
-            "mount_point": "^$(cpath)/$(sandbox-id)/rootfs/local/",
-            "driver": "local",
-            "driver_options": [],
-            "source": "local",
-            "fstype": "local",
-            "options": [
-                "mode=0777"
-            ],
-            "shared": false
-        },
         "emptyDir_encrypted": {
             "mount_source": "",
             "mount_type": "bind",

@@ -470,7 +470,7 @@ pub struct ClusterConfig {
     pub guest_pull: bool,
 
     /// How emptyDirs are represented in the policy.
-    /// Supported values are "shared-fs", "block-encrypted", and "block-plain".
+    /// Supported values are "block-encrypted" and "block-plain".
     pub emptydir_type: String,
 
     /// Cgroup v2 mount options that may appear beyond what genpolicy embeds
