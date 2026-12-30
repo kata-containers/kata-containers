@@ -427,6 +427,83 @@ impl FcInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Empty;
+    use hyper::{server::conn::http1, service::service_fn, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+
+    #[tokio::test]
+    async fn prepare_vmm_resources_puts_drive_cache_type() {
+        for (noflush, expected) in [(false, "Writeback"), (true, "Unsafe")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let socket = tmp.path().join("fc.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let requests = requests.clone();
+                    http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                                let requests = requests.clone();
+                                async move {
+                                    let method = request.method().clone();
+                                    let path = request.uri().path().to_string();
+                                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                                    let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                                    requests.send((method, path, body)).unwrap();
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::NO_CONTENT)
+                                            .body(Empty::<Bytes>::new())
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let mut fc = FcInner::new(sender);
+            fc.asock_path = socket.to_string_lossy().into_owned();
+            fc.vm_path = tmp.path().to_string_lossy().into_owned();
+            fc.config.blockdev_info.block_device_cache_set = true;
+            fc.config.blockdev_info.block_device_cache_noflush = noflush;
+
+            fc.prepare_vmm_resources().await.unwrap();
+
+            let mut saw_boot = false;
+            let mut drive_puts = 0;
+            while let Ok((method, path, body)) = received.try_recv() {
+                if path == "/boot-source" {
+                    saw_boot = true;
+                    assert!(body.get("cache_type").is_none());
+                    continue;
+                }
+                let Some(drive_id) = path.strip_prefix("/drives/") else {
+                    continue;
+                };
+                if !drive_id.starts_with(DRIVE_PREFIX) {
+                    continue;
+                }
+                assert_eq!(method, Method::PUT);
+                assert_eq!(
+                    body.get("cache_type").and_then(|value| value.as_str()),
+                    Some(expected),
+                    "PUT {path} payload: {body}"
+                );
+                drive_puts += 1;
+            }
+            assert!(saw_boot, "boot source request was not observed");
+            assert!(drive_puts > 0, "placeholder drive PUT requests were not observed");
+            server.abort();
+        }
+    }
 
     #[test]
     fn drive_slots_are_partitioned_reusable_and_bounded() {
