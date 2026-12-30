@@ -1712,6 +1712,13 @@ impl Sandbox for VirtSandbox {
             )
         };
 
+        // A health check that fails against the stopped VM with no stop
+        // signal pending exits the shim. wait_process() and shutdown() stop
+        // it first, but StopSandbox reaches here directly. This comes before
+        // the return below: the VMM watcher can have recorded the exit of the
+        // VM with the check still running.
+        self.monitor.stop().await;
+
         if state == SandboxState::Stopped && self.vmm_exit_confirmed.is_cancelled() {
             return Ok(());
         }
