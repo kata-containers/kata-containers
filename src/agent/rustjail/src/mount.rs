@@ -6,18 +6,21 @@
 use anyhow::{anyhow, Context, Result};
 use libc::uid_t;
 use nix::errno::Errno;
-use nix::fcntl::{self, OFlag};
+use nix::fcntl::{self, AtFlags, OFlag};
 #[cfg(not(test))]
 use nix::mount;
 use nix::mount::{MntFlags, MsFlags};
-use nix::sys::stat::{self, Mode, SFlag};
+use nix::sys::stat::{self, FchmodatFlags, Mode, SFlag, UtimensatFlags};
+use nix::sys::time::TimeSpec;
 use nix::unistd::{self, Gid, Uid};
 use nix::NixPath;
 use oci::{LinuxDevice, Mount, Process, Spec};
 use oci_spec::runtime as oci;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, IntoRawFd};
 use std::os::unix;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
@@ -262,7 +265,7 @@ pub fn init_rootfs(
     let mut bind_mount_dev = false;
     let default_mnts = vec![];
     for m in spec.mounts().as_ref().unwrap_or(&default_mnts) {
-        let (mut flags, pgflags, data) = parse_mount(m);
+        let (mut flags, pgflags, ext, data) = parse_mount(m);
 
         let mount_dest = &m.destination().display().to_string();
         if !mount_dest.starts_with('/') || mount_dest.contains("..") {
@@ -311,7 +314,7 @@ pub fn init_rootfs(
                 }
             }
 
-            mount_from(cfd_log, m, rootfs, flags, &data, label)?;
+            mount_from(cfd_log, m, rootfs, flags, ext, &data, label)?;
             // bind mount won't change mount options, we need remount to make mount options
             // effective.
             // first check that we have non-default options required before attempting a
@@ -413,7 +416,15 @@ fn mount_cgroups_v2(cfd_log: RawFd, m: &Mount, rootfs: &str, flags: MsFlags) -> 
 
     let mount_flags: MsFlags = flags;
 
-    mount_from(cfd_log, &bm, rootfs, mount_flags, "", "")?;
+    mount_from(
+        cfd_log,
+        &bm,
+        rootfs,
+        mount_flags,
+        MountExtensions::default(),
+        "",
+        "",
+    )?;
 
     unistd::chdir(&olddir)?;
 
@@ -463,7 +474,15 @@ fn mount_cgroups(
     ctm.set_destination(m.destination().clone());
 
     let cflags = MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
-    mount_from(cfd_log, &ctm, rootfs, cflags, "", "")?;
+    mount_from(
+        cfd_log,
+        &ctm,
+        rootfs,
+        cflags,
+        MountExtensions::default(),
+        "",
+        "",
+    )?;
     let olddir = unistd::getcwd()?;
 
     unistd::chdir(rootfs)?;
@@ -510,7 +529,15 @@ fn mount_cgroups(
         if key.contains("systemd") {
             mount_flags &= !MsFlags::MS_RDONLY;
         }
-        mount_from(cfd_log, &bm, rootfs, mount_flags, "", "")?;
+        mount_from(
+            cfd_log,
+            &bm,
+            rootfs,
+            mount_flags,
+            MountExtensions::default(),
+            "",
+            "",
+        )?;
 
         if key != base {
             let src = format!("{}/{}", mount_dest, key);
@@ -764,9 +791,15 @@ pub fn ms_move_root(rootfs: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn parse_mount(m: &Mount) -> (MsFlags, MsFlags, String) {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MountExtensions {
+    copyup: bool,
+}
+
+fn parse_mount(m: &Mount) -> (MsFlags, MsFlags, MountExtensions, String) {
     let mut flags = MsFlags::empty();
     let mut pgflags = MsFlags::empty();
+    let mut ext = MountExtensions::default();
     let mut data = Vec::new();
 
     let default_options = Vec::new();
@@ -781,12 +814,274 @@ fn parse_mount(m: &Mount) -> (MsFlags, MsFlags, String) {
             }
         } else if let Some(fl) = PROPAGATION.get(o.as_str()) {
             pgflags |= *fl;
+        } else if o == "tmpcopyup" {
+            ext.copyup = true;
         } else {
             data.push(o.clone());
         }
     }
 
-    (flags, pgflags, data.join(","))
+    (flags, pgflags, ext, data.join(","))
+}
+
+fn has_mount_opt(data: &str, key: &str) -> bool {
+    data.split(',')
+        .filter_map(|opt| opt.split_once('=').map(|(k, _)| k))
+        .any(|k| k == key)
+}
+
+struct RawDir(*mut libc::DIR);
+
+impl Drop for RawDir {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+fn read_dir_entries(dir_fd: &OwnedFd) -> Result<Vec<CString>> {
+    let dup_fd = fcntl::openat(
+        dir_fd,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .context("reopen directory for reading")?;
+    let raw_fd = dup_fd.into_raw_fd();
+    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+    if dir_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        let _ = unistd::close(raw_fd);
+        return Err(err).context("fdopendir failed");
+    }
+    let dir = RawDir(dir_ptr);
+    let mut entries = Vec::new();
+    loop {
+        Errno::clear();
+        let entry = unsafe { libc::readdir(dir.0) };
+        if entry.is_null() {
+            let errno = Errno::last_raw();
+            if errno != 0 {
+                return Err(Errno::from_raw(errno)).context("readdir failed");
+            }
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        entries.push(name.to_owned());
+    }
+    Ok(entries)
+}
+
+fn futimens_fd(fd: impl AsFd, st: &stat::FileStat) -> Result<()> {
+    let times = [
+        libc::timespec {
+            tv_sec: st.st_atime,
+            tv_nsec: st.st_atime_nsec,
+        },
+        libc::timespec {
+            tv_sec: st.st_mtime,
+            tv_nsec: st.st_mtime_nsec,
+        },
+    ];
+    let ret = unsafe { libc::futimens(fd.as_fd().as_raw_fd(), times.as_ptr()) };
+    Errno::result(ret).context("futimens failed")?;
+    Ok(())
+}
+
+fn copy_dir_fd(src_fd: &OwnedFd, dst_fd: &OwnedFd, mount_data: &str, is_root: bool) -> Result<()> {
+    let entries = read_dir_entries(src_fd)?;
+    for name in entries {
+        let st = stat::fstatat(src_fd, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .with_context(|| format!("fstatat {:?}", name))?;
+        let file_type = SFlag::from_bits_truncate(st.st_mode & libc::S_IFMT);
+        let mode = Mode::from_bits_truncate(st.st_mode & 0o7777);
+        let uid = Uid::from_raw(st.st_uid);
+        let gid = Gid::from_raw(st.st_gid);
+        let atime = TimeSpec::new(st.st_atime, st.st_atime_nsec);
+        let mtime = TimeSpec::new(st.st_mtime, st.st_mtime_nsec);
+
+        match file_type {
+            SFlag::S_IFDIR => {
+                stat::mkdirat(dst_fd, name.as_c_str(), Mode::from_bits_truncate(0o700))
+                    .with_context(|| format!("mkdirat {:?}", name))?;
+                let child_src = fcntl::openat(
+                    src_fd,
+                    name.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .with_context(|| format!("openat source dir {:?}", name))?;
+                let child_dst = fcntl::openat(
+                    dst_fd,
+                    name.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .with_context(|| format!("openat dest dir {:?}", name))?;
+                copy_dir_fd(&child_src, &child_dst, "", false)?;
+            }
+            SFlag::S_IFREG => {
+                let src_file_fd = fcntl::openat(
+                    src_fd,
+                    name.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .with_context(|| format!("openat source file {:?}", name))?;
+                let dst_file_fd = fcntl::openat(
+                    dst_fd,
+                    name.as_c_str(),
+                    OFlag::O_WRONLY
+                        | OFlag::O_CREAT
+                        | OFlag::O_EXCL
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .with_context(|| format!("create dest file {:?}", name))?;
+                let mut src_file = File::from(src_file_fd);
+                let mut dst_file = File::from(dst_file_fd);
+                std::io::copy(&mut src_file, &mut dst_file)
+                    .with_context(|| format!("copy file {:?}", name))?;
+                unistd::fchown(&dst_file, Some(uid), Some(gid))
+                    .with_context(|| format!("fchown file {:?}", name))?;
+                stat::fchmod(&dst_file, mode).with_context(|| format!("fchmod file {:?}", name))?;
+                futimens_fd(&dst_file, &st)?;
+            }
+            SFlag::S_IFLNK => {
+                let target = fcntl::readlinkat(src_fd, name.as_c_str())
+                    .with_context(|| format!("readlinkat {:?}", name))?;
+                unistd::symlinkat(target.as_os_str(), dst_fd, name.as_c_str())
+                    .with_context(|| format!("symlinkat {:?}", name))?;
+                unistd::fchownat(
+                    dst_fd,
+                    name.as_c_str(),
+                    Some(uid),
+                    Some(gid),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .with_context(|| format!("fchownat symlink {:?}", name))?;
+                stat::utimensat(
+                    dst_fd,
+                    name.as_c_str(),
+                    &atime,
+                    &mtime,
+                    UtimensatFlags::NoFollowSymlink,
+                )
+                .with_context(|| format!("utimensat symlink {:?}", name))?;
+            }
+            SFlag::S_IFIFO => {
+                unistd::mkfifoat(dst_fd, name.as_c_str(), Mode::from_bits_truncate(0o600))
+                    .with_context(|| format!("mkfifoat {:?}", name))?;
+                unistd::fchownat(
+                    dst_fd,
+                    name.as_c_str(),
+                    Some(uid),
+                    Some(gid),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .with_context(|| format!("fchownat fifo {:?}", name))?;
+                stat::fchmodat(dst_fd, name.as_c_str(), mode, FchmodatFlags::FollowSymlink)
+                    .with_context(|| format!("fchmodat fifo {:?}", name))?;
+                stat::utimensat(
+                    dst_fd,
+                    name.as_c_str(),
+                    &atime,
+                    &mtime,
+                    UtimensatFlags::NoFollowSymlink,
+                )
+                .with_context(|| format!("utimensat fifo {:?}", name))?;
+            }
+            // Sockets and device nodes are not copied onto a fresh tmpfs.
+            _ => {}
+        }
+    }
+
+    let dir_st = stat::fstat(src_fd).context("fstat source directory")?;
+    let set_uid =
+        (!is_root || !has_mount_opt(mount_data, "uid")).then_some(Uid::from_raw(dir_st.st_uid));
+    let set_gid =
+        (!is_root || !has_mount_opt(mount_data, "gid")).then_some(Gid::from_raw(dir_st.st_gid));
+    if set_uid.is_some() || set_gid.is_some() {
+        unistd::fchown(dst_fd, set_uid, set_gid).context("fchown dest directory")?;
+    }
+    if !is_root || !has_mount_opt(mount_data, "mode") {
+        let dir_mode = Mode::from_bits_truncate(dir_st.st_mode & 0o7777);
+        stat::fchmod(dst_fd, dir_mode).context("fchmod dest directory")?;
+    }
+    futimens_fd(dst_fd, &dir_st)?;
+
+    Ok(())
+}
+
+fn mount_tmpfs_copyup(
+    cfd_log: RawFd,
+    src: &str,
+    dest: &str,
+    flags: MsFlags,
+    data: &str,
+) -> Result<()> {
+    // Keep an open fd to the underlying directory before mounting tmpfs over it,
+    // so pre-existing files can be copied up even on a read-only rootfs or under
+    // shared mount propagation without creating temporary mount points.
+    let src_fd = fcntl::open(
+        dest,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open tmpcopyup source directory {}", dest))?;
+
+    let mount_flags = flags & !MsFlags::MS_RDONLY;
+    mount(
+        Some(src),
+        dest,
+        Some("tmpfs"),
+        mount_flags,
+        Some(data).filter(|s| !s.is_empty()),
+    )
+    .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
+
+    let copy_result: Result<()> = (|| {
+        let dst_fd = fcntl::open(
+            dest,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("open tmpcopyup target directory {}", dest))?;
+
+        let src_stat = stat::fstat(&src_fd)?;
+        let dst_stat = stat::fstat(&dst_fd)?;
+        // Under unit tests `mount()` is mocked, so both descriptors refer to the
+        // same directory; only copy when a distinct filesystem/inode was mounted.
+        if src_stat.st_dev != dst_stat.st_dev || src_stat.st_ino != dst_stat.st_ino {
+            copy_dir_fd(&src_fd, &dst_fd, data, true)?;
+        }
+
+        if flags.contains(MsFlags::MS_RDONLY) {
+            mount(
+                Some(dest),
+                dest,
+                None::<&str>,
+                flags | MsFlags::MS_REMOUNT,
+                None::<&str>,
+            )
+            .inspect_err(|e| log_child!(cfd_log, "remount {}: {:?}", dest, e))?;
+        }
+        Ok(())
+    })();
+
+    if copy_result.is_err() {
+        let _ = umount2(dest, MntFlags::MNT_DETACH);
+    }
+
+    copy_result
 }
 
 fn mount_from(
@@ -794,6 +1089,7 @@ fn mount_from(
     m: &Mount,
     rootfs: &str,
     flags: MsFlags,
+    ext: MountExtensions,
     data: &str,
     label: &str,
 ) -> Result<()> {
@@ -887,14 +1183,18 @@ fn mount_from(
         }
     }
 
-    mount(
-        Some(src.as_str()),
-        dest.as_str(),
-        Some(mount_typ.as_str()),
-        flags,
-        Some(d.as_str()).filter(|s| !s.is_empty()),
-    )
-    .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
+    if mount_typ == "tmpfs" && ext.copyup {
+        mount_tmpfs_copyup(cfd_log, src.as_str(), dest.as_str(), flags, d.as_str())?;
+    } else {
+        mount(
+            Some(src.as_str()),
+            dest.as_str(),
+            Some(mount_typ.as_str()),
+            flags,
+            Some(d.as_str()).filter(|s| !s.is_empty()),
+        )
+        .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
+    }
 
     if !label.is_empty() && selinux::is_enabled()? && use_xattr {
         xattr::set(dest.as_str(), "security.selinux", label.as_bytes())?;
@@ -1082,7 +1382,7 @@ pub fn finish_rootfs(
     for m in spec_mounts.iter() {
         let mount_dest = m.destination().display().to_string();
         if &mount_dest == "/dev" {
-            let (flags, _, _) = parse_mount(m);
+            let (flags, _, _, _) = parse_mount(m);
             if flags.contains(MsFlags::MS_RDONLY) {
                 mount(
                     Some("/dev"),
@@ -1736,6 +2036,7 @@ mod tests {
                 &mount,
                 tempdir.path().to_str().unwrap(),
                 d.flags,
+                MountExtensions::default(),
                 "",
                 "",
             );
@@ -1979,5 +2280,224 @@ mod tests {
         assert!(dev_rel_path(&PathBuf::from("dev/foo")).is_none());
         assert!(dev_rel_path(&PathBuf::from("")).is_none());
         assert!(dev_rel_path(&PathBuf::from("/dev")).is_none());
+    }
+
+    #[test]
+    fn test_parse_mount_tmpcopyup() {
+        let mut m = oci::Mount::default();
+        m.set_destination("/run".into());
+        m.set_typ(Some("tmpfs".into()));
+        m.set_source(Some("tmpfs".into()));
+        m.set_options(Some(vec![
+            "rw".into(),
+            "rprivate".into(),
+            "noexec".into(),
+            "nosuid".into(),
+            "nodev".into(),
+            "tmpcopyup".into(),
+        ]));
+
+        let (flags, pgflags, ext, data) = parse_mount(&m);
+        assert_eq!(
+            flags,
+            MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV
+        );
+        assert_eq!(pgflags, MsFlags::MS_PRIVATE | MsFlags::MS_REC);
+        assert!(ext.copyup);
+        assert_eq!(data, "");
+
+        m.set_options(Some(vec![
+            "ro".into(),
+            "nosuid".into(),
+            "size=64m".into(),
+            "tmpcopyup".into(),
+            "mode=1777".into(),
+        ]));
+        let (flags, _pgflags, ext, data) = parse_mount(&m);
+        assert_eq!(flags, MsFlags::MS_RDONLY | MsFlags::MS_NOSUID);
+        assert!(ext.copyup);
+        assert_eq!(data, "size=64m,mode=1777");
+
+        m.set_options(Some(vec!["rw".into(), "size=16m".into()]));
+        let (_flags, _pgflags, ext, data) = parse_mount(&m);
+        assert!(!ext.copyup);
+        assert_eq!(data, "size=16m");
+    }
+
+    #[test]
+    fn test_mount_from_tmpcopyup() {
+        let tempdir = tempdir().unwrap();
+        let rootfs = tempdir.path().to_str().unwrap();
+        let (_rfd, wfd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+
+        // CRI-O systemd mode tmpfs mount: tmpcopyup must not reach mount(2).
+        let mut m = oci::Mount::default();
+        m.set_destination("/run".into());
+        m.set_typ(Some("tmpfs".into()));
+        m.set_source(Some("tmpfs".into()));
+        m.set_options(Some(vec![
+            "rw".into(),
+            "rprivate".into(),
+            "noexec".into(),
+            "nosuid".into(),
+            "nodev".into(),
+            "size=64m".into(),
+            "tmpcopyup".into(),
+        ]));
+        let (flags, _pgflags, ext, data) = parse_mount(&m);
+
+        take_mount_calls();
+        mount_from(wfd.as_raw_fd(), &m, rootfs, flags, ext, &data, "").unwrap();
+        let calls = take_mount_calls();
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert_eq!(calls[0].fstype.as_deref(), Some("tmpfs"));
+        assert_eq!(calls[0].flags, flags);
+        assert_eq!(calls[0].data.as_deref(), Some("size=64m"));
+
+        // Read-only tmpfs with tmpcopyup mounts writable first, then remounts ro.
+        let mut ro_m = oci::Mount::default();
+        ro_m.set_destination("/etc-ro".into());
+        ro_m.set_typ(Some("tmpfs".into()));
+        ro_m.set_source(Some("tmpfs".into()));
+        ro_m.set_options(Some(vec!["ro".into(), "nosuid".into(), "tmpcopyup".into()]));
+        let (ro_flags, _pgflags, ro_ext, ro_data) = parse_mount(&ro_m);
+
+        take_mount_calls();
+        mount_from(
+            wfd.as_raw_fd(),
+            &ro_m,
+            rootfs,
+            ro_flags,
+            ro_ext,
+            &ro_data,
+            "",
+        )
+        .unwrap();
+        let calls = take_mount_calls();
+        assert_eq!(calls.len(), 2, "{:?}", calls);
+        assert_eq!(calls[0].fstype.as_deref(), Some("tmpfs"));
+        assert!(!calls[0].flags.contains(MsFlags::MS_RDONLY));
+        assert!(calls[0].flags.contains(MsFlags::MS_NOSUID));
+        assert_eq!(calls[0].data, None);
+        assert_eq!(calls[1].fstype, None);
+        assert_eq!(calls[1].flags, ro_flags | MsFlags::MS_REMOUNT);
+        assert_eq!(calls[1].data, None);
+    }
+
+    #[test]
+    fn test_copy_dir_fd_tmpcopyup() {
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+
+        // Populate source directory with a regular file, a read-only nested directory,
+        // a symlink (including a dangling target), and a FIFO.
+        fs::write(src_dir.path().join("hello.txt"), b"systemd-state").unwrap();
+        fs::set_permissions(
+            src_dir.path().join("hello.txt"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+
+        let nested = src_dir.path().join("sub");
+        create_dir(&nested).unwrap();
+        fs::write(nested.join("inner.conf"), b"inner-data").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+
+        unix::fs::symlink("../nonexistent/target", src_dir.path().join("dangling")).unwrap();
+        unistd::mkfifo(
+            &src_dir.path().join("pipe"),
+            Mode::from_bits_truncate(0o640),
+        )
+        .unwrap();
+        fs::set_permissions(src_dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+
+        let src_fd = fcntl::open(
+            src_dir.path(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let dst_fd = fcntl::open(
+            dst_dir.path(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+
+        copy_dir_fd(&src_fd, &dst_fd, "", true).unwrap();
+
+        // Restore write bit on source nested dir so tempdir cleanup succeeds.
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+        let dst_nested = dst_dir.path().join("sub");
+
+        assert_eq!(
+            fs::read(dst_dir.path().join("hello.txt")).unwrap(),
+            b"systemd-state"
+        );
+        assert_eq!(
+            fs::symlink_metadata(dst_dir.path().join("hello.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o640
+        );
+        assert_eq!(
+            fs::read(dst_nested.join("inner.conf")).unwrap(),
+            b"inner-data"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&dst_nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o555
+        );
+        fs::set_permissions(&dst_nested, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            fs::read_link(dst_dir.path().join("dangling")).unwrap(),
+            PathBuf::from("../nonexistent/target")
+        );
+        let fifo_meta = fs::symlink_metadata(dst_dir.path().join("pipe")).unwrap();
+        assert_eq!(
+            SFlag::from_bits_truncate(fifo_meta.permissions().mode() & libc::S_IFMT),
+            SFlag::S_IFIFO
+        );
+        assert_eq!(fifo_meta.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(
+            fs::symlink_metadata(dst_dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+
+        // Explicit mode= in mount options takes precedence over the source dir mode.
+        let dst_explicit_mode = tempdir().unwrap();
+        fs::set_permissions(dst_explicit_mode.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dst_mode_fd = fcntl::open(
+            dst_explicit_mode.path(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        copy_dir_fd(&src_fd, &dst_mode_fd, "size=16m,mode=0700", true).unwrap();
+        // Restore write bit on copied read-only subdir so non-root tempdir cleanup succeeds.
+        fs::set_permissions(
+            dst_explicit_mode.path().join("sub"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(dst_explicit_mode.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
     }
 }
