@@ -219,14 +219,15 @@ policy_data := {
                     "fs_group": null
                 },
                 {
-                    "driver": "local",
-                    "driver_options": [],
-                    "source": "local",
-                    "fstype": "local",
-                    "options": [
-                        "mode=0777"
+                    "driver": "",
+                    "driver_options": [
+                        "encryption_key=ephemeral",
+                        "create_filesystem"
                     ],
-                    "mount_point": "^$(cpath)/$(sandbox-id)/local/data$",
+                    "source": "",
+                    "fstype": "ext4",
+                    "options": [],
+                    "mount_point": "$(spath)/$(b64_device_id)",
                     "fs_group": null
                 },
                 {

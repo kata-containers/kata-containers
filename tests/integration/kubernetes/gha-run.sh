@@ -506,12 +506,9 @@ function main() {
 	# Auto-generate policy on some Host types, if the caller didn't specify an AUTO_GENERATE_POLICY value.
 	if [[ -z "${AUTO_GENERATE_POLICY}" ]]; then
 		# https://github.com/kata-containers/kata-containers/issues/12839
-		if [[ "${KATA_HOST_OS}" = "cbl-mariner" && \
-			  "${KATA_HYPERVISOR}" =~ ^clh(-azure)?$ ]]; then
-			AUTO_GENERATE_POLICY="yes"
-		elif [[ "${KATA_HYPERVISOR}" = qemu-coco-dev* && \
-		        ( "${TARGET_ARCH}" = "x86_64" || "${TARGET_ARCH}" = "aarch64" ) && \
-		        "${PULL_TYPE}" != "experimental-force-guest-pull" ]]; then
+		if [[ "${KATA_HYPERVISOR}" = qemu-coco-dev* && \
+			( "${TARGET_ARCH}" = "x86_64" || "${TARGET_ARCH}" = "aarch64" ) && \
+			"${PULL_TYPE}" != "experimental-force-guest-pull" ]]; then
 			AUTO_GENERATE_POLICY="yes"
 		elif is_confidential_gpu_hypervisor "${KATA_HYPERVISOR}"; then
 			AUTO_GENERATE_POLICY="yes"

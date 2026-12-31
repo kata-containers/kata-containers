@@ -17,7 +17,6 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::str;
 
-const EMPTYDIR_TYPE_SHARED_FS: &str = "shared-fs";
 const EMPTYDIR_TYPE_BLOCK_ENCRYPTED: &str = "block-encrypted";
 const EMPTYDIR_TYPE_BLOCK_PLAIN: &str = "block-plain";
 
@@ -167,34 +166,21 @@ fn get_empty_dir_mount(
         _ if settings.cluster_config.emptydir_type == EMPTYDIR_TYPE_BLOCK_PLAIN => {
             (&settings_volumes.emptyDir_plain, true)
         }
-        _ if settings.cluster_config.emptydir_type == EMPTYDIR_TYPE_SHARED_FS => {
-            (&settings_volumes.emptyDir, false)
-        }
         _ => panic!(
             "Unsupported emptydir_type {:?}",
             settings.cluster_config.emptydir_type
         ),
     };
 
-    if emptyDir.medium.as_deref() == Some("Memory") || block_emptydir {
-        get_guest_empty_dir_mount_and_storage(
-            settings,
-            p_mounts,
-            storages,
-            yaml_mount,
-            volume,
-            pod_security_context,
-            block_emptydir,
-        );
-    } else {
-        let access = if yaml_mount.readOnly == Some(true) {
-            debug!("setting read only access for emptyDir mount");
-            "ro"
-        } else {
-            "rw"
-        };
-        get_host_empty_dir_mount(yaml_mount, p_mounts, access);
-    }
+    get_guest_empty_dir_mount_and_storage(
+        settings,
+        p_mounts,
+        storages,
+        yaml_mount,
+        volume,
+        pod_security_context,
+        block_emptydir,
+    );
 }
 
 fn get_guest_empty_dir_mount_and_storage(
@@ -213,10 +199,10 @@ fn get_guest_empty_dir_mount_and_storage(
         // Pod fsGroup in policy must mirror how the shim encodes it on Storage:
         // - block host emptyDirs become virtio-blk/scsi volumes; the runtime sets
         //   Storage.fs_group from mount metadata (handleDeviceBlockVolume in kata_agent.go).
-        // - shared-fs / guest-local emptyDirs use Storage.options: the runtime appends
-        //   fsgid=<host GID> when the volume is not root-owned (handleEphemeralStorage and
-        //   handleLocalStorage in kata_agent.go). Genpolicy uses pod fsGroup when non-zero as
-        //   the usual kubelet-applied GID for that stat.
+        // - memory-backed emptyDirs use Storage.options: the runtime appends fsgid=<host GID>
+        //   when the volume is not root-owned (handleEphemeralStorage in kata_agent.go).
+        //   Genpolicy uses pod fsGroup when non-zero as the usual kubelet-applied GID for that
+        //   stat.
         let pod_gid = pod_security_context.as_ref().and_then(|sc| sc.fsGroup);
         let fs_group = if block_emptydir {
             match pod_gid {
@@ -409,25 +395,6 @@ fn get_shared_bind_mount(
     add_shared_bind_mount(yaml_mount, p_mounts, source, propagation, access);
 }
 
-fn get_host_empty_dir_mount(
-    yaml_mount: &pod::VolumeMount,
-    p_mounts: &mut Vec<policy::KataMount>,
-    access: &str,
-) {
-    let name = regex::escape(&yaml_mount.name);
-    let source = format!("^$(cpath)/sandbox-[0-9a-f]{{16}}-{name}$");
-    push_shared_bind_mount(yaml_mount, p_mounts, source, "rprivate", access);
-
-    let mount_path = Path::new(&yaml_mount.mountPath)
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let mount_path = regex::escape(mount_path);
-    let source = format!("$(sfprefix){mount_path}$");
-    push_shared_bind_mount(yaml_mount, p_mounts, source, "rprivate", access);
-}
-
 fn add_shared_bind_mount(
     yaml_mount: &pod::VolumeMount,
     p_mounts: &mut Vec<policy::KataMount>,
@@ -449,29 +416,14 @@ fn add_shared_bind_mount(
         policy_mount.source = source;
         policy_mount.options = options;
     } else {
-        push_shared_bind_mount(yaml_mount, p_mounts, source, propagation, access);
+        debug!("get_shared_bind_mount: adding dest = {dest}, source = {source}");
+        p_mounts.push(policy::KataMount {
+            destination: dest,
+            type_,
+            source,
+            options,
+        });
     }
-}
-
-fn push_shared_bind_mount(
-    yaml_mount: &pod::VolumeMount,
-    p_mounts: &mut Vec<policy::KataMount>,
-    source: String,
-    propagation: &str,
-    access: &str,
-) {
-    let dest = yaml_mount.mountPath.clone();
-    debug!("get_shared_bind_mount: adding dest = {dest}, source = {source}");
-    p_mounts.push(policy::KataMount {
-        destination: dest,
-        type_: "bind".to_string(),
-        source,
-        options: vec![
-            "rbind".to_string(),
-            propagation.to_string(),
-            access.to_string(),
-        ],
-    });
 }
 
 fn get_downward_api_mount(yaml_mount: &pod::VolumeMount, p_mounts: &mut Vec<policy::KataMount>) {

@@ -47,7 +47,6 @@ pub struct Settings {
 /// Volume settings loaded from genpolicy-settings.json.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Volumes {
-    pub emptyDir: EmptyDirVolume,
     pub emptyDir_encrypted: EmptyDirVolume,
     pub emptyDir_plain: EmptyDirVolume,
     pub emptyDir_memory: EmptyDirVolume,
