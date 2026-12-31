@@ -36,7 +36,7 @@ use tokio::{
 use walkdir::WalkDir;
 
 use super::Volume;
-use crate::share_fs::{MountedInfo, ShareFs, ShareFsVolumeConfig, DEFAULT_KATA_GUEST_SHARE_DIR};
+use crate::share_fs::{kata_guest_local_dir, MountedInfo, ShareFs, ShareFsVolumeConfig};
 use kata_types::{
     k8s::{is_configmap, is_downward_api, is_projected, is_secret},
     mount,
@@ -1016,7 +1016,10 @@ fn generate_copy_file_guest_path(cid: &str, mount_destination: &Path) -> Result<
 
     Ok(format!(
         "{}{}-{}-{}",
-        DEFAULT_KATA_GUEST_SHARE_DIR, cid, hex_str, dest_base
+        kata_guest_local_dir(),
+        cid,
+        hex_str,
+        dest_base
     ))
 }
 
@@ -1149,7 +1152,7 @@ mod test {
         let path =
             generate_copy_file_guest_path("sandbox-id", Path::new("/etc/resolv.conf")).unwrap();
 
-        assert!(path.starts_with(&format!("{DEFAULT_KATA_GUEST_SHARE_DIR}sandbox-id-")));
+        assert!(path.starts_with("/run/kata-containers/shared/containers/sandbox-id-"));
         assert!(path.ends_with("-resolv.conf"));
     }
 

@@ -83,37 +83,38 @@ pub fn get_host_shared_path(sid: &str) -> PathBuf {
 }
 
 fn do_get_guest_any_path(
+    base: &str,
     target: &str,
     cid: &str,
     is_volume: bool,
     is_rafs: bool,
-    is_virtiofs: bool,
 ) -> String {
     let dir = if is_rafs {
         RAFS_DIR
     } else {
         PASSTHROUGH_FS_DIR
     };
-    let guest_share_dir = if is_virtiofs {
-        Path::new("/").to_path_buf()
-    } else {
-        Path::new(kata_guest_share_dir().as_str()).to_path_buf()
-    };
+    let subdir = Path::new(base).join(dir);
 
-    let path = if is_volume && !is_virtiofs {
-        guest_share_dir.join(dir).join(target)
+    let path = if is_volume {
+        subdir.join(target)
     } else {
-        guest_share_dir.join(dir).join(cid).join(target)
+        subdir.join(cid).join(target)
     };
     path.to_str().unwrap().to_string()
 }
 
 pub fn do_get_guest_path(target: &str, cid: &str, is_volume: bool, is_rafs: bool) -> String {
-    do_get_guest_any_path(target, cid, is_volume, is_rafs, false)
+    do_get_guest_any_path(&kata_guest_share_dir(), target, cid, is_volume, is_rafs)
+}
+
+/// Build a guest-local path using the same layout as the shared path.
+pub fn do_get_guest_local_path(target: &str, cid: &str, is_volume: bool, is_rafs: bool) -> String {
+    do_get_guest_any_path(kata_guest_local_dir(), target, cid, is_volume, is_rafs)
 }
 
 pub fn do_get_guest_share_path(target: &str, cid: &str, is_rafs: bool) -> String {
-    do_get_guest_any_path(target, cid, false, is_rafs, true)
+    do_get_guest_any_path("/", target, cid, false, is_rafs)
 }
 
 pub fn do_get_host_path(
@@ -137,4 +138,21 @@ pub fn do_get_host_path(
         get_host_path(sid).join(dir).join(cid).join(target)
     };
     path.to_str().unwrap().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_do_get_guest_local_path() {
+        assert_eq!(
+            do_get_guest_local_path("rootfs", "test-container", false, false),
+            "/run/kata-containers/shared/containers/passthrough/test-container/rootfs"
+        );
+        assert_eq!(
+            do_get_guest_local_path("volume", "test-container", true, false),
+            "/run/kata-containers/shared/containers/passthrough/volume"
+        );
+    }
 }

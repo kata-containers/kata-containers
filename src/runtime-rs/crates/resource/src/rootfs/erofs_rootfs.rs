@@ -15,7 +15,7 @@
 use super::{Rootfs, ROOTFS};
 use crate::{
     block_device::agent_storage_source_from_block_config,
-    share_fs::{do_get_guest_path, do_get_host_path},
+    share_fs::{do_get_guest_local_path, do_get_host_path},
 };
 use agent::Storage;
 use anyhow::{anyhow, Context, Result};
@@ -398,7 +398,7 @@ impl ErofsMultiLayerRootfs {
         rootfs_mounts: &[Mount],
         _share_fs: &Option<Arc<dyn crate::share_fs::ShareFs>>,
     ) -> Result<Self> {
-        let container_path = do_get_guest_path(ROOTFS, cid, false, false);
+        let container_path = do_get_guest_local_path(ROOTFS, cid, false, false);
         let host_path = do_get_host_path(ROOTFS, sid, cid, false, false);
 
         fs::create_dir_all(&host_path)
