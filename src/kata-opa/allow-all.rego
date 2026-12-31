@@ -32,6 +32,7 @@ default ReseedRandomDevRequest := true
 default ResumeContainerRequest := true
 default SetGuestDateTimeRequest := true
 default SetPolicyRequest := true
+default SetSandboxHostsRequest := true
 default SignalProcessRequest := true
 default StartContainerRequest := true
 default StartTracingRequest := true

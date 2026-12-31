@@ -107,6 +107,8 @@ pub struct PodSpec {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     setHostnameAsFQDN: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostAliases: Option<Vec<HostAlias>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostNetwork: Option<bool>,
@@ -803,6 +805,15 @@ impl PodSpec {
         spec.hostname = None;
         spec
     }
+}
+
+/// See Reference / Kubernetes API / Workload Resources / Pod.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HostAlias {
+    ip: String,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostnames: Option<Vec<String>>,
 }
 
 impl Container {

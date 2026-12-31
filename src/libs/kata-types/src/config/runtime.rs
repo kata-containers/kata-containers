@@ -158,6 +158,10 @@ pub struct Runtime {
     #[serde(default)]
     pub disable_guest_seccomp: bool,
 
+    /// Create recognized single-file mounts in the guest when there is no shared filesystem.
+    #[serde(default)]
+    pub enable_guest_file_mounts: bool,
+
     /// Specifies how Kubernetes emptyDir volumes are handled.
     ///
     /// Options:

@@ -161,6 +161,22 @@ The `cpu_model` annotation is not in the default `enable_annotations` list and h
 | `io.katacontainers.container.resource.swappiness"` | `uint64` | specify the `Resources.Memory.Swappiness` |
 | `io.katacontainers.container.resource.swap_in_bytes"` | `uint64` | specify the `Resources.Memory.Swap` |
 
+## Guest-created file mounts
+
+The Rust runtime can create recognized network files and termination logs in
+the guest instead of copying them from the host. This is disabled by default.
+To opt in on a runtime configured with `shared_fs = "none"`, add a Kata TOML
+configuration drop-in:
+
+```toml
+[runtime]
+enable_guest_file_mounts = true
+```
+
+For workloads that use an agent policy, also enable the
+`30-guest-file-mounts-drop-in.json` genpolicy overlay before generating that
+policy. The runtime and policy settings must agree.
+
 ## containerd Configuration
 
 For containerd, annotations specified in the pod spec are passed down to Kata

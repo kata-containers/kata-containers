@@ -1,0 +1,12 @@
+[
+  {
+    "op": "replace",
+    "path": "/guest_file_mounts",
+    "value": [
+      "/etc/hosts",
+      "/dev/termination-log",
+      "/etc/hostname",
+      "/etc/resolv.conf"
+    ]
+  }
+]

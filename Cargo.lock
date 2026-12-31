@@ -3496,6 +3496,7 @@ dependencies = [
  "prometheus",
  "protobuf",
  "protocols",
+ "rand 0.10.1",
  "regex",
  "rstest",
  "rtnetlink",

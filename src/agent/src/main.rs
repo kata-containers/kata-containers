@@ -44,6 +44,7 @@ mod console;
 mod device;
 mod features;
 mod guest_extension_image;
+mod guest_files;
 mod initdata;
 mod linux_abi;
 mod metrics;
