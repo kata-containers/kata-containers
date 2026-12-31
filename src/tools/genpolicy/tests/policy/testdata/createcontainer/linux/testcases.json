@@ -337,6 +337,30 @@
           "value": "tmp/escape/ctr"
         }
       ]
+    },
+    {
+      "description": "cgroupfs format cgroups path with a non-ASCII letter",
+      "base": "pause-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Linux/CgroupsPath",
+          "value": "/kubepods/é"
+        }
+      ]
+    },
+    {
+      "description": "systemd format cgroups path with a non-ASCII digit",
+      "base": "pause-container",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/OCI/Linux/CgroupsPath",
+          "value": "a:b:١"
+        }
+      ]
     }
   ]
 }
