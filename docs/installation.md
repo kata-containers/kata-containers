@@ -67,14 +67,14 @@ enabled on the bare-metal host).
     Use `systemd-detect-virt` to determine whether you are running on bare
     metal or inside a virtual machine:
 
-    ```sh
-    systemd-detect-virt
-    ```
+```sh
+systemd-detect-virt
+```
 
-    - Output **`none`**: you are running directly on bare metal.
-    - Output like **`kvm`** or **`qemu`**: you are running inside a virtual
-      machine and will need nested virtualization enabled on the underlying
-      host.
+- Output **`none`**: you are running directly on bare metal.
+- Output like **`kvm`** or **`qemu`**: you are running inside a virtual
+  machine and will need nested virtualization enabled on the underlying
+  host.
 
 **Host kernel modules** for `vhost` must be loaded. Kata uses VSOCK for the
 communication channel between the runtime and the guest agent (`vhost_vsock`
