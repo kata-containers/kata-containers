@@ -6,8 +6,7 @@
 
 use std::{
     fs,
-    io::Write,
-    os::unix::{io::IntoRawFd, net::UnixStream, prelude::OsStrExt},
+    os::unix::{io::IntoRawFd, net::UnixStream},
     path::{Path, PathBuf},
 };
 
@@ -27,9 +26,15 @@ impl ShimExecutor {
         self.args.validate(false).context("validate")?;
 
         let address = self.do_start().context("do start")?;
-        std::io::stdout()
-            .write_all(address.as_os_str().as_bytes())
-            .context("failed to write stdout")?;
+        serde_json::to_writer(
+            std::io::stdout().lock(),
+            &serde_json::json!({
+                "version": 3,
+                "address": address,
+                "protocol": "ttrpc",
+            }),
+        )
+        .context("failed to write shim bootstrap result")?;
         Ok(())
     }
 

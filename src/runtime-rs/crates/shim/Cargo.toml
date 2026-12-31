@@ -25,6 +25,7 @@ log = { workspace = true }
 nix = { workspace = true }
 oci-spec = { workspace = true }
 protobuf = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 slog = { features = [
   "max_level_trace",
