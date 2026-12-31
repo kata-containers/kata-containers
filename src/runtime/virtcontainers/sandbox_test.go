@@ -23,6 +23,7 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
+	resCtrl "github.com/kata-containers/kata-containers/src/runtime/pkg/resourcecontrol"
 	exp "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/experimental"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/fs"
 
@@ -2042,4 +2043,28 @@ func TestHotplugVfioNetworkDevicePortConfigured(t *testing.T) {
 	err := s.hotplugVfioNetworkDevice(context.Background(), ep)
 	assert.Error(err)
 	assert.Contains(err.Error(), "failed to resolve VFIO device path")
+}
+
+func TestResourceControllerDeleteOverhead(t *testing.T) {
+	if tc.NotValid(ktu.NeedRoot()) {
+		t.Skip(testDisabledAsNonRoot)
+	}
+	assert := assert.New(t)
+
+	overhead, err := resCtrl.NewResourceController("/kata_overhead/"+t.Name(), &specs.LinuxResources{})
+	assert.NoError(err)
+	defer overhead.Delete()
+
+	s := &Sandbox{
+		config:             &SandboxConfig{},
+		overheadController: overhead,
+		state: types.SandboxState{
+			// The sandbox cgroup doesn't exist, so deleting it fails.
+			SandboxCgroupPath:  "/kata_missing/" + t.Name(),
+			OverheadCgroupPath: overhead.ID(),
+		},
+	}
+
+	assert.Error(s.resourceControllerDelete())
+	assert.NoDirExists(filepath.Join("/sys/fs/cgroup", overhead.ID()))
 }
