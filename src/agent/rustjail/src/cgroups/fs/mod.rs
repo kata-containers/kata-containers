@@ -38,12 +38,14 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use super::DevicesCgroupInfo;
 
 const GUEST_CPUS_PATH: &str = "/sys/devices/system/cpu/online";
+const CGROUP_PROCS: &str = "cgroup.procs";
 const ROOT_SUBCGROUP: &str = "/";
 const INIT_SUBCGROUP: &str = "/init/";
 
@@ -225,10 +227,10 @@ impl CgroupManager for Manager {
 
     fn get_pids(&self) -> Result<Vec<pid_t>> {
         let mem_controller: &MemController = self.cgroup.controller_of().unwrap();
-        let pids = mem_controller.tasks();
-        let result = pids.iter().map(|x| x.pid as i32).collect::<Vec<i32>>();
+        let mut pids = Vec::new();
+        collect_pids(mem_controller.path(), &mut pids)?;
 
-        Ok(result)
+        Ok(pids)
     }
 
     fn update_cpuset_path(&self, guest_cpuset: &str, container_cpuset: &str) -> Result<()> {
@@ -1084,6 +1086,77 @@ fn load_cgroup(h: Box<dyn cgroups::Hierarchy>, path: &str) -> Cgroup {
     cgroups::Cgroup::load(h, valid_path.as_str())
 }
 
+/// Returns `None` for a read error that a walk of a cgroup tree must expect,
+/// and the error for any other one.
+///
+/// A cgroup can go away while its parent is walked. The kernel then returns
+/// ENOENT, or ENODEV for a file that was opened before. A read of
+/// `cgroup.procs` in a threaded cgroup returns EOPNOTSUPP: its processes are
+/// listed in the threaded domain above it.
+fn skip_expected_error<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ENODEV | libc::EOPNOTSUPP)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Collect the PIDs of the processes in the cgroup directory `dir` and in
+/// all of its descendant cgroups.
+///
+/// `cgroup.procs` lists the processes of one cgroup only, and a container
+/// can move its processes into child cgroups. With cgroup v2 it must do so
+/// before it enables a controller for its children, which is what systemd
+/// or a nested container runtime does. The cgroup of the container itself
+/// is then empty.
+///
+/// An error that is not expected stops the walk: a caller must not take a
+/// list with processes missing for the complete one.
+fn collect_pids(dir: &Path, pids: &mut Vec<pid_t>) -> Result<()> {
+    let procs_path = dir.join(CGROUP_PROCS);
+    let procs = skip_expected_error(fs::read_to_string(&procs_path))
+        .with_context(|| format!("read {}", procs_path.display()))?;
+    if let Some(procs) = procs {
+        pids.extend(
+            procs
+                .lines()
+                .filter_map(|line| line.trim().parse::<pid_t>().ok())
+                // The kernel prints 0 for a process that is not visible in
+                // the PID namespace of the reader. Never return it: a
+                // signal to PID 0 goes to the process group of the caller.
+                .filter(|pid| *pid > 0),
+        );
+    }
+
+    let read_dir_context = || format!("read cgroup directory {}", dir.display());
+    let Some(entries) = skip_expected_error(fs::read_dir(dir)).with_context(read_dir_context)?
+    else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(entry) = skip_expected_error(entry).with_context(read_dir_context)? else {
+            // The cgroup went away, so it has no more child cgroups.
+            return Ok(());
+        };
+        // The directories of a cgroup directory are its child cgroups.
+        let is_dir = skip_expected_error(entry.file_type())
+            .with_context(read_dir_context)?
+            .is_some_and(|file_type| file_type.is_dir());
+        if is_dir {
+            collect_pids(&entry.path(), pids)?;
+        }
+    }
+
+    Ok(())
+}
+
 impl Manager {
     pub fn new(
         cpath: &str,
@@ -1422,6 +1495,7 @@ fn convert_memory_swap_to_v2_value(memory_swap: i64, memory: i64) -> Result<i64>
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::{Arc, RwLock};
@@ -1434,9 +1508,12 @@ mod tests {
         LinuxResourcesBuilder, SpecBuilder,
     };
     use oci_spec::runtime as oci;
+    use tempfile::tempdir;
     use test_utils::skip_if_not_root;
 
-    use super::{cgroup_path_under_root, default_allowed_devices, load_cgroup};
+    use super::{
+        cgroup_path_under_root, collect_pids, default_allowed_devices, load_cgroup, CGROUP_PROCS,
+    };
     use crate::cgroups::fs::{
         get_throttled_time, line_to_vec, lines_to_map, Manager, DEFAULT_ALLOWED_DEVICES, WILDCARD,
     };
@@ -1473,6 +1550,89 @@ mod tests {
             manager.cgroup_path_with_subcgroup("/"),
             "/docker.slice/docker-containers.slice/container"
         );
+    }
+
+    #[test]
+    fn test_collect_pids() {
+        // The layout of a container that runs systemd with cgroup v2: the
+        // cgroup of the container has no process, they are all in child
+        // cgroups.
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("container");
+        let cgroups = [
+            ("", ""),
+            ("init.scope", "1\n"),
+            ("system.slice", ""),
+            ("system.slice/containerd.service", "120\n121\n"),
+            // PID 0 is a process outside of the PID namespace of the reader.
+            ("kubelet.slice/kubelet-kubepods.slice/pod", "0\n300\n"),
+        ];
+        for (cgroup, procs) in cgroups {
+            let path = root.join(cgroup);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(CGROUP_PROCS), procs).unwrap();
+        }
+        // A cgroup without a readable `cgroup.procs` still has its children
+        // walked.
+        fs::create_dir_all(root.join("threaded/domain")).unwrap();
+        fs::write(root.join("threaded/domain").join(CGROUP_PROCS), "400\n").unwrap();
+        // The other files of a cgroup directory are not cgroups.
+        fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+
+        // A child cgroup with a `cgroup.procs` that gives an error which the
+        // walk does not expect: a read of a directory fails with EISDIR.
+        let broken = dir.path().join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join(CGROUP_PROCS), "500\n").unwrap();
+        fs::create_dir_all(broken.join("child").join(CGROUP_PROCS)).unwrap();
+
+        // `None` is for a walk that must return an error.
+        let test_cases = [
+            (
+                "container cgroup with all processes in child cgroups",
+                root.clone(),
+                Some(vec![1, 120, 121, 300, 400]),
+            ),
+            (
+                "child cgroup with a grandchild",
+                root.join("system.slice"),
+                Some(vec![120, 121]),
+            ),
+            ("leaf cgroup", root.join("init.scope"), Some(vec![1])),
+            (
+                "cgroup without cgroup.procs",
+                root.join("threaded"),
+                Some(vec![400]),
+            ),
+            (
+                "cgroup that does not exist",
+                root.join("no-such-cgroup"),
+                Some(vec![]),
+            ),
+            (
+                "child cgroup with a cgroup.procs that cannot be read",
+                broken,
+                None,
+            ),
+            (
+                "path that is not a directory",
+                root.join("cgroup.controllers"),
+                None,
+            ),
+        ];
+
+        for (name, cgroup, expected) in test_cases {
+            let mut pids = Vec::new();
+            let result = collect_pids(&cgroup, &mut pids);
+            match expected {
+                Some(expected) => {
+                    assert!(result.is_ok(), "test case: {}: {:?}", name, result);
+                    pids.sort_unstable();
+                    assert_eq!(pids, expected, "test case: {}", name);
+                }
+                None => assert!(result.is_err(), "test case: {}: {:?}", name, pids),
+            }
+        }
     }
 
     #[test]
