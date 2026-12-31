@@ -27,6 +27,7 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 | `20-oci-1.2.1-drop-in.json` | OCI bundle version 1.2.1 (e.g. k3s, rke2, NVIDIA GPU) |
 | `20-oci-1.3.0-drop-in.json` | OCI bundle version 1.3.0 (e.g. containerd 2.2.x, CBL-Mariner) |
 | `30-allow-unsafe-variables-drop-in.json` | Pods reading `spec.nodeName`, `metadata.uid`, `resourceFieldRef` or unresolved annotations |
+| `30-deny-copyfile-drop-in.json` | Workloads that do not need the agent's `CopyFile` request |
 | `30-guest-file-mounts-drop-in.json` | Rust runtime with `[runtime].enable_guest_file_mounts = true` and no shared filesystem |
 | `30-watchable-volume-images-drop-in.json` | Rust runtime with `[runtime].enable_watchable_volume_images = true` and no shared filesystem |
 | `30-sandbox-api-drop-in.json` | Pods created through the Sandbox API (containerd `shim` sandboxer) |
@@ -68,7 +69,15 @@ are required for watchable volumes even when containerd uses a different
 snapshotter. The guest agent must be built with `USE_DEVMAPPER=yes`, and its
 kernel must support EROFS and dm-verity.
 
-Request/exec overrides (e.g. allowing `kubectl exec` or specific ttRPC requests) are not shipped as drop-in examples; build your own drop-in or merge the needed `request_defaults` into a local file in `genpolicy-settings.d/`.
+The deny-CopyFile drop-in rejects all `CopyFile` requests. It does not change
+runtime mount handling. Use it only after verifying that the target runtime and
+workload do not issue `CopyFile`. The guest-file and watchable-volume overlays
+do not guarantee this: for example, `emptyDir` mounts using `subPathExpr` can still need
+`CopyFile` when there is no shared filesystem. Without the denial drop-in, the
+default `CopyFile` policy is unchanged.
+
+To allow `kubectl exec` or other ttRPC requests, build your own drop-in with
+the needed `request_defaults` in `genpolicy-settings.d/`.
 
 ## Unsafe variables
 

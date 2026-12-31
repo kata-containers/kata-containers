@@ -1,0 +1,46 @@
+{
+  "_copyright": "Copyright (c) 2026 Microsoft Corporation; Copyright (c) 2026 NVIDIA Corporation",
+  "_license": "SPDX-License-Identifier: Apache-2.0",
+  "bases": {},
+  "cases": [
+    {
+      "description": "opt-in denies a file in the shared container directory",
+      "base": "copy-file",
+      "allowed": false
+    },
+    {
+      "description": "opt-in denies creation of a shared container directory",
+      "base": "copy-file",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/file_type",
+          "value": "Directory"
+        },
+        {
+          "op": "replace",
+          "path": "/path",
+          "value": "/run/kata-containers/shared/containers/81e5f43bc8599c5661e66f959ac28df5bfb30da23c5d583f2dcc6f9e0c5186dc-ce23cfeb91e75aaa-scratch"
+        }
+      ]
+    },
+    {
+      "description": "opt-in denies creation of a symlink in the shared container directory",
+      "base": "copy-file",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/file_type",
+          "value": "Symlink"
+        },
+        {
+          "op": "add",
+          "path": "/symlink_target",
+          "value": "data"
+        }
+      ]
+    }
+  ]
+}

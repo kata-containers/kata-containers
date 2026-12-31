@@ -80,6 +80,9 @@ common := {
 
 Therefore, by default the auto-generated Policy allows the Host to copy any files under `/run/kata-containers/shared/containers` and rejects any other `CopyFile` requests. A user can alter this behavior by using a custom settings file including a different `policy_data.request_defaults.CopyFileRequest` field value, instead of using the default from `genpolicy-settings.json`.
 
+To reject every `CopyFile` request for a workload that does not need it, apply
+[`30-deny-copyfile-drop-in.json`](drop-in-examples/30-deny-copyfile-drop-in.json).
+This opt-in leaves the default policy unchanged for other workloads.
 
 ## `CreateContainerRequest`
 

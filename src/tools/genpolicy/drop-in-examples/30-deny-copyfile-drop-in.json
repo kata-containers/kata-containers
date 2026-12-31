@@ -1,0 +1,7 @@
+[
+  {
+    "op": "replace",
+    "path": "/request_defaults/CopyFileRequest",
+    "value": []
+  }
+]
