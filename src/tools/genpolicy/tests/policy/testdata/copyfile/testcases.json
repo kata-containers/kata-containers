@@ -195,7 +195,7 @@
         {
           "op": "add",
           "path": "/symlink_target",
-          "value": "abc"
+          "value": "data"
         }
       ]
     },

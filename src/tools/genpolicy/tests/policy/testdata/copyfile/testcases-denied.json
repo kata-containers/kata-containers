@@ -36,6 +36,11 @@
           "value": "Symlink"
         },
         {
+          "op": "replace",
+          "path": "/path",
+          "value": "/run/kata-containers/shared/containers/81e5f43bc8599c5661e66f959ac28df5bfb30da23c5d583f2dcc6f9e0c5186dc-ce23cfeb91e75aaa-foo/lnk"
+        },
+        {
           "op": "add",
           "path": "/symlink_target",
           "value": "data"
