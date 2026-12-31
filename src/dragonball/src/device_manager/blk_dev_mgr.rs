@@ -1039,9 +1039,8 @@ impl<'a> dbs_snapshot::Persist<'a> for BlockDeviceMgr {
 
     /// Capture the state of all block devices.
     ///
-    /// The virtual machine must be paused when this is called. Only MMIO
-    /// virtio-blk devices are supported; vhost-user/PCI block devices are
-    /// refused.
+    /// The virtual machine must be paused when this is called. MMIO and PCI
+    /// virtio-blk devices are supported; vhost-user block devices are refused.
     fn save_state(&mut self, _args: ()) -> std::result::Result<Self::State, Self::Error> {
         let mut devices = Vec::new();
         for info in self.info_list.iter() {
@@ -1110,6 +1109,40 @@ impl<'a> dbs_snapshot::Persist<'a> for BlockDeviceMgr {
             .map_err(BlockDeviceError::Virtio)?;
         }
         Ok(())
+    }
+}
+
+impl BlockDeviceMgr {
+    /// Quiesce backend I/O of all attached virtio-blk devices (drain their
+    /// dedicated I/O threads) so guest memory is static for a snapshot. Called
+    /// with the vCPUs paused. vhost-user drives are skipped (their backend state
+    /// lives in another process and is refused by the snapshot path anyway).
+    pub(crate) fn quiesce_io(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(), virtio::Error> {
+        for info in self.info_list.iter() {
+            if info.config.device_type != BlockDeviceType::RawBlock {
+                continue;
+            }
+            if let Some(device) = info.device.as_ref() {
+                persist::quiesce_device_io(device, timeout)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-enable backend I/O after [`BlockDeviceMgr::quiesce_io`]. Best-effort
+    /// and idempotent; also rolls back a partially quiesced set of devices.
+    pub(crate) fn resume_io(&self) {
+        for info in self.info_list.iter() {
+            if info.config.device_type != BlockDeviceType::RawBlock {
+                continue;
+            }
+            if let Some(device) = info.device.as_ref() {
+                persist::resume_device_io(device);
+            }
+        }
     }
 }
 

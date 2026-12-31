@@ -173,6 +173,24 @@ impl PciRootDevice {
     pub fn get_device_resources(&self) -> DeviceResources {
         self.resources.clone()
     }
+
+    /// Capture the CONFIG_ADDRESS latch (x86 port 0xcf8).
+    ///
+    /// A guest paused between writing CONFIG_ADDRESS and accessing CONFIG_DATA
+    /// has a configuration transaction in flight. The latch is device state, not
+    /// guest memory, so a snapshot must carry it: without it the restored
+    /// CONFIG_DATA access reads all ones or its write is silently discarded.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub fn config_address(&self) -> u32 {
+        self.state.read().unwrap().io_addr
+    }
+
+    /// Restore the CONFIG_ADDRESS latch captured by [`Self::config_address`].
+    /// Must run before the vCPUs resume.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub fn set_config_address(&self, io_addr: u32) {
+        self.state.write().unwrap().io_addr = io_addr;
+    }
 }
 
 impl DeviceIo for PciRootDevice {
@@ -434,5 +452,37 @@ mod tests {
     fn test_new_resource() {
         let resources = DeviceResources::new();
         let _root = PciRootDevice::create(255, resources).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn test_config_address_latch_roundtrip() {
+        let mut resources = DeviceResources::new();
+        resources.append(Resource::PioAddressRange {
+            base: 0xCF8,
+            size: 8,
+        });
+        let root = PciRootDevice::create(255, resources).unwrap();
+        assert_eq!(root.config_address(), 0);
+
+        // Guest writes CONFIG_ADDRESS with the enable bit set, then is paused
+        // before touching CONFIG_DATA.
+        let addr = 0x8000_1004u32;
+        let mut buf = [0u8; 4];
+        NativeEndian::write_u32(&mut buf, addr);
+        root.pio_write(PioAddress(0xCF8), PioAddress(0), &buf);
+        assert_eq!(root.config_address(), addr);
+
+        // A freshly created root starts with a cleared latch; restoring it makes
+        // the in-flight transaction continue against the same address.
+        let mut resources2 = DeviceResources::new();
+        resources2.append(Resource::PioAddressRange {
+            base: 0xCF8,
+            size: 8,
+        });
+        let restored = PciRootDevice::create(255, resources2).unwrap();
+        assert_eq!(restored.config_address(), 0);
+        restored.set_config_address(root.config_address());
+        assert_eq!(restored.config_address(), addr);
     }
 }

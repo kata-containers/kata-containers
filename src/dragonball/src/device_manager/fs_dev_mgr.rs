@@ -657,6 +657,40 @@ impl<'a> dbs_snapshot::Persist<'a> for FsDeviceMgr {
     }
 }
 
+impl FsDeviceMgr {
+    /// Quiesce off-event-loop backend I/O of all in-VMM virtio-fs devices. The
+    /// default inline handler is already frozen by the snapshot action occupying
+    /// the event loop; a configured thread pool is drained by
+    /// [`virtio::fs::VirtioFs`]'s `quiesce_io`, bounded by `timeout`.
+    /// vhost-user-fs is skipped.
+    pub(crate) fn quiesce_io(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(), VirtioError> {
+        for info in self.info_list.iter() {
+            if info.config.mode.as_str() != VIRTIO_FS_MODE {
+                continue;
+            }
+            if let Some(device) = info.device.as_ref() {
+                persist::quiesce_device_io(device, timeout)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-enable backend I/O after [`FsDeviceMgr::quiesce_io`]. Best-effort.
+    pub(crate) fn resume_io(&self) {
+        for info in self.info_list.iter() {
+            if info.config.mode.as_str() != VIRTIO_FS_MODE {
+                continue;
+            }
+            if let Some(device) = info.device.as_ref() {
+                persist::resume_device_io(device);
+            }
+        }
+    }
+}
+
 /// Snapshot state of one fs device, tagged by the backend mode.
 ///
 /// Wired as an enum from the start so support for a further mode is an added

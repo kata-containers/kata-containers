@@ -1582,6 +1582,7 @@ dependencies = [
  "log",
  "nix 0.31.3",
  "serde",
+ "serde_json",
  "test-utils",
  "thiserror 2.0.18",
  "vfio-bindings",

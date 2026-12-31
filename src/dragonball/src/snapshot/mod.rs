@@ -64,6 +64,11 @@ pub struct DeviceManagerState {
     #[cfg(any(feature = "virtio-fs", feature = "vhost-user-fs"))]
     #[serde(default)]
     pub fs: Option<FsDeviceMgrState>,
+    /// x86 PCI CONFIG_ADDRESS latch (port 0xcf8) of the root device. Carries a
+    /// configuration transaction the guest had in flight when it was paused.
+    #[cfg(all(target_arch = "x86_64", feature = "host-device"))]
+    #[serde(default)]
+    pub pci_config_address: Option<u32>,
     // TODO: balloon, virtio-mem, vhost-net and vhost-user-net are not yet
     // snapshotted. kata-dragonball does not instantiate them, so template
     // save/restore currently covers block, virtio-net, vsock and virtio-fs
@@ -87,6 +92,12 @@ pub enum SnapshotError {
     /// Snapshot contents are incomplete or inconsistent with the target VM.
     #[error("invalid VM snapshot: {0}")]
     InvalidSnapshot(String),
+
+    /// Off-event-loop device backends could not be quiesced before the save, so
+    /// guest memory could not be made static. The save is refused; the VM keeps
+    /// running (backends and vCPUs are resumed).
+    #[error("failed to quiesce device backends: {0}")]
+    BackendQuiesce(String),
 
     /// vCPU manager failure while saving/restoring vCPU state.
     #[error("vcpu manager error: {0}")]

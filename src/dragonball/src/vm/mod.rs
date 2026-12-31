@@ -1163,12 +1163,26 @@ impl Vm {
             state => return Err(SnapshotError::InvalidState(format!("{state:?}"))),
         };
 
-        let save_result = self.save_microvm_paused(
-            state_path,
-            mem_path,
-            msr_list.as_slice(),
-            reset_vsock_transport,
-        );
+        // Quiesce off-event-loop backends (virtio-blk I/O threads and their
+        // kernel io_uring/AIO writers, a virtio-fs thread pool) so guest memory
+        // is static during the dump. Pausing the vCPUs and occupying the VMM
+        // event loop does not freeze those writers. On quiesce failure the save
+        // is refused rather than racing them; the VM keeps running.
+        let save_result = match self
+            .device_manager
+            .quiesce_virtio_io(std::time::Duration::from_secs(10))
+        {
+            Ok(()) => self.save_microvm_paused(
+                state_path,
+                mem_path,
+                msr_list.as_slice(),
+                reset_vsock_transport,
+            ),
+            Err(e) => Err(SnapshotError::BackendQuiesce(format!("{e}"))),
+        };
+        // Unconditional: covers success, save failure and partial quiesce.
+        // Backends resume before the vCPUs so no request is left stalled.
+        self.device_manager.resume_virtio_io();
         let resume_result = if resume_after_save {
             self.resume_all_vcpus_with_downtime()
         } else {
@@ -1293,6 +1307,20 @@ impl Vm {
                     .save_state(())?,
             );
         }
+        // The PCI root's CONFIG_ADDRESS latch is device state, not guest memory:
+        // capture it so a configuration transaction the guest had in flight
+        // survives the snapshot.
+        #[cfg(all(target_arch = "x86_64", feature = "host-device"))]
+        {
+            device_states.pci_config_address = Some(
+                self.device_manager
+                    .pci_system_manager
+                    .lock()
+                    .unwrap()
+                    .pci_root
+                    .config_address(),
+            );
+        }
         // TODO: balloon, virtio-mem, vhost-net and vhost-user-net are not yet
         // snapshotted; kata-dragonball does not instantiate them.
 
@@ -1405,6 +1433,18 @@ impl Vm {
                 .lock()
                 .unwrap()
                 .restore_state(fs_state, ())?;
+        }
+        // Replay the PCI root's CONFIG_ADDRESS latch before the vCPUs resume, so
+        // a CONFIG_DATA access the guest had pending completes against the same
+        // address instead of reading all ones or being discarded.
+        #[cfg(all(target_arch = "x86_64", feature = "host-device"))]
+        if let Some(io_addr) = state.device_states.pci_config_address {
+            self.device_manager
+                .pci_system_manager
+                .lock()
+                .unwrap()
+                .pci_root
+                .set_config_address(io_addr);
         }
         // TODO: balloon, virtio-mem, vhost-net and vhost-user-net are not yet
         // snapshotted; kata-dragonball does not instantiate them.

@@ -393,6 +393,28 @@ pub trait VirtioDevice<AS: GuestAddressSpace, Q: QueueT, R: GuestMemoryRegion>: 
     /// Removes this devices.
     fn remove(&mut self) {}
 
+    /// Quiesce backend I/O that runs off the VMM event loop: stop submitting
+    /// new requests and wait until all in-flight requests have completed, so
+    /// guest memory is static when this returns `Ok`. Called from the VMM
+    /// thread with the vCPUs paused (or pausing), before a snapshot harvests
+    /// dirty pages and dumps memory.
+    ///
+    /// The default is a no-op, which is correct for backends that run on the
+    /// shared `EpollManager`: the snapshot action occupies that event-loop
+    /// thread, so those backends cannot run during the save. Backends with
+    /// dedicated I/O threads (e.g. virtio-blk) override this to drain.
+    ///
+    /// Must be idempotent and must not deadlock against any transport lock the
+    /// caller may hold. `timeout` bounds the wait for in-flight completions.
+    fn quiesce_io(&self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
+
+    /// Re-enable backend I/O after [`VirtioDevice::quiesce_io`]. Best-effort,
+    /// idempotent and infallible; also used to roll back a partially quiesced
+    /// device. The default is a no-op.
+    fn resume_io(&self) {}
+
     /// every new device object has its resource requirements
     fn get_resource_requirements(
         &self,

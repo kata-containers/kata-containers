@@ -255,6 +255,24 @@ impl<T: InterruptManager> DeviceInterruptManager<T> {
         self.intr_groups[self.current_idx].clone()
     }
 
+    /// Get the group allocated for `mode`, whether or not the manager is activated.
+    ///
+    /// [`Self::get_group`] deliberately returns `None` once the manager is reset,
+    /// because a driver must not trigger interrupts through a disabled mode. A
+    /// device that already handed the group to a backend cannot be told that,
+    /// though: the backend keeps its `Arc` and may still leave a pending event
+    /// in the group's irqfd after the mode was disabled. Snapshotting such a
+    /// device needs to read those pending events, so it asks for the allocated
+    /// group by mode instead.
+    ///
+    /// Returns `None` if no group was allocated for `mode`.
+    pub fn get_group_by_mode(
+        &self,
+        mode: DeviceInterruptMode,
+    ) -> Option<Arc<Box<dyn InterruptSourceGroup>>> {
+        self.intr_groups.get(self.mode2idx[mode as usize]).cloned()
+    }
+
     /// Reconfigure a specific interrupt in current working mode at configuration or runtime stage.
     ///
     /// It's mainly used to reconfigure Generic MSI/PCI MSI/PCI MSIx interrupts. Actually legacy
@@ -743,6 +761,46 @@ pub(crate) mod tests {
             .set_working_mode(DeviceInterruptMode::LegacyIrq)
             .unwrap();
         assert!(interrupt_manager.update(0x10).is_err());
+    }
+
+    #[test]
+    fn test_get_group_by_mode() {
+        skip_if_kvm_unaccessable!();
+        let mut mgr = create_interrupt_manager();
+
+        // Available before the mode is ever enabled: a snapshot needs to read
+        // pending events out of the group even when the manager is disabled.
+        assert!(mgr.get_group().is_none());
+        let group = mgr
+            .get_group_by_mode(DeviceInterruptMode::PciMsixIrq)
+            .unwrap();
+        assert_eq!(group.len(), 0x30);
+
+        mgr.set_working_mode(DeviceInterruptMode::PciMsixIrq)
+            .unwrap();
+        mgr.enable().unwrap();
+        assert!(mgr.get_group().is_some());
+
+        // Still available after a reset, which is exactly when a backend may
+        // have left a completion pending in the group it kept a reference to.
+        mgr.reset().unwrap();
+        assert!(mgr.get_group().is_none());
+        assert!(mgr
+            .get_group_by_mode(DeviceInterruptMode::PciMsixIrq)
+            .is_some());
+
+        // A mode with no allocated resources has no group.
+        let mut resources = DeviceResources::new();
+        resources.append(Resource::LegacyIrq(0));
+        let vmfd = Arc::new(create_vm_fd());
+        #[cfg(target_arch = "x86_64")]
+        vmfd.create_irq_chip().unwrap();
+        let intr_mgr = Arc::new(KvmIrqManager::new(vmfd));
+        intr_mgr.initialize().unwrap();
+        let legacy_only = DeviceInterruptManager::new(intr_mgr, &resources).unwrap();
+        assert!(legacy_only
+            .get_group_by_mode(DeviceInterruptMode::PciMsixIrq)
+            .is_none());
     }
 
     #[test]

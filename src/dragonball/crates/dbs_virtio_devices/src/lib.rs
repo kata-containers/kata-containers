@@ -20,6 +20,8 @@ pub use self::notifier::*;
 
 pub mod persist;
 
+pub use dbs_utils::{BackendDirtyLog, DirtyRange};
+
 pub mod epoll_helper;
 
 #[cfg(feature = "virtio-mmio")]
@@ -222,6 +224,9 @@ pub enum Error {
     /// Internal unspecific error
     #[error("internal unspecific error.")]
     InternalError,
+    /// Backend I/O did not drain within the quiesce timeout.
+    #[error("backend I/O quiesce timed out.")]
+    QuiesceTimeout,
     /// Device resource doesn't match what requested
     #[error("invalid resource.")]
     InvalidResource,
