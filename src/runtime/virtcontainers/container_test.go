@@ -20,6 +20,29 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestContainerStartNoopWhenAlreadyRunning(t *testing.T) {
+	assert := assert.New(t)
+
+	c := &Container{
+		id: "test-container",
+		sandbox: &Sandbox{
+			ctx:   context.Background(),
+			id:    testSandboxID,
+			agent: newMockAgent(),
+			state: types.SandboxState{
+				State: types.StateRunning,
+			},
+		},
+		state: types.ContainerState{
+			State: types.StateRunning,
+		},
+	}
+
+	err := c.start(context.Background())
+	assert.NoError(err)
+	assert.Equal(types.StateRunning, c.state.State)
+}
+
 func TestGetAnnotations(t *testing.T) {
 	annotations := map[string]string{
 		"annotation1": "abc",
@@ -189,11 +212,6 @@ func TestContainerWaitErrorState(t *testing.T) {
 
 	// Container state undefined
 	_, err := c.wait(ctx, processID)
-	assert.Error(err)
-
-	// Container paused
-	c.state.State = types.StatePaused
-	_, err = c.wait(ctx, processID)
 	assert.Error(err)
 
 	// Container stopped

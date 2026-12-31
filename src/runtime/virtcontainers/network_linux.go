@@ -178,7 +178,7 @@ func (n *LinuxNetwork) addSingleEndpoint(ctx context.Context, s *Sandbox, netInf
 			endpoint, err = createVhostUserEndpoint(netInfo, socketPath)
 		} else if netInfo.Iface.Type == "macvlan" {
 			networkLogger().Infof("macvlan interface found")
-			endpoint, err = createMacvlanNetworkEndpoint(idx, netInfo.Iface.Name, n.interworkingModel)
+			endpoint, err = createMacvlanNetworkEndpoint(idx, netInfo.Iface.Name, n.netNSPath, n.interworkingModel)
 		} else if netInfo.Iface.Type == "macvtap" {
 			networkLogger().Infof("macvtap interface found")
 			endpoint, err = createMacvtapNetworkEndpoint(netInfo)
@@ -195,17 +195,17 @@ func (n *LinuxNetwork) addSingleEndpoint(ctx context.Context, s *Sandbox, netInf
 					return nil, fmt.Errorf("tun networking device not yet supported")
 				case 2:
 					networkLogger().Info("tuntap tap interface found")
-					endpoint, err = createTuntapNetworkEndpoint(idx, netInfo.Iface.Name, netInfo.Iface.HardwareAddr, n.interworkingModel)
+					endpoint, err = createTuntapNetworkEndpoint(idx, netInfo.Iface.Name, n.netNSPath, netInfo.Iface.HardwareAddr, n.interworkingModel)
 				default:
 					return nil, fmt.Errorf("tuntap network %v mode unsupported", netInfo.Link.(*netlink.Tuntap).Mode)
 				}
 			}
 		} else if netInfo.Iface.Type == "veth" {
 			networkLogger().Info("veth interface found")
-			endpoint, err = createVethNetworkEndpoint(idx, netInfo.Iface.Name, n.interworkingModel)
+			endpoint, err = createVethNetworkEndpoint(idx, netInfo.Iface.Name, n.netNSPath, n.interworkingModel)
 		} else if netInfo.Iface.Type == "ipvlan" {
 			networkLogger().Info("ipvlan interface found")
-			endpoint, err = createIPVlanNetworkEndpoint(idx, netInfo.Iface.Name)
+			endpoint, err = createIPVlanNetworkEndpoint(idx, netInfo.Iface.Name, n.netNSPath)
 		} else if netInfo.Iface.Type == "device" {
 			// "device" is the generic netlink type for interfaces whose
 			// drivers do not register a more specific kind. This includes
@@ -215,7 +215,7 @@ func (n *LinuxNetwork) addSingleEndpoint(ctx context.Context, s *Sandbox, netInf
 			// way as veth endpoints, following the configured interworking
 			// model (TC-filter by default).
 			networkLogger().Info("device interface found")
-			endpoint, err = createVethNetworkEndpoint(idx, netInfo.Iface.Name, n.interworkingModel)
+			endpoint, err = createVethNetworkEndpoint(idx, netInfo.Iface.Name, n.netNSPath, n.interworkingModel)
 		} else {
 			return nil, fmt.Errorf("Unsupported network interface: %s", netInfo.Iface.Type)
 		}

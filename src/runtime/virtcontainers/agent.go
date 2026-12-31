@@ -56,6 +56,14 @@ type agent interface {
 	// check will check the agent liveness
 	check(ctx context.Context) error
 
+	// checkFast is like check but bounds the first liveness probe to a short
+	// timeout before falling back to reconnect-and-retry. Use it where a stale
+	// transport is expected (e.g. right after a VM snapshot restore resets
+	// every vsock connection): waiting the full check timeout on the dead
+	// connection costs tens of seconds, whereas a fast probe fails over to a
+	// fresh client almost immediately.
+	checkFast(ctx context.Context) error
+
 	// tell whether the agent is long  live connected or not
 	longLiveConn() bool
 

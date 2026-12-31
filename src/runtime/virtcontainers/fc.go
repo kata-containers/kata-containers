@@ -12,11 +12,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +26,7 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	hv "github.com/kata-containers/kata-containers/src/runtime/pkg/hypervisors"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils/katatrace"
+	"github.com/kata-containers/kata-containers/src/runtime/pkg/sparsediff"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/fs"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/firecracker/client"
 	models "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/firecracker/client/models"
@@ -41,6 +42,7 @@ import (
 	selinux "github.com/opencontainers/selinux/go-selinux"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // fcTracingTags defines tags for the trace span
@@ -88,6 +90,7 @@ const (
 
 // Specify the minimum version of firecracker supported
 var fcMinSupportedVersion = semver.MustParse("0.21.1")
+var fcMinMemoryHotplugVersion = semver.MustParse("1.17.0")
 
 var fcKernelParams = []Param{
 	// The boot source is the first partition of the first block device added
@@ -157,11 +160,17 @@ type firecracker struct {
 	gid              string
 	fcConfigPath     string
 
-	info   FirecrackerInfo
-	config HypervisorConfig
-	state  firecrackerState
+	info          FirecrackerInfo
+	config        HypervisorConfig
+	state         firecrackerState
+	memoryHotplug fcMemoryHotplug
 
 	jailed bool //Set to true if jailer is enabled
+
+	// Serialize Load attempts; uncertain outcomes require target-owner cleanup,
+	// not another Load into a potentially running VM. Never used for source Save.
+	restoreMu             sync.Mutex
+	restoreOutcomeUnknown bool
 }
 
 type firecrackerDevice struct {
@@ -257,21 +266,10 @@ func (fc *firecracker) newFireClient(ctx context.Context) *client.FirecrackerAPI
 	defer span.End()
 	httpClient := client.NewHTTPClient(strfmt.NewFormats())
 
-	socketTransport := &http.Transport{
-		DialContext: func(ctx context.Context, network, path string) (net.Conn, error) {
-			addr, err := net.ResolveUnixAddr("unix", fc.socketPath)
-			if err != nil {
-				return nil, err
-			}
-
-			return net.DialUnix("unix", nil, addr)
-		},
-	}
-
 	transport := httptransport.New(client.DefaultHost, client.DefaultBasePath, client.DefaultSchemes)
 	transport.SetLogger(fc.Logger())
 	transport.SetDebug(fc.Logger().Logger.Level == logrus.DebugLevel)
-	transport.Transport = socketTransport
+	transport.Transport = fc.socketTransport()
 	httpClient.SetTransport(transport)
 
 	return httpClient
@@ -323,6 +321,9 @@ func (fc *firecracker) checkVersion(version string) error {
 		return fmt.Errorf("Malformed firecracker version: %v", err)
 	}
 
+	if fc.config.VirtioMem && v.LT(fcMinMemoryHotplugVersion) {
+		return fmt.Errorf("Firecracker sandbox %q memory-hotplug version check: have %s, require %s or later", fc.id, v, fcMinMemoryHotplugVersion)
+	}
 	if v.LT(fcMinSupportedVersion) {
 		return fmt.Errorf("version %v is not supported. Minimum supported version of firecracker is %v", v.String(), fcMinSupportedVersion.String())
 	}
@@ -425,32 +426,297 @@ func (fc *firecracker) fcInit(ctx context.Context, timeout int) error {
 		return err
 	}
 
-	// When jailer is in use, cmd.Process.Pid is the jailer's PID, but jailer
-	// fork+execs firecracker as a separate child. The real fc PID lives in
-	// firecracker.pid inside the jail root; if we don't pick it up, fcEnd
-	// signals the (dead) jailer PID, gets ESRCH, returns nil, and the actual
-	// firecracker microVM is orphaned to init.
-	//
-	// Retry reading the PID file for up to 5 seconds; the jailer writes it
-	// after fork+exec so there can be a small delay. Falling back to the
-	// jailer PID would reintroduce the shutdown leak, so treat failure as
-	// fatal.
-	if fc.config.JailerPath != "" {
-		pid, err := fc.readJailedFirecrackerPID()
-		if err != nil {
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
-				pid, err = fc.readJailedFirecrackerPID()
-				if err == nil {
-					break
-				}
+	return fc.updateJailedFirecrackerPID()
+}
+
+// updateJailedFirecrackerPID replaces the short-lived jailer PID with the
+// Firecracker PID written in the fresh jail root. Falling back to the jailer
+// PID would leave the microVM orphaned during cleanup.
+func (fc *firecracker) updateJailedFirecrackerPID() error {
+	if fc.config.JailerPath == "" {
+		return nil
+	}
+
+	pid, err := fc.readJailedFirecrackerPID()
+	if err != nil {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			pid, err = fc.readJailedFirecrackerPID()
+			if err == nil {
+				break
 			}
 		}
-		if err != nil {
-			return fmt.Errorf("unable to determine firecracker PID from jailer root: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("unable to determine firecracker PID from jailer root: %w", err)
+	}
+
+	fc.info.PID = pid
+	return nil
+}
+
+// StartVMForRestore creates a fresh Firecracker process that is API-ready but
+// has not booted a guest, stages snapshot inputs into its jail when necessary,
+// and leaves it ready for RestoreVM. It must not reuse StartVM: that method
+// starts Firecracker with --config-file, which boots the guest.
+func (fc *firecracker) StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) (err error) {
+	span, _ := katatrace.Trace(ctx, fc.Logger(), "StartVMForRestore", fcTracingTags, map[string]string{"sandbox_id": fc.id})
+	defer span.End()
+
+	fc.state.RLock()
+	state := fc.state.state
+	fc.state.RUnlock()
+	if state != notReady {
+		return fmt.Errorf("firecracker restore target is not fresh: %s", state)
+	}
+	if memoryPath == "" || devicesStatePath == "" {
+		return fmt.Errorf("missing Firecracker restore snapshot paths")
+	}
+
+	fc.config.MemoryPath = memoryPath
+	fc.config.DevicesStatePath = devicesStatePath
+
+	if err := fc.prepareRestoreTarget(ctx); err != nil {
+		return err
+	}
+
+	defer func() {
+		if err == nil {
+			return
 		}
-		fc.info.PID = pid
+		if fc.info.PID != 0 {
+			_ = fc.fcEnd(ctx, false)
+		}
+		fc.cleanupJail(ctx)
+	}()
+
+	if err := fc.stageRestoreRootfs(ctx); err != nil {
+		return err
+	}
+	if err := fc.stageRestoreDriveLayout(ctx); err != nil {
+		return err
+	}
+
+	if err := fc.launchRestoreTarget(ctx, timeout); err != nil {
+		return err
+	}
+	// LoadSnapshot restores the machine configuration, including the source
+	// CPU template. Configuring boot resources here makes Firecracker reject it.
+	if err := fc.stageRestoreSnapshot(); err != nil {
+		return err
+	}
+
+	fc.state.set(cfReady)
+	return nil
+}
+
+func (fc *firecracker) prepareRestoreTarget(ctx context.Context) error {
+	if err := os.MkdirAll(filepath.Join(fc.jailerRoot, "run"), DirMode); err != nil {
+		return err
+	}
+
+	if fc.config.JailerPath == "" {
+		return nil
+	}
+
+	fc.jailed = true
+	return fc.fcRemountJailerRootWithExec()
+}
+
+// stageRestoreRootfs recreates the jailed rootfs binding referenced by the
+// snapshot state. Restore bypasses normal configuration because it must load
+// into an unbooted VMM, so it has to stage this backing file explicitly.
+func (fc *firecracker) stageRestoreRootfs(ctx context.Context) error {
+	rootfsPath, _, err := fc.config.ImageOrInitrdAssetPath()
+	if err != nil {
+		return fmt.Errorf("resolve Firecracker restore rootfs: %w", err)
+	}
+
+	if _, err := fc.fcJailResource(rootfsPath, fcRootfs); err != nil {
+		return fmt.Errorf("stage Firecracker restore rootfs: %w", err)
+	}
+
+	return nil
+}
+
+// stageRestoreDriveLayout recreates the placeholder drive files that
+// Firecracker records by jailed path in the snapshot state. The normal start
+// path creates this pool before booting; restore bypasses that path because it
+// must load into an unbooted VMM.
+func (fc *firecracker) stageRestoreDriveLayout(ctx context.Context) error {
+	if err := fc.createDiskPool(ctx); err != nil {
+		return err
+	}
+	return fc.stageRestoreRootfsDiffs()
+}
+
+// stageRestoreRootfsDiffs replaces jailed drive placeholders with the exported
+// writable rootfs images. The snapshot state references every pool slot by
+// jailed path; the exported image must land on exactly the slot it was
+// captured from, so a diff without a valid pool slot is an error rather than
+// a silently restored empty drive.
+func (fc *firecracker) stageRestoreRootfsDiffs() error {
+	for _, diff := range fc.config.RestoreRootfsDiffs {
+		driveID := diff.BlockDriveID
+		if driveID == "" {
+			// Slot is the drive-N name; BlockDriveID is the authoritative
+			// binding recorded at checkpoint time.
+			driveID = diff.Slot
+		}
+		if !validFcDriveID(driveID) {
+			return fmt.Errorf("invalid rootfs diff drive slot %q", diff.BlockDriveID)
+		}
+		// The jailed path is the placeholder created by createDiskPool; the
+		// host-side file lives under the jailer root with the same name.
+		// The exported image is a sparse regular file: apparent size is the
+		// full multi-GB drive, allocated extents are tens of MB. Prefer an O(1)
+		// clone onto the jail drive's sibling path on the filesystem's top-level
+		// mount (the jail is often a bind mount, across which FICLONE fails with
+		// EXDEV); fall back to copying only the data extents (SEEK_DATA) rather
+		// than walking every block, which dominates restore staging time.
+		dst := filepath.Join(fc.jailerRoot, driveID)
+		copied, cloned, err := sparsediff.StageOrCopy(diff.ImagePath, dst)
+		if err != nil {
+			return fmt.Errorf("stage rootfs diff %s to %s: %w", diff.ImagePath, dst, err)
+		}
+		fc.Logger().WithFields(logrus.Fields{
+			"drive":        driveID,
+			"rootfs_diff":  diff.ImagePath,
+			"copied_bytes": copied,
+			"cloned":       cloned,
+		}).Info("staged Firecracker restore rootfs diff")
+	}
+	return nil
+}
+
+// validFcDriveID reports whether id names one of the FirecrackerDiskPoolSize drive
+// placeholders (drive_0 .. drive_<N-1>).
+func validFcDriveID(id string) bool {
+	if !strings.HasPrefix(id, "drive_") {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(id, "drive_"))
+	return err == nil && n >= 0 && n < FirecrackerDiskPoolSize
+}
+
+func (fc *firecracker) launchRestoreTarget(ctx context.Context, timeout int) error {
+	var cmd *exec.Cmd
+	var args []string
+
+	if fc.jailed {
+		args = []string{
+			"--id", fc.id,
+			"--exec-file", fc.config.HypervisorPath,
+			"--uid", fc.uid,
+			"--gid", fc.gid,
+			"--chroot-base-dir", fc.chrootBaseDir,
+			"--daemonize",
+		}
+		if fc.netNSPath != "" {
+			args = append(args, "--netns", fc.netNSPath)
+		}
+		args = append(args, "--", "--api-sock", filepath.Join("/run", fcSocket))
+		cmd = exec.Command(fc.config.JailerPath, args...)
+	} else {
+		args = []string{"--api-sock", fc.socketPath}
+		cmd = exec.Command(fc.config.HypervisorPath, args...)
+	}
+
+	if fc.config.Debug {
+		cmd.Stderr = fc.console
+		cmd.Stdout = fc.console
+	}
+
+	if !fc.config.DisableSeLinux {
+		if err := selinux.SetExecLabel(fc.config.SELinuxProcessLabel); err != nil {
+			return err
+		}
+		defer selinux.SetExecLabel("")
+	}
+
+	fc.Logger().WithField("hypervisor args", args).Debug()
+	fc.Logger().Info("Starting Firecracker restore target")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	fc.info.PID = cmd.Process.Pid
+	fc.firecrackerd = cmd
+	fc.connection = fc.newFireClient(ctx)
+	if err := fc.waitVMMReady(ctx, timeout); err != nil {
+		return err
+	}
+
+	return fc.updateJailedFirecrackerPID()
+}
+
+func (fc *firecracker) waitVMMReady(ctx context.Context, timeout int) error {
+	if timeout < 0 {
+		return fmt.Errorf("Invalid timeout %ds", timeout)
+	}
+
+	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := fc.client(ctx).Operations.DescribeInstance(nil)
+		if err == nil && resp.Payload != nil && resp.Payload.State != nil && *resp.Payload.State == "Not started" {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return fmt.Errorf("failed to connect to unbooted Firecracker restore target (timeout %ds)", timeout)
+}
+
+func (fc *firecracker) stageRestoreSnapshot() error {
+	if !fc.jailed {
+		return fc.verifyRestoreSnapshotFiles(fc.config.MemoryPath, fc.config.DevicesStatePath)
+	}
+
+	memoryTarget, _, stateTarget, _, err := fc.fcSnapshotPaths()
+	if err != nil {
+		return err
+	}
+	if err := fc.copyRestoreSnapshotFile(fc.config.MemoryPath, memoryTarget); err != nil {
+		return err
+	}
+	return fc.copyRestoreSnapshotFile(fc.config.DevicesStatePath, stateTarget)
+}
+
+func (fc *firecracker) verifyRestoreSnapshotFiles(paths ...string) error {
+	for _, snapshotPath := range paths {
+		if _, err := os.Stat(snapshotPath); err != nil {
+			return fmt.Errorf("restore snapshot file %s unavailable: %w", snapshotPath, err)
+		}
+	}
+	return nil
+}
+
+func (fc *firecracker) copyRestoreSnapshotFile(source, destination string) error {
+	if err := fc.verifyRestoreSnapshotFiles(source); err != nil {
+		return err
+	}
+	if filepath.Clean(source) == filepath.Clean(destination) {
+		return nil
+	}
+
+	input, err := os.Open(source)
+	if err != nil {
+		return fmt.Errorf("open restore snapshot file %s: %w", source, err)
+	}
+	defer input.Close()
+
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0640)
+	if err != nil {
+		return fmt.Errorf("create jailed restore snapshot file %s: %w", destination, err)
+	}
+	defer output.Close()
+
+	if _, err := io.Copy(output, input); err != nil {
+		return fmt.Errorf("stage restore snapshot file %s: %w", source, err)
+	}
+	if err := output.Sync(); err != nil {
+		return fmt.Errorf("sync jailed restore snapshot file %s: %w", destination, err)
 	}
 	return nil
 }
@@ -615,20 +881,39 @@ func (fc *firecracker) fcSetVMRootfs(ctx context.Context, path string) error {
 	return nil
 }
 
-func (fc *firecracker) fcSetVMBaseConfig(ctx context.Context, mem int64, vcpus int64, smtEnabled bool) {
+func (fc *firecracker) fcSetVMBaseConfig(ctx context.Context, mem int64, vcpus int64, smtEnabled bool, cpuTemplate string) error {
 	span, _ := katatrace.Trace(ctx, fc.Logger(), "fcSetVMBaseConfig", fcTracingTags, map[string]string{"sandbox_id": fc.id})
 	defer span.End()
 	fc.Logger().WithFields(logrus.Fields{"mem": mem,
-		"vcpus":      vcpus,
-		"smtEnabled": smtEnabled}).Debug("fcSetVMBaseConfig")
+		"vcpus":       vcpus,
+		"smtEnabled":  smtEnabled,
+		"cpuTemplate": cpuTemplate}).Debug("fcSetVMBaseConfig")
 
 	cfg := &models.MachineConfiguration{
 		Smt:        &smtEnabled,
 		MemSizeMib: &mem,
 		VcpuCount:  &vcpus,
 	}
+	if cpuTemplate != "" {
+		template := models.CPUTemplate(cpuTemplate)
+		if err := template.Validate(strfmt.Default); err != nil {
+			return fmt.Errorf("invalid Firecracker CPU template %q: %w", cpuTemplate, err)
+		}
+		cfg.CPUTemplate = &template
+	}
 
+	if fc.config.VirtioMem {
+		if mem <= 0 || uint64(mem) > uint64(^uint32(0)) {
+			return fmt.Errorf("Firecracker sandbox %q memory-hotplug configuration: invalid boot memory %d MiB", fc.id, mem)
+		}
+		region, err := fc.memoryHotplugRegion(uint32(mem))
+		if err != nil {
+			return err
+		}
+		fc.fcConfig.MemoryHotplug = &models.MemoryHotplugConfig{TotalSizeMiB: region}
+	}
 	fc.fcConfig.MachineConfig = cfg
+	return nil
 }
 
 func (fc *firecracker) fcSetLogger(ctx context.Context) error {
@@ -718,10 +1003,15 @@ func (fc *firecracker) fcListenToFifo(fifoName string, consumer fifoConsumer) (s
 	return jailedFifoPath, nil
 }
 
-func (fc *firecracker) fcInitConfiguration(ctx context.Context) error {
+func (fc *firecracker) fcInitConfiguration(ctx context.Context) (err error) {
+	if err := fc.fcSetVMBaseConfig(ctx, int64(fc.config.MemorySize),
+		int64(fc.config.NumVCPUs()), false, fc.config.CPUTemplate); err != nil {
+		return err
+	}
+
 	// Firecracker API socket(firecracker.socket) is automatically created
 	// under /run dir.
-	err := os.MkdirAll(filepath.Join(fc.jailerRoot, "run"), DirMode)
+	err = os.MkdirAll(filepath.Join(fc.jailerRoot, "run"), DirMode)
 	if err != nil {
 		return err
 	}
@@ -739,9 +1029,6 @@ func (fc *firecracker) fcInitConfiguration(ctx context.Context) error {
 			return err
 		}
 	}
-
-	fc.fcSetVMBaseConfig(ctx, int64(fc.config.MemorySize),
-		int64(fc.config.NumVCPUs()), false)
 
 	kernelPath, err := fc.config.KernelAssetPath()
 	if err != nil {
@@ -850,7 +1137,16 @@ func (fc *firecracker) StartVM(ctx context.Context, timeout int) error {
 
 	err = fc.fcInit(ctx, fcTimeout)
 	if err != nil {
+		if fc.config.VirtioMem {
+			return fmt.Errorf("Firecracker sandbox %q (version %q) startup for memory-hotplug: %w", fc.id, fc.info.Version, err)
+		}
 		return err
+	}
+	if fc.config.VirtioMem {
+		err = fc.checkMemoryHotplug(ctx)
+		if err != nil {
+			return fmt.Errorf("Firecracker sandbox %q (version %s) startup memory-hotplug capability check: require Firecracker %s or later with usable /hotplug/memory: %w", fc.id, fc.info.Version, fcMinMemoryHotplugVersion, err)
+		}
 	}
 
 	// make sure 'others' don't have access to this socket
@@ -949,15 +1245,268 @@ func (fc *firecracker) StopVM(ctx context.Context, waitOnly bool) (err error) {
 	return fc.fcEnd(ctx, waitOnly)
 }
 
+// fcPatchVMState transitions the microVM between the Paused and Resumed states
+// through the Firecracker PATCH /vm API.
+func (fc *firecracker) fcPatchVMState(ctx context.Context, state string) error {
+	span, _ := katatrace.Trace(ctx, fc.Logger(), "fcPatchVMState", fcTracingTags, map[string]string{"sandbox_id": fc.id, "state": state})
+	defer span.End()
+
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(fcTimeout)*time.Second)
+	defer cancel()
+
+	params := ops.NewPatchVMParamsWithContext(ctx).
+		WithBody(&models.VM{State: &state})
+
+	phase := "vm-resume" // VMM resume is NOT agent workload thaw.
+	if state == models.VMStatePaused {
+		phase = "pause"
+	}
+	fc.Logger().WithField("phase", phase).Info("Snapshot VM transition started")
+	if _, err := fc.client(ctx).Operations.PatchVM(params); err != nil {
+		fc.Logger().WithFields(logrus.Fields{"phase": phase, "state": state, "outcome": "FAILED"}).Error("Failed to patch VM state")
+		return err
+	}
+
+	fc.Logger().WithFields(logrus.Fields{"phase": phase, "state": state, "outcome": "CONFIRMED"}).Info("VM state patched")
+	return nil
+}
+
+// PauseVM pauses the microVM by asking Firecracker to transition to the Paused
+// state. Must be called before SaveVM: Firecracker only creates snapshots of a
+// paused microVM.
 func (fc *firecracker) PauseVM(ctx context.Context) error {
+	span, _ := katatrace.Trace(ctx, fc.Logger(), "PauseVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
+	defer span.End()
+
+	return fc.fcPatchVMState(ctx, models.VMStatePaused)
+}
+
+// fcSnapshotPaths resolves the host-side and jailed paths used as snapshot
+// destinations. The caller-supplied MemoryPath / DevicesStatePath follow the
+// same template conventions as the QEMU and CLH backends.
+func (fc *firecracker) fcSnapshotPaths() (memHost, memJailed, stateHost, stateJailed string, err error) {
+	if fc.config.MemoryPath == "" || fc.config.DevicesStatePath == "" {
+		return "", "", "", "", fmt.Errorf(
+			"Missing MemoryPath/DevicesStatePath for firecracker snapshot (sandbox %s)", fc.id)
+	}
+
+	memHost = fc.config.MemoryPath
+	stateHost = fc.config.DevicesStatePath
+
+	if !fc.jailed {
+		return memHost, memHost, stateHost, stateHost, nil
+	}
+
+	// With the jailer in use the snapshot files must live inside the jail
+	// root, and the API must be given paths relative to that chroot. The
+	// host keeps accessing them through fc.jailerRoot.
+	memJailed = filepath.Join("/", filepath.Base(memHost))
+	stateJailed = filepath.Join("/", filepath.Base(stateHost))
+	memHost = filepath.Join(fc.jailerRoot, filepath.Base(memHost))
+	stateHost = filepath.Join(fc.jailerRoot, filepath.Base(stateHost))
+
+	return memHost, memJailed, stateHost, stateJailed, nil
+}
+
+// fcPrepareSnapshotFile creates (or reuses) the destination file for a
+// Firecracker snapshot and preallocates it: the memory file must be sized to
+// the full guest memory for mmio-backed snapshot writes to succeed.
+func (fc *firecracker) fcPrepareSnapshotFile(hostPath string, sizeBytes int64) error {
+	f, err := os.OpenFile(hostPath, os.O_CREATE|os.O_WRONLY, 0640)
+	if err != nil {
+		return fmt.Errorf("create snapshot file %s: %w", hostPath, err)
+	}
+	defer f.Close()
+
+	if sizeBytes > 0 {
+		st, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stat snapshot file %s: %w", hostPath, err)
+		}
+		if st.Size() < sizeBytes {
+			if err := unix.Fallocate(int(f.Fd()), 0, 0, sizeBytes); err != nil {
+				return fmt.Errorf("fallocate snapshot file %s (%d bytes): %w", hostPath, sizeBytes, err)
+			}
+		}
+	}
 	return nil
 }
 
+// SaveVM saves the microVM memory and device state to the files configured
+// through MemoryPath and DevicesStatePath. The VM must already be paused
+// (PauseVM) when this is called, as Firecracker refuses to snapshot a running
+// microVM.
 func (fc *firecracker) SaveVM() error {
+	span, _ := katatrace.Trace(context.Background(), fc.Logger(), "SaveVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
+	defer span.End()
+
+	memHost, memJailed, stateHost, stateJailed, err := fc.fcSnapshotPaths()
+	if err != nil {
+		return err
+	}
+
+	// Firecracker requires the destination files to exist before the
+	// snapshot is taken; the memory file additionally has to be sized to
+	// the guest memory.
+	memoryBytes := int64(fc.config.MemorySize) * 1024 * 1024
+	if err := fc.fcPrepareSnapshotFile(memHost, memoryBytes); err != nil {
+		return err
+	}
+	if err := fc.fcPrepareSnapshotFile(stateHost, 0); err != nil {
+		return err
+	}
+
+	params := ops.NewCreateSnapshotParams().WithBody(&models.SnapshotCreateParams{
+		MemFilePath:  &memJailed,
+		SnapshotPath: &stateJailed,
+		SnapshotType: models.SnapshotCreateParamsSnapshotTypeFull,
+	})
+
+	fc.Logger().WithField("phase", "save").Info("Snapshot operation started")
+	if _, err := fc.client(context.Background()).Operations.CreateSnapshot(params); err != nil {
+		fc.Logger().WithFields(logrus.Fields{"phase": "save", "outcome": "FAILED"}).Error("Failed to create VM snapshot")
+		return err
+	}
+
+	// Expose the concrete host paths selected by the jailer. The configured
+	// paths are templates for VM setup, but the checkpoint writer must archive
+	// the files Firecracker actually created under the jail root.
+	fc.config.MemoryPath = memHost
+	fc.config.DevicesStatePath = stateHost
+
+	// API confirmation alone does not prove all external disks flushed or were
+	// captured in the paused window. That belongs to the future disk coordinator.
+	fc.Logger().WithFields(logrus.Fields{"phase": "save", "outcome": "API_CONFIRMED"}).Info("VM snapshot created")
 	return nil
 }
 
+// ResumeVM resumes a paused microVM by asking Firecracker to transition back to
+// the Resumed state.
 func (fc *firecracker) ResumeVM(ctx context.Context) error {
+	span, _ := katatrace.Trace(ctx, fc.Logger(), "ResumeVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
+	defer span.End()
+
+	return fc.fcPatchVMState(ctx, models.VMStateResumed)
+}
+
+func (fc *firecracker) restoreNetworkOverrides() ([]*models.NetworkOverride, []*os.File, error) {
+	var overrides []*models.NetworkOverride
+	var fds []*os.File
+	for _, device := range fc.pendingDevices {
+		if device.devType != NetDev {
+			continue
+		}
+		endpoint, ok := device.dev.(Endpoint)
+		if !ok || endpoint == nil {
+			return nil, nil, fmt.Errorf("invalid network device %T", device.dev)
+		}
+		value := reflect.ValueOf(endpoint)
+		if value.Kind() == reflect.Ptr && value.IsNil() {
+			return nil, nil, fmt.Errorf("nil network endpoint %T", device.dev)
+		}
+		pair := endpoint.NetworkPair()
+		if pair == nil {
+			return nil, nil, fmt.Errorf("endpoint %s has no network pair", endpoint.Type())
+		}
+		// Firecracker reopens the interface via /dev/net/tun, not /dev/tapN.
+		if pair.NetInterworkingModel == NetXConnectMacVtapModel {
+			return nil, nil, fmt.Errorf("endpoint %q: Firecracker snapshot restore does not support macvtap", endpoint.Name())
+		}
+		ifaceID := endpoint.Name()
+		tapName := pair.TAPIface.Name
+		overrides = append(overrides, &models.NetworkOverride{
+			IfaceID:     &ifaceID,
+			HostDevName: &tapName,
+		})
+		fds = append(fds, pair.VMFds...)
+	}
+	if err := models.ValidateNetworkOverrides(overrides, strfmt.Default); err != nil {
+		return nil, nil, err
+	}
+	return overrides, fds, nil
+}
+
+func closeRestoreNetworkFds(fds []*os.File) error {
+	var firstErr error
+	for _, fd := range fds {
+		if fd == nil {
+			continue
+		}
+		if err := fd.Close(); err != nil && !errors.Is(err, os.ErrClosed) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// RestoreVM loads a microVM snapshot (memory + device state previously written
+// by SaveVM) into a fresh, API-ready Firecracker process. Snapshot loading
+// replaces the complete machine state, so it must never be attempted after a
+// normal guest boot. Paths are resolved with the same jailed-path mapping as
+// SaveVM, so snapshot files staged into a target jail are visible to the API.
+func (fc *firecracker) RestoreVM(ctx context.Context, resume bool) error {
+	span, _ := katatrace.Trace(ctx, fc.Logger(), "RestoreVM", fcTracingTags, map[string]string{"sandbox_id": fc.id})
+	defer span.End()
+
+	fc.restoreMu.Lock()
+	defer fc.restoreMu.Unlock()
+	if fc.restoreOutcomeUnknown {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotOutcomeUnknown}
+	}
+	fc.state.RLock()
+	state := fc.state.state
+	fc.state.RUnlock()
+	if state != cfReady {
+		return fmt.Errorf("LOCAL_VALIDATION: firecracker restore target must be API-ready and unbooted, got %s", state)
+	}
+
+	memHost, memJailed, stateHost, stateJailed, err := fc.fcSnapshotPaths()
+	if err != nil {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotLocalValidation, cause: err}
+	}
+
+	// Both files must exist on the host side before asking Firecracker to
+	// read them through its jail.
+	for _, p := range []string{memHost, stateHost} {
+		if _, err := os.Stat(p); err != nil {
+			return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotLocalValidation, cause: err}
+		}
+	}
+
+	overrides, fds, err := fc.restoreNetworkOverrides()
+	if err != nil {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotLocalValidation, cause: err}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(fcTimeout)*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotNotSent, cause: err}
+	}
+	// Firecracker opens the persistent TAPs by name. Release Kata's
+	// creation FDs after validation so their single queues are available.
+	if err := closeRestoreNetworkFds(fds); err != nil {
+		return &SnapshotPhaseError{Phase: "load", Outcome: SnapshotLocalValidation, cause: fmt.Errorf("release target TAP FD: %w", err)}
+	}
+	loadClient := fc.snapshotLoadHTTPClient()
+	defer loadClient.CloseIdleConnections()
+	params := ops.NewLoadSnapshotParamsWithContext(ctx).WithHTTPClient(loadClient).WithBody(&models.SnapshotLoadParams{
+		MemFilePath:      memJailed,
+		SnapshotPath:     &stateJailed,
+		ResumeVM:         resume,
+		NetworkOverrides: overrides,
+	})
+
+	fc.Logger().WithField("phase", "load").Info("Snapshot operation started")
+	if _, err := snapshotAPIClient().Operations.LoadSnapshot(params); err != nil {
+		failure := classifySnapshotLoadError(err)
+		fc.restoreOutcomeUnknown = failure.Outcome == SnapshotOutcomeUnknown
+		fc.Logger().WithFields(logrus.Fields{"phase": failure.Phase, "outcome": failure.Outcome}).Error("Snapshot operation failed")
+		return failure
+	}
+
+	fc.state.set(vmReady)
+	fc.Logger().WithFields(logrus.Fields{"phase": "load", "outcome": "CONFIRMED", "resume": resume}).Info("VM snapshot loaded")
 	return nil
 }
 
@@ -1236,14 +1785,6 @@ func (fc *firecracker) HypervisorConfig() HypervisorConfig {
 	return fc.config
 }
 
-func (fc *firecracker) GetTotalMemoryMB(ctx context.Context) uint32 {
-	return fc.config.MemorySize
-}
-
-func (fc *firecracker) ResizeMemory(ctx context.Context, reqMemMB uint32, memoryBlockSizeMB uint32, probe bool) (uint32, MemoryDevice, error) {
-	return 0, MemoryDevice{}, nil
-}
-
 func (fc *firecracker) ResizeVCPUs(ctx context.Context, reqVCPUs uint32) (currentVCPUs uint32, newVCPUs uint32, err error) {
 	return 0, 0, nil
 }
@@ -1319,6 +1860,8 @@ func (fc *firecracker) Save() (s hv.HypervisorState) {
 
 func (fc *firecracker) Load(s hv.HypervisorState) {
 	fc.info.PID = s.Pid
+	fc.memoryHotplug.plugged.Store(0)
+	fc.memoryHotplug.reload.Store(s.Pid != 0)
 }
 
 func (fc *firecracker) Check() error {

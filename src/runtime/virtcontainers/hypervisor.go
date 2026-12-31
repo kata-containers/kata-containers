@@ -528,8 +528,15 @@ type HypervisorConfig struct {
 	// MachineAccelerators are machine specific accelerators
 	MachineAccelerators string
 
-	// CPUFeatures are cpu specific features
+	// CPUFeatures are cpu specific features used by QEMU.
 	CPUFeatures string
+
+	// CPUTemplate is the Firecracker CPU template.
+	CPUTemplate string
+
+	// RestoreRootfsDiffs are exported writable rootfs images staged into the
+	// jailed drive pool slots before a Firecracker snapshot load.
+	RestoreRootfsDiffs []RootfsDiff
 
 	// HypervisorPath is the hypervisor executable host path.
 	HypervisorPath string
@@ -568,6 +575,9 @@ type HypervisorConfig struct {
 
 	// Path for filesystem sharing
 	SharedPath string
+
+	// Firecracker directory exports over hybrid-vsock; an empty daemon disables sharing.
+	VsockFSDaemon string
 
 	// VirtioFSDaemon is the virtio-fs vhost-user daemon path
 	VirtioFSDaemon string
@@ -1359,6 +1369,10 @@ type Hypervisor interface {
 	PauseVM(ctx context.Context) error
 	SaveVM() error
 	ResumeVM(ctx context.Context) error
+	// RestoreVM loads a snapshot previously written by SaveVM into the
+	// current VM instance. Only meaningful for hypervisor/VM pairs whose
+	// lifecycle is externally driven into a snapshot-receiving state.
+	RestoreVM(ctx context.Context, resume bool) error
 	AddDevice(ctx context.Context, devInfo interface{}, devType DeviceType) error
 	HotplugAddDevice(ctx context.Context, devInfo interface{}, devType DeviceType) (interface{}, error)
 	HotplugRemoveDevice(ctx context.Context, devInfo interface{}, devType DeviceType) (interface{}, error)

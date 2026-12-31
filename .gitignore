@@ -23,3 +23,13 @@ site/
 opt/
 tools/packaging/kernel/configs/**/.config
 root_hash.txt
+/.kata-fc-analysis
+/.test-scripts
+/dist
+/tmp-pod-article
+/tools/fc_snapshot_pierce/__pycache__/
+/tools/fc_snapshot_pierce/out/
+/src/runtime/dist/
+/docs/src/tools/fc_snapshot_pierce/out/
+/docs/superpowers/
+/src/tools/fc_snapshot_pierce/out/

@@ -30,8 +30,11 @@ type HypervisorConfig struct {
 	// MachineAccelerators are machine specific accelerators
 	MachineAccelerators string
 
-	// CPUFeatures are cpu specific features
+	// CPUFeatures are cpu specific features used by QEMU.
 	CPUFeatures string
+
+	// CPUTemplate is the Firecracker CPU template.
+	CPUTemplate string
 
 	// HypervisorPath is the hypervisor executable host path.
 	HypervisorPath string
@@ -67,6 +70,8 @@ type HypervisorConfig struct {
 	//   - virtio-9p (default)
 	//   - virtio-fs
 	SharedFS string
+
+	VsockFSDaemon string
 
 	// VirtioFSDaemon is the virtio-fs vhost-user daemon path
 	VirtioFSDaemon string
@@ -130,6 +135,9 @@ type HypervisorConfig struct {
 
 	// DefaultMem specifies default memory size in MiB for the VM.
 	MemorySize uint32
+
+	// DefaultMaxMemorySize caps VM memory in MiB. Older state may omit it.
+	DefaultMaxMemorySize uint64 `json:",omitempty"`
 
 	// DefaultBridges specifies default number of bridges for the VM.
 	// Bridges can be used to hot plug devices
@@ -272,6 +280,9 @@ type SandboxConfig struct {
 
 	// SandboxBindMounts - list of paths to mount into guest
 	SandboxBindMounts []string
+
+	// KubeletRootDir preserves system-volume exclusion after shim reconstruction.
+	KubeletRootDir string
 
 	// Experimental enables experimental features
 	Experimental []string

@@ -7,6 +7,7 @@ package containerdshim
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	sysexec "os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -22,6 +24,7 @@ import (
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v2"
 	containerdtypes "github.com/containerd/containerd/api/types"
+	runcoptions "github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/containerd/api/types/task"
 	cdruntime "github.com/containerd/containerd/v2/core/runtime"
 	"github.com/containerd/containerd/v2/defaults"
@@ -38,6 +41,7 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils/katatrace"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/oci"
+	"github.com/kata-containers/kata-containers/src/runtime/pkg/sparsediff"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/utils"
 	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/compatoci"
@@ -49,6 +53,7 @@ import (
 	"golang.org/x/sys/unix"
 	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	criruntime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 // shimTracingTags defines tags for the trace span
@@ -79,7 +84,44 @@ const (
 	// only when the shim actually serves the v3 task service and the
 	// sandbox API.
 	shimVersion = 2
+
+	checkpointConfigDumpFile = "config.dump"
+	checkpointSpecDumpFile   = "spec.dump"
+	checkpointStatusDumpFile = "status.dump"
+	checkpointStatusFile     = "status"
+	checkpointStatsDumpFile  = "stats-dump"
 )
+
+type checkpointConfigDump struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	CheckpointedAt time.Time `json:"checkpointedTime"`
+	// BlockDrives records the workload rootfs block drives captured alongside
+	// the VM snapshot. Slot identifies the Firecracker drive slot so restore
+	// can rebind the exported image to the same jailed placeholder.
+	BlockDrives []checkpointBlockDrive `json:"block_drives,omitempty"`
+	Source      *vc.RestoreSource      `json:"source,omitempty"`
+}
+
+type checkpointBlockDrive struct {
+	ContainerID  string `json:"container_id"`
+	GuestID      string `json:"guest_id"`
+	BlockDriveID string `json:"block_drive_id"`
+	Slot         string `json:"slot"`
+	File         string `json:"file"` // rootfs-diff.<driveID> within the checkpoint dir
+	Format       string `json:"format"`
+	Size         int64  `json:"size"`
+}
+
+type checkpointContainerdStatus struct {
+	CreatedAt  int64  `json:"CreatedAt"`
+	StartedAt  int64  `json:"StartedAt"`
+	FinishedAt int64  `json:"FinishedAt"`
+	ExitCode   int32  `json:"ExitCode"`
+	Pid        uint32 `json:"Pid"`
+	Reason     string `json:"Reason"`
+	Message    string `json:"Message"`
+}
 
 func init() {
 	registry.Register(&plugin.Registration{
@@ -364,6 +406,7 @@ func New(ctx context.Context, id string, publisher cdshim.Publisher, shutdown fu
 
 	ns, found := namespaces.Namespace(ctx)
 	if !found {
+		shimLog.WithField("phase", "namespace").Error("kata shim initialization failed: namespace missing")
 		return nil, fmt.Errorf("shim namespace cannot be empty")
 	}
 
@@ -383,6 +426,11 @@ func New(ctx context.Context, id string, publisher cdshim.Publisher, shutdown fu
 	forwarder := s.newEventsForwarder(ctx, publisher)
 	go forwarder.forward()
 
+	shimLog.WithFields(logrus.Fields{
+		"phase":     "new",
+		"namespace": ns,
+		"sandbox":   id,
+	}).Info("kata shim initialization completed")
 	return s, nil
 }
 
@@ -596,6 +644,9 @@ func cleanupBundle(ctx context.Context, id string) (_ *taskAPI.DeleteResponse, e
 	if err != nil {
 		return nil, err
 	}
+	if isVMRestoreSpec(ociSpec) {
+		containerType = vc.SingleContainer
+	}
 
 	switch containerType {
 	case vc.PodSandbox, vc.SingleContainer:
@@ -623,7 +674,13 @@ func cleanupBundle(ctx context.Context, id string) (_ *taskAPI.DeleteResponse, e
 
 // Create a new sandbox or container with the underlying OCI runtime
 func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *taskAPI.CreateTaskResponse, err error) {
-	shimLog.WithField("container", r.ID).Debug("Create() start")
+	shimLog.WithFields(logrus.Fields{
+		"container":          r.ID,
+		"checkpoint_present": r.Checkpoint != "",
+		"checkpoint_path":    r.Checkpoint,
+		"bundle":             r.Bundle,
+		"phase":              "create-rpc",
+	}).Info("kata shim Create RPC received")
 	defer shimLog.WithField("container", r.ID).Debug("Create() end")
 	start := time.Now()
 	defer func() {
@@ -654,9 +711,20 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 
 	select {
 	case <-ctx.Done():
+		shimLog.WithFields(logrus.Fields{
+			"container":  r.ID,
+			"phase":      "create-rpc",
+			"checkpoint": r.Checkpoint,
+			"elapsed_ms": time.Since(start).Milliseconds(),
+		}).WithError(ctx.Err()).Error("kata shim Create RPC context done")
 		return nil, errors.Errorf("create container timeout: %v", r.ID)
 	case res := <-ch:
 		if res.err != nil {
+			shimLog.WithFields(logrus.Fields{
+				"container":  r.ID,
+				"phase":      "create-rpc",
+				"checkpoint": r.Checkpoint,
+			}).WithError(res.err).Error("kata shim Create RPC failed")
 			return nil, res.err
 		}
 		container := res.container
@@ -705,8 +773,12 @@ func (s *service) Start(ctx context.Context, r *taskAPI.StartRequest) (_ *taskAP
 		return nil, err
 	}
 
-	if err = s.checkSandboxLive(); err != nil {
-		return nil, err
+	// A restored VM is already running when the first Start handoff completes.
+	// Do not create a second IO copier and WaitProcess waiter if containerd
+	// repeats that handoff.
+	if r.ExecID == "" && c.restored && c.status == task.Status_RUNNING {
+		shimLog.WithField("container", c.id).Info("Ignoring duplicate Start for restored container")
+		return &taskAPI.StartResponse{Pid: s.hpid}, nil
 	}
 
 	// hold the send lock so that the start events are sent before any exit events in the error case
@@ -881,11 +953,7 @@ func (s *service) ResizePty(ctx context.Context, r *taskAPI.ResizePtyRequest) (_
 		return nil, err
 	}
 
-	if err = s.checkSandboxLive(); err != nil {
-		return nil, err
-	}
-
-	processID := c.id
+	processID := c.initProcessID()
 	if r.ExecID != "" {
 		execs, err := c.getExec(r.ExecID)
 		if err != nil {
@@ -1073,7 +1141,7 @@ func (s *service) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ *emptypb.
 	}
 
 	processStatus := c.status
-	processID := c.id
+	processID := c.initProcessID()
 	if r.ExecID != "" {
 		execs, err := c.getExec(r.ExecID)
 		if err != nil {
@@ -1193,11 +1261,21 @@ func (s *service) CloseIO(ctx context.Context, r *taskAPI.CloseIORequest) (_ *em
 	return empty, nil
 }
 
-// Checkpoint the container
+// Checkpoint saves a Firecracker VM-state artifact for a container with a
+// read-only rootfs. Writable rootfs checkpoint and restore are not supported.
 func (s *service) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskRequest) (_ *emptypb.Empty, err error) {
-	shimLog.WithField("container", r.ID).Debug("Checkpoint() start")
-	defer shimLog.WithField("container", r.ID).Debug("Checkpoint() end")
-	span, _ := katatrace.Trace(s.rootCtx, shimLog, "Checkpoint", shimTracingTags)
+	shimLog.WithFields(logrus.Fields{
+		"container": r.ID,
+		"phase":     "checkpoint",
+	}).Info("checkpoint request started")
+	defer func() {
+		shimLog.WithFields(logrus.Fields{
+			"container": r.ID,
+			"phase":     "checkpoint",
+			"outcome":   map[bool]string{true: "failed", false: "succeeded"}[err != nil],
+		}).Info("checkpoint request finished")
+	}()
+	span, spanCtx := katatrace.Trace(s.rootCtx, shimLog, "Checkpoint", shimTracingTags)
 	defer span.End()
 
 	start := time.Now()
@@ -1206,7 +1284,452 @@ func (s *service) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskReque
 		rpcDurationsHistogram.WithLabelValues("checkpoint").Observe(float64(time.Since(start).Nanoseconds() / int64(time.Millisecond)))
 	}()
 
-	return nil, errgrpc.ToGRPCf(errdefs.ErrNotImplemented, "service Checkpoint")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c, err := s.getContainer(r.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	checkpointPaths, err := checkpointPathsFromRequest(r)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.ensureCheckpointBackendSupported(); err != nil {
+		return nil, err
+	}
+	if err := s.ensureCheckpointRootfsSupported(c); err != nil {
+		return nil, err
+	}
+	var source *vc.RestoreSource
+	if c.cType == vc.PodContainer {
+		provider, ok := s.sandbox.(interface {
+			GetRestoreSource(string) (*vc.RestoreSource, error)
+		})
+		if !ok {
+			return nil, fmt.Errorf("sandbox cannot export source identity")
+		}
+		source, err = provider.GetRestoreSource(c.id)
+		if err != nil {
+			return nil, err
+		}
+		if err := source.Validate(); err != nil {
+			return nil, err
+		}
+	}
+
+	// The rootfs diff export runs inside the pause window below, so its
+	// destination must exist before the VM is paused.
+	if err := os.MkdirAll(checkpointPaths.ImagePath, 0o700); err != nil {
+		return nil, err
+	}
+
+	if err := s.sandbox.PauseVM(spanCtx); err != nil {
+		return nil, err
+	}
+
+	// Writable-rootfs drives must be exported inside the pause window: once
+	// the VM resumes, the guest rewrites the same thin device and the export
+	// would tear against the VM snapshot. Restore is impossible from a
+	// memory/state pair whose rootfs is newer than the snapshot.
+	var blockDrives []checkpointBlockDrive
+	exportRootfs := func() error {
+		var err error
+		blockDrives, err = s.writeCheckpointRootfsDiffs(checkpointPaths.ImagePath)
+		return err
+	}
+
+	if err := s.sandbox.SaveVM(); err != nil {
+		if exportErr := exportRootfs(); exportErr != nil {
+			shimLog.WithError(exportErr).Warn("rootfs diff export skipped after failed SaveVM")
+		}
+		if resumeErr := s.sandbox.ResumeVM(spanCtx); resumeErr != nil {
+			return nil, errors.Wrapf(err, "resume VM after checkpoint failure: %v", resumeErr)
+		}
+		return nil, err
+	}
+
+	if err := exportRootfs(); err != nil {
+		if resumeErr := s.sandbox.ResumeVM(spanCtx); resumeErr != nil {
+			return nil, errors.Wrapf(err, "resume VM after rootfs export failure: %v", resumeErr)
+		}
+		return nil, err
+	}
+
+	if err := s.sandbox.ResumeVM(spanCtx); err != nil {
+		return nil, err
+	}
+
+	if err := s.writeCheckpointArtifacts(spanCtx, c, checkpointPaths, blockDrives, source); err != nil {
+		return nil, err
+	}
+
+	s.sendL(&eventstypes.TaskCheckpointed{ContainerID: r.ID, Checkpoint: checkpointPaths.ImagePath})
+
+	return empty, nil
+}
+
+type checkpointPaths struct {
+	ImagePath string
+	WorkPath  string
+}
+
+func (s *service) ensureCheckpointBackendSupported() error {
+	var hypervisorType vc.HypervisorType
+	if s != nil && s.sandbox != nil {
+		hypervisorType = s.sandbox.Status().Hypervisor
+	}
+	// An absent status does not describe the sandbox's effective settings.
+	if hypervisorType == "" && s != nil && s.config != nil {
+		hypervisorType = s.config.HypervisorType
+	}
+	if hypervisorType != vc.FirecrackerHypervisor {
+		return fmt.Errorf("checkpoint is not supported for hypervisor %q", hypervisorType)
+	}
+	return nil
+}
+
+// ensureCheckpointRootfsSupported rejects checkpoints whose writable rootfs
+// cannot be exported. With block-backed rootfs (devmapper thin devices) the
+// drive image is exported alongside the VM snapshot and staged back into the
+// restore target's drive pool, so writable rootfs is supported there.
+func (s *service) ensureCheckpointRootfsSupported(c *container) error {
+	if c == nil || c.spec == nil || c.spec.Root == nil || c.spec.Root.Readonly {
+		return nil
+	}
+
+	drives := s.sandbox.GetContainerBlockDrives()
+	if len(drives) == 0 {
+		return fmt.Errorf("checkpoint with writable rootfs is not supported: no exportable block drive found for the workload rootfs")
+	}
+	return nil
+}
+
+func checkpointPathsFromRequest(r *taskAPI.CheckpointTaskRequest) (checkpointPaths, error) {
+	if r == nil {
+		return checkpointPaths{}, fmt.Errorf("missing checkpoint request")
+	}
+
+	imagePath := r.Path
+	workPath := r.Path
+
+	if r.Options != nil {
+		var opts runcoptions.CheckpointOptions
+		if err := typeurl.UnmarshalTo(r.Options, &opts); err != nil {
+			return checkpointPaths{}, err
+		}
+		if opts.ImagePath != "" {
+			imagePath = opts.ImagePath
+		}
+		if opts.WorkPath != "" {
+			workPath = opts.WorkPath
+		}
+	}
+
+	if imagePath == "" {
+		return checkpointPaths{}, fmt.Errorf("missing checkpoint image path")
+	}
+	if workPath == "" {
+		workPath = imagePath
+	}
+
+	return checkpointPaths{
+		ImagePath: imagePath,
+		WorkPath:  workPath,
+	}, nil
+}
+
+func (s *service) writeCheckpointArtifacts(ctx context.Context, c *container, paths checkpointPaths, blockDrives []checkpointBlockDrive, source *vc.RestoreSource) error {
+	for _, dir := range []string{paths.ImagePath, paths.WorkPath} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+
+	if err := s.writeCheckpointVMSnapshot(paths.ImagePath); err != nil {
+		return err
+	}
+
+	if err := writeCheckpointConfigDump(paths.ImagePath, c.id, blockDrives, source); err != nil {
+		return err
+	}
+	if err := writeCheckpointSpecDump(paths.ImagePath, c.spec); err != nil {
+		return err
+	}
+	if err := s.writeCheckpointStatusDump(paths.ImagePath, c.id); err != nil {
+		return err
+	}
+	if err := s.writeContainerdStatusFile(paths.ImagePath, c.id); err != nil {
+		return err
+	}
+	if err := s.writeCheckpointStatsDump(ctx, paths.WorkPath, c.id); err != nil {
+		// Stats are telemetry only. The VM snapshot and restore metadata are
+		// already durable, and the agent may be reconnecting after SaveVM.
+		shimLog.WithFields(logrus.Fields{
+			"container": c.id,
+			"path":      paths.WorkPath,
+		}).WithError(err).Warn("checkpoint stats dump unavailable; continuing")
+	}
+	return nil
+}
+
+// writeCheckpointRootfsDiffs exports every writable workload rootfs block
+// drive to a sparse raw image (rootfs-diff.<driveID>) inside the checkpoint
+// directory. We export all drives concurrently because the two writable drives
+// (workload + infra rootfs) are independent thin devices; serializing them
+// doubled the pause window, which directly delays the source VM resuming.
+//
+// dd conv=sparse keeps each export proportional to written data (10G thin
+// device with 23-31M used exports at ~30M). SEEK_DATA cannot be used here: the
+// source is a devmapper block device, where SEEK_DATA returns EINVAL, so a
+// sparse-copy would fall back to materializing the full device. The target
+// re-binds the image to the same Firecracker drive slot recorded in
+// config.dump.
+func (s *service) writeCheckpointRootfsDiffs(checkpointPath string) ([]checkpointBlockDrive, error) {
+	if s == nil || s.sandbox == nil {
+		return nil, fmt.Errorf("missing sandbox for rootfs diff export")
+	}
+	drives := s.sandbox.GetContainerBlockDrives()
+	if len(drives) == 0 {
+		return nil, nil
+	}
+
+	results := make([]rootfsDiffExport, len(drives))
+	var wg sync.WaitGroup
+	for i, d := range drives {
+		wg.Add(1)
+		go func(i int, d vc.ContainerBlockDrive) {
+			defer wg.Done()
+			results[i] = exportRootfsDiff(checkpointPath, d)
+		}(i, d)
+	}
+	wg.Wait()
+
+	exported := make([]checkpointBlockDrive, 0, len(drives))
+	for i, r := range results {
+		if r.err != nil {
+			return nil, fmt.Errorf("export rootfs drive %s (%s): %w", drives[i].BlockDriveID, drives[i].DriveFile, r.err)
+		}
+		exported = append(exported, r.drive)
+	}
+	return exported, nil
+}
+
+type rootfsDiffExport struct {
+	drive checkpointBlockDrive
+	err   error
+}
+
+func exportRootfsDiff(checkpointPath string, d vc.ContainerBlockDrive) (result rootfsDiffExport) {
+	stat, err := os.Stat(d.DriveFile)
+	if err != nil {
+		return rootfsDiffExport{err: fmt.Errorf("stat rootfs drive %s: %w", d.DriveFile, err)}
+	}
+	name := fmt.Sprintf("rootfs-diff.%s", d.BlockDriveID)
+	dst := filepath.Join(checkpointPath, name)
+	if result, ok := exportRootfsDiffWithThin(d, stat, dst, name); ok {
+		return result
+	}
+	started := time.Now()
+	// Keep the existing dd path as the compatibility fallback for non-thin
+	// sources and for any unavailable or failed dm-thin tooling.
+	cmd := sysexec.Command("dd", fmt.Sprintf("if=%s", d.DriveFile), fmt.Sprintf("of=%s", dst), "bs=4M", "conv=sparse,noerror")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		os.Remove(dst)
+		return rootfsDiffExport{err: fmt.Errorf("%w: %s", err, string(out))}
+	}
+	shimLog.WithFields(logrus.Fields{
+		"container":     d.ContainerID,
+		"block_drive":   d.BlockDriveID,
+		"drive_file":    d.DriveFile,
+		"export":        dst,
+		"export_method": "dd",
+		"device_bytes":  stat.Size(),
+		"elapsed_ms":    time.Since(started).Milliseconds(),
+	}).Info("checkpoint rootfs diff exported")
+	return rootfsDiffExport{drive: checkpointBlockDrive{
+		ContainerID:  d.ContainerID,
+		GuestID:      d.GuestID,
+		BlockDriveID: d.BlockDriveID,
+		Slot:         d.Slot,
+		File:         name,
+		Format:       "raw",
+		Size:         stat.Size(),
+	}}
+}
+
+func (s *service) writeCheckpointVMSnapshot(checkpointPath string) error {
+	if s == nil || s.sandbox == nil {
+		return fmt.Errorf("missing sandbox for checkpoint VM snapshot")
+	}
+
+	hypervisorConfig := s.sandbox.Status().HypervisorConfig
+	snapshotPaths := map[string]string{
+		"memory": hypervisorConfig.MemoryPath,
+		"state":  hypervisorConfig.DevicesStatePath,
+	}
+	for name, sourcePath := range snapshotPaths {
+		if strings.TrimSpace(sourcePath) == "" {
+			return fmt.Errorf("missing %s VM snapshot source path", name)
+		}
+		if err := copyCheckpointFile(sourcePath, filepath.Join(checkpointPath, name)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func copyCheckpointFile(sourcePath, destinationPath string) (retErr error) {
+	// Do not follow a replaced symlink or block while opening a special file.
+	source, err := os.OpenFile(sourcePath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open checkpoint source %s: %w", sourcePath, err)
+	}
+	defer source.Close()
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return fmt.Errorf("stat checkpoint source %s: %w", sourcePath, err)
+	}
+	if !sourceInfo.Mode().IsRegular() || sourceInfo.Size() == 0 {
+		return fmt.Errorf("checkpoint source %s must be a nonempty regular file", sourcePath)
+	}
+	if destinationInfo, err := os.Lstat(destinationPath); err == nil && os.SameFile(sourceInfo, destinationInfo) {
+		return nil
+	}
+
+	destination, err := os.CreateTemp(filepath.Dir(destinationPath), ".checkpoint-*")
+	if err != nil {
+		return fmt.Errorf("create checkpoint destination %s: %w", destinationPath, err)
+	}
+	destinationName := destination.Name()
+	if err := destination.Close(); err != nil {
+		_ = os.Remove(destinationName)
+		return fmt.Errorf("close checkpoint destination %s: %w", destinationPath, err)
+	}
+	defer func() {
+		if err := os.Remove(destinationName); err != nil && !os.IsNotExist(err) {
+			retErr = fmt.Errorf("checkpoint temporary cleanup failed: %w (copy result: %v)", err, retErr)
+		}
+	}()
+	// Checkpoint payloads include 10 GiB-logical sparse rootfs diffs. A plain
+	// io.Copy materializes every hole and writes the full logical size; use the
+	// clone/sparse-aware copy so this scales with allocated data extents.
+	if _, _, copyErr := sparsediff.StageOrCopy(sourcePath, destinationName); copyErr != nil {
+		return fmt.Errorf("copy checkpoint source %s to %s: %w", sourcePath, destinationPath, copyErr)
+	}
+	destinationInfo, err := os.Lstat(destinationName)
+	if err != nil {
+		return fmt.Errorf("stat checkpoint destination %s: %w", destinationPath, err)
+	}
+	if !destinationInfo.Mode().IsRegular() || destinationInfo.Size() != sourceInfo.Size() {
+		return fmt.Errorf("checkpoint source %s changed size during copy", sourcePath)
+	}
+	if err := os.Rename(destinationName, destinationPath); err != nil {
+		return fmt.Errorf("publish checkpoint destination %s: %w", destinationPath, err)
+	}
+	return nil
+}
+
+func writeCheckpointConfigDump(checkpointPath, containerID string, blockDrives []checkpointBlockDrive, source *vc.RestoreSource) error {
+	if source != nil {
+		containerID = source.Workload.GuestID
+	}
+	cfg := checkpointConfigDump{
+		ID:             containerID,
+		Name:           containerID,
+		CheckpointedAt: time.Now(),
+		BlockDrives:    blockDrives,
+		Source:         source,
+	}
+	return writeCheckpointJSONFile(checkpointPath, checkpointConfigDumpFile, &cfg)
+}
+
+func writeCheckpointSpecDump(checkpointPath string, spec *specs.Spec) error {
+	if spec == nil {
+		spec = &specs.Spec{}
+	}
+	return writeCheckpointJSONFile(checkpointPath, checkpointSpecDumpFile, spec)
+}
+
+func (s *service) writeCheckpointStatusDump(checkpointPath, containerID string) error {
+	status, err := s.sandbox.StatusContainer(containerID)
+	if err != nil {
+		return err
+	}
+
+	dump := &criruntime.ContainerStatus{
+		Id:        containerID,
+		Metadata:  &criruntime.ContainerMetadata{Name: containerID},
+		State:     checkpointContainerState(status.State.State),
+		StartedAt: status.StartTime.UnixNano(),
+		Annotations: func() map[string]string {
+			if status.Annotations == nil {
+				return map[string]string{}
+			}
+			return status.Annotations
+		}(),
+	}
+	return writeCheckpointJSONFile(checkpointPath, checkpointStatusDumpFile, dump)
+}
+
+func checkpointContainerState(state vctypes.StateString) criruntime.ContainerState {
+	switch state {
+	case vctypes.StateRunning:
+		return criruntime.ContainerState_CONTAINER_RUNNING
+	case vctypes.StateStopped:
+		return criruntime.ContainerState_CONTAINER_EXITED
+	case vctypes.StateReady:
+		return criruntime.ContainerState_CONTAINER_CREATED
+	default:
+		return criruntime.ContainerState_CONTAINER_UNKNOWN
+	}
+}
+
+func (s *service) writeContainerdStatusFile(checkpointPath, containerID string) error {
+	status, err := s.sandbox.StatusContainer(containerID)
+	if err != nil {
+		return err
+	}
+
+	containerdStatus := checkpointContainerdStatus{
+		Pid: s.hpid,
+	}
+	if !status.StartTime.IsZero() {
+		containerdStatus.StartedAt = status.StartTime.UnixNano()
+	}
+	if status.State.State == vctypes.StateStopped {
+		containerdStatus.FinishedAt = time.Now().UnixNano()
+	}
+
+	return writeCheckpointJSONFile(checkpointPath, checkpointStatusFile, &containerdStatus)
+}
+
+func (s *service) writeCheckpointStatsDump(ctx context.Context, checkpointPath, containerID string) error {
+	containerStats, err := s.sandbox.StatsContainer(ctx, containerID)
+	if err != nil {
+		return err
+	}
+
+	statsDump := map[string]uint64{}
+	if containerStats.CgroupStats != nil {
+		statsDump["memory_usage"] = containerStats.CgroupStats.MemoryStats.Usage.Usage
+		statsDump["memory_limit"] = containerStats.CgroupStats.MemoryStats.Usage.Limit
+		statsDump["cpu_total_usage"] = containerStats.CgroupStats.CPUStats.CPUUsage.TotalUsage
+	}
+
+	return writeCheckpointJSONFile(checkpointPath, checkpointStatsDumpFile, statsDump)
+}
+
+func writeCheckpointJSONFile(checkpointPath, fileName string, value interface{}) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	return os.WriteFile(filepath.Join(checkpointPath, fileName), data, 0o600)
 }
 
 // Connect returns shim information such as the shim's pid

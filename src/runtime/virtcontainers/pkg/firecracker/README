@@ -15,3 +15,12 @@ That code is entirely yours to license however you see fit.
 ```
 
 The generated code is also licensed under Apache Software License 2.0
+
+SnapshotLoadParams includes a selective Firecracker v1.12.1 network_overrides
+backport from src/vmm/src/vmm_config/snapshot.rs (no vsock_override).
+The local schema retains this field across generation. Kata's stricter
+one-to-one mapping policy lives in network_override_validation.go; after
+regeneration keep the ValidateNetworkOverrides call in SnapshotLoadParams.Validate
+and run TestW7SnapshotNetworkOverrides*. This policy does not validate CNI
+isolation or restore guest IP/MAC. The model changes were synchronized manually;
+this backport does not upgrade the whole generated client to v1.12.1.

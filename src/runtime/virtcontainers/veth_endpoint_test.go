@@ -36,7 +36,7 @@ func TestCreateVethNetworkEndpoint(t *testing.T) {
 		EndpointType: VethEndpointType,
 	}
 
-	result, err := createVethNetworkEndpoint(4, "", DefaultNetInterworkingModel)
+	result, err := createVethNetworkEndpoint(4, "", "", DefaultNetInterworkingModel)
 	assert.NoError(err)
 
 	// the resulting ID  will be random - so let's overwrite to test the rest of the flow
@@ -70,7 +70,7 @@ func TestCreateVethNetworkEndpointChooseIfaceName(t *testing.T) {
 		EndpointType: VethEndpointType,
 	}
 
-	result, err := createVethNetworkEndpoint(4, "eth1", DefaultNetInterworkingModel)
+	result, err := createVethNetworkEndpoint(4, "eth1", "", DefaultNetInterworkingModel)
 	assert.NoError(err)
 
 	// the resulting ID will be random - so let's overwrite to test the rest of the flow
@@ -98,7 +98,7 @@ func TestCreateVethNetworkEndpointInvalidArgs(t *testing.T) {
 	}
 
 	for _, d := range failingValues {
-		_, err := createVethNetworkEndpoint(d.idx, d.ifName, DefaultNetInterworkingModel)
+		_, err := createVethNetworkEndpoint(d.idx, d.ifName, "", DefaultNetInterworkingModel)
 		assert.Error(err)
 	}
 }

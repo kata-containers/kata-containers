@@ -210,7 +210,7 @@ func TestTcRedirectNetwork(t *testing.T) {
 	err = netlink.LinkAdd(veth)
 	assert.NoError(err)
 
-	endpoint, err := createVethNetworkEndpoint(1, vethName, NetXConnectTCFilterModel)
+	endpoint, err := createVethNetworkEndpoint(1, vethName, "", NetXConnectTCFilterModel)
 	assert.NoError(err)
 
 	link, err := netlink.LinkByName(vethName)
@@ -248,7 +248,7 @@ func TestRxRateLimiter(t *testing.T) {
 	err = netlink.LinkAdd(veth)
 	assert.NoError(err)
 
-	endpoint, err := createVethNetworkEndpoint(1, vethName, NetXConnectTCFilterModel)
+	endpoint, err := createVethNetworkEndpoint(1, vethName, "", NetXConnectTCFilterModel)
 	assert.NoError(err)
 
 	link, err := netlink.LinkByName(vethName)
@@ -297,7 +297,7 @@ func TestTxRateLimiter(t *testing.T) {
 	err = netlink.LinkAdd(veth)
 	assert.NoError(err)
 
-	endpoint, err := createVethNetworkEndpoint(1, vethName, NetXConnectTCFilterModel)
+	endpoint, err := createVethNetworkEndpoint(1, vethName, "", NetXConnectTCFilterModel)
 	assert.NoError(err)
 
 	link, err := netlink.LinkByName(vethName)

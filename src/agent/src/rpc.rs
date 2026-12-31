@@ -474,21 +474,43 @@ impl AgentService {
         let cid = req.container_id;
         kata_sys_util::validate::verify_id(&cid)?;
 
-        let mut sandbox = self.sandbox.lock().await;
-        sandbox.bind_watcher.remove_container(&cid).await;
-        // Creation can fail before registration but after recording guest resources.
-        // Repeated removal must also tolerate an already removed container.
-        if let Some(container) = sandbox.get_container(&cid) {
-            container.destroy().await?;
-        } else {
-            warn!(
-                sl(),
-                "container is not registered, cleaning up remaining resources";
-                "container_id" => &cid,
-            );
+        // Drop the host guest mapping for this container so we can reuse the
+        // PCI slots for the next containers
+
+        // For RemoveContainer, NOT_FOUND means the requested container is already
+        // absent. The runtime relies on this status to make removal retries
+        // idempotent without matching the human-readable error message.
+        if req.timeout == 0 {
+            let mut sandbox = self.sandbox.lock().await;
+            sandbox.bind_watcher.remove_container(&cid).await;
+            sandbox
+                .get_container(&cid)
+                .ok_or_else(|| ttrpc_error(ttrpc::Code::NOT_FOUND, "Invalid container id"))?
+                .destroy()
+                .await?;
+            remove_container_resources(&mut sandbox, &cid).await?;
+            return Ok(());
         }
-        remove_container_resources(&mut sandbox, &cid).await?;
-        Ok(())
+
+        // timeout != 0
+        let s = self.sandbox.clone();
+        let cid2 = cid.clone();
+        let handle = tokio::spawn(async move {
+            let mut sandbox = s.lock().await;
+            sandbox.bind_watcher.remove_container(&cid2).await;
+            sandbox
+                .get_container(&cid2)
+                .ok_or_else(|| ttrpc_error(ttrpc::Code::NOT_FOUND, "Invalid container id"))?
+                .destroy()
+                .await
+        });
+
+        let to = Duration::from_secs(req.timeout.into());
+        tokio::time::timeout(to, handle)
+            .await
+            .map_err(|_| anyhow!(nix::Error::ETIME))???;
+
+        remove_container_resources(&mut *self.sandbox.lock().await, &cid).await
     }
 
     #[instrument]
@@ -4432,6 +4454,40 @@ COMMIT
                 panic!("{}: unexpected do_copy_file result: {:?}", tc.name, res)
             }
             (tc.assertions)(&base).context(tc.name).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remove_missing_container_returns_not_found() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Sandbox::new(&logger).unwrap();
+        let agent_service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+
+        // Cover both removal paths and repeated requests for an absent container.
+        for timeout in [0, 1] {
+            for _ in 0..2 {
+                let req = protocols::agent::RemoveContainerRequest {
+                    container_id: "missing-container".to_string(),
+                    timeout,
+                    ..Default::default()
+                };
+                // Apply the same conversion as the remove_container RPC handler.
+                let result = agent_service
+                    .do_remove_container(req)
+                    .await
+                    .map_ttrpc_err(same);
+
+                match result.unwrap_err() {
+                    ttrpc::Error::RpcStatus(status) => {
+                        assert_eq!(status.code(), ttrpc::Code::NOT_FOUND);
+                    }
+                    other => panic!("expected NOT_FOUND for timeout={timeout}, got: {other:?}"),
+                }
+            }
         }
     }
 

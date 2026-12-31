@@ -7,6 +7,7 @@ package virtcontainers
 
 import (
 	"context"
+	"crypto/sha256"
 	b64 "encoding/base64"
 	"encoding/json"
 	"errors"
@@ -318,6 +319,12 @@ type kataAgent struct {
 	ctx      context.Context
 	vmSocket interface{}
 
+	// Stop background dials before taking the client lock: a reconnect
+	// holds that lock while it waits for the guest transport.
+	dialOnce   sync.Once
+	dialCtx    context.Context
+	cancelDial context.CancelFunc
+
 	client *kataclient.AgentClient
 
 	// lock protects the client pointer
@@ -332,6 +339,17 @@ type kataAgent struct {
 
 	keepConn bool
 	dead     atomic.Bool
+	stopped  atomic.Bool
+
+	// clientGen numbers the client builds: the initial connect is
+	// generation 0 and every successful reconnect bumps it. RPC callers
+	// remember the generation their failed request rode, so a reconnect
+	// rebuilds at most once per transport reset (concurrent failures on
+	// the same generation share one rebuild) while still healing after
+	// every reset - each firecracker snapshot resets the vsock transport
+	// anew.
+	clientGen   atomic.Uint64
+	reconnectMu sync.Mutex
 }
 
 func (k *kataAgent) Logger() *logrus.Entry {
@@ -572,6 +590,16 @@ func cmdToKataProcess(cmd types.Cmd) (process *grpc.Process, err error) {
 		NoNewPrivileges: cmd.NoNewPrivileges,
 	}
 
+	if cmd.Capabilities != nil {
+		process.Capabilities = &grpc.LinuxCapabilities{
+			Bounding:    cmd.Capabilities.Bounding,
+			Effective:   cmd.Capabilities.Effective,
+			Inheritable: cmd.Capabilities.Inheritable,
+			Permitted:   cmd.Capabilities.Permitted,
+			Ambient:     cmd.Capabilities.Ambient,
+		}
+	}
+
 	return process, nil
 }
 
@@ -598,12 +626,12 @@ func (k *kataAgent) exec(ctx context.Context, sandbox *Sandbox, c Container, cmd
 	}
 
 	req := &grpc.ExecProcessRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 		ExecId:      uuid.Generate().String(),
 		Process:     kataProcess,
 	}
 
-	if _, err := k.sendReq(ctx, req); err != nil {
+	if _, err := k.sendReqWithReconnect(ctx, req); err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
 			return nil, grpcStatus.Errorf(codes.DeadlineExceeded, "ExecProcessRequest timed out")
 		}
@@ -818,6 +846,191 @@ func (k *kataAgent) getDNS(sandbox *Sandbox) ([]string, error) {
 	return nil, nil
 }
 
+// PersonalizeRestoredSandbox rewrites hostname and /etc/machine-id inside a
+// guest restored from a VM snapshot. The snapshot bakes the source sandbox's
+// identity; two sandboxes restored concurrently from the same snapshot would
+// otherwise report the same hostname and machine-id.
+//
+// The commands exec inside the restored workload container (its guest ID
+// survived the snapshot) as UID 0. exec does not carry an OCI capabilities
+// list, so the process keeps the agent's full capability set -- sethostname(2)
+// and writing /etc/machine-id both succeed even when the container spec
+// bind-mounts /proc/sys and /etc read-only (sethostname(2) acts on the shared
+// UTS namespace, not the filesystem view).
+func (k *kataAgent) PersonalizeRestoredSandbox(ctx context.Context, sandbox *Sandbox) error {
+	guestID := strings.TrimSpace(sandbox.config.RestoreConfig.PendingWorkloadGuestID)
+	if guestID == "" {
+		return fmt.Errorf("cannot personalize restored guest: missing workload guest ID")
+	}
+
+	hostname := strings.TrimSpace(sandbox.config.Hostname)
+	if len(hostname) > maxHostnameLen {
+		hostname = hostname[:maxHostnameLen]
+	}
+	if hostname == "" {
+		// A pod with hostname unset still must not keep the source's.
+		hostname = sandbox.id
+	}
+	// hostname(1) rejects anything but the first whitespace-separated word.
+	hostname = strings.Fields(hostname)[0]
+
+	// machine-id is derived from the new sandbox ID: 32 hex chars (128-bit),
+	// the systemd /etc/machine-id format, distinct per restored instance.
+	machineIDSum := sha256.Sum256([]byte("kata-restore-machine-id:" + sandbox.id))
+	machineID := fmt.Sprintf("%032x", machineIDSum[:16])
+
+	// The stub container only carries the guest ID: every agent request in
+	// this window (exec, waitProcess) addresses containers by that ID.
+	target := Container{guestID: guestID}
+	// The agent clears inherited environment before resolving exec commands.
+	envs := []types.EnvVar{{Var: "PATH", Value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}}
+
+	// The identity rewrite is a fixed, sequential set of in-guest operations.
+	// Each exec+waitProcess pair is a full vsock round trip to the restored
+	// guest, and personalize executes on the restore critical path. Run the
+	// whole rewrite as one guest shell script so the cost is one round trip
+	// instead of one per step. Each fragment preserves its original fail/ignore
+	// semantics explicitly (no reliance on `&&`/`||` precedence):
+	//
+	//   - hostname: fatal on failure (sethostname(2) needs CAP_SYS_ADMIN; a
+	//     default CRI workload set has none, so request it explicitly).
+	//   - machine-id: best-effort. On a read-only rootfs the write cannot
+	//     succeed; that step must not fail the restore.
+	//   - network identity: fatal on failure. The snapshot carries the source's
+	//     kernel netdev state (IP/MAC), so every restored instance would
+	//     otherwise announce the source's identity (gate-5 evidence). The flush
+	//     also drops interface routes; reapplyRestoredRoutes restores them.
+	fragments := []string{
+		// Quoted: hostname is caller-influenced; keep it a single argv.
+		fmt.Sprintf("hostname %q || exit %d", hostname, 1),
+		// Self-masking: force success whether or not /etc is writable.
+		fmt.Sprintf("( rm -f /etc/machine-id && printf %%s '%s' > /etc/machine-id ) || true", machineID),
+	}
+	for _, net := range networkIdentityScripts(sandbox) {
+		fragments = append(fragments, fmt.Sprintf("( %s ) || exit %d", net, 1))
+	}
+	script := strings.Join(fragments, "\n")
+	cmd := types.Cmd{
+		User: "0:0",
+		Args: []string{"sh", "-c", script},
+		Envs: envs,
+		// Union of CAP_SYS_ADMIN (hostname) and CAP_NET_ADMIN/CAP_NET_RAW
+		// (ip link/addr changes).
+		Capabilities: &specs.LinuxCapabilities{
+			Bounding:    []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"},
+			Effective:   []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"},
+			Permitted:   []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"},
+			Inheritable: []string{},
+			Ambient:     []string{},
+		},
+	}
+	execStart := time.Now()
+	process, err := sandbox.agent.exec(ctx, sandbox, target, cmd)
+	if err != nil {
+		return fmt.Errorf("identity rewrite exec failed: %w", err)
+	}
+	status, err := sandbox.agent.waitProcess(ctx, &target, process.Token)
+	if err != nil {
+		return fmt.Errorf("identity rewrite wait failed: %w", err)
+	}
+	if status != 0 {
+		return fmt.Errorf("identity rewrite exited with status %d", status)
+	}
+	execDur := time.Since(execStart)
+
+	// The network identity rewrite flushed each link's addresses above, which also
+	// dropped the interface-attached routes from the snapshot (including the
+	// default route via the pod gateway). Re-apply the endpoint routes and ARP
+	// neighbors so the restored guest can answer traffic sourced from outside
+	// the on-link pod subnet, not just peers within it.
+	routesStart := time.Now()
+	if err := k.reapplyRestoredRoutes(ctx, sandbox); err != nil {
+		return fmt.Errorf("restored guest route restoration failed: %w", err)
+	}
+	routesDur := time.Since(routesStart)
+
+	k.Logger().WithFields(logrus.Fields{
+		"sandbox":   sandbox.id,
+		"hostname":  hostname,
+		"machineID": machineID,
+		"exec_ms":   execDur.Milliseconds(),
+		"routes_ms": routesDur.Milliseconds(),
+	}).Info("restored guest personalized")
+	return nil
+}
+
+// networkIdentityScripts builds one guest-side shell fragment per sandbox
+// endpoint that retargets the restored link to this instance's identity: MAC
+// from the endpoint's HardwareAddr (the tap MAC the hypervisor already
+// configured as the guest MAC), addresses from Properties().Addrs (the pod IPs
+// assigned by the network plugin). Endpoints carrying no usable identity are
+// skipped — rewriting them would only wipe whatever the guest already has.
+//
+// Fragments are returned as plain strings so the caller can join them with the
+// hostname/machine-id steps into a single exec (one vsock round trip) rather
+// than one exec per endpoint.
+func networkIdentityScripts(sandbox *Sandbox) []string {
+	if sandbox.network == nil {
+		return nil
+	}
+	var scripts []string
+	for _, endpoint := range sandbox.network.Endpoints() {
+		name := endpoint.Name()
+		mac := strings.ToLower(strings.TrimSpace(endpoint.HardwareAddr()))
+		var addrs []string
+		for _, a := range endpoint.Properties().Addrs {
+			if a.IPNet == nil || a.IPNet.IP == nil || a.IPNet.IP.IsLoopback() {
+				continue
+			}
+			addrs = append(addrs, a.IPNet.String())
+		}
+		if name == "" || mac == "" || len(addrs) == 0 {
+			sandbox.Logger().WithFields(logrus.Fields{
+				"endpoint": name,
+				"mac":      mac,
+				"addrs":    len(addrs),
+			}).Warn("restored guest network identity rewrite skipped: endpoint has no identity")
+			continue
+		}
+		script := fmt.Sprintf(
+			"ip link set dev %s down && "+
+				"ip link set dev %s address %s && "+
+				"ip addr flush dev %s && "+
+				"ip link set dev %s up",
+			name, name, mac, name, name)
+		for _, a := range addrs {
+			script += " && ip addr add " + a + " dev " + name
+		}
+		scripts = append(scripts, script)
+	}
+	return scripts
+}
+
+// reapplyRestoredRoutes re-installs the endpoint routes and ARP neighbors in a
+// restored guest. The network identity rewrite flushes each link's addresses, which
+// also drops the interface-scoped routes baked into the snapshot (including the
+// default route via the pod gateway). Without them the restored guest can only
+// reach destinations inside the on-link pod subnet and silently drops replies
+// to any source outside it. Reuse the same structures setupNetworks uses so the
+// restored guest converges to the identity the network plugin assigned.
+func (k *kataAgent) reapplyRestoredRoutes(ctx context.Context, sandbox *Sandbox) error {
+	if sandbox.network == nil {
+		return nil
+	}
+	endpoints := sandbox.network.Endpoints()
+	if len(endpoints) == 0 {
+		return nil
+	}
+	_, routes, neighs, err := generateVCNetworkStructures(ctx, endpoints)
+	if err != nil {
+		return err
+	}
+	if _, err = k.updateRoutes(ctx, routes); err != nil {
+		return err
+	}
+	return k.addARPNeighbors(ctx, neighs)
+}
+
 func (k *kataAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "StartVM", kataAgentTracingTags)
 	defer span.End()
@@ -978,12 +1191,43 @@ func setupStorages(ctx context.Context, sandbox *Sandbox) []*grpc.Storage {
 }
 
 func (k *kataAgent) stopSandbox(ctx context.Context, sandbox *Sandbox) error {
+	defer k.stopped.Store(true)
+
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "stopSandbox", kataAgentTracingTags)
 	defer span.End()
+	k.stopDialing()
 
-	req := &grpc.DestroySandboxRequest{}
+	// A reconnect that passed its last cancellation check may still be
+	// about to disconnect the old client. Let it finish before selecting
+	// the client for the final RPC. Its dial has already been canceled.
+	k.reconnectMu.Lock()
+	k.Lock()
+	client := k.client
+	k.Unlock()
+	k.reconnectMu.Unlock()
+	if client == nil {
+		// Short-lived connections and failed reconnects may leave no client.
+		// Give the final RPC a bounded dial of its own, without publishing
+		// that connection to background callers or delaying host cleanup
+		// by the normal agent dial timeout.
+		const destroyDialBudget = 500 * time.Millisecond
+		dialCtx, cancel := context.WithTimeout(ctx, destroyDialBudget)
+		var err error
+		client, err = kataclient.NewAgentClient(dialCtx, k.state.URL, k.dialTimout)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("dial agent for DestroySandbox: %w", err)
+		}
+		defer client.Close()
+	}
 
-	if _, err := k.sendReq(ctx, req); err != nil {
+	start := time.Now()
+	defer func() {
+		agentRPCDurationsHistogram.WithLabelValues(grpcDestroySandboxRequest).Observe(time.Since(start).Seconds())
+	}()
+	rpcCtx, cancel := k.getReqContext(ctx, grpcDestroySandboxRequest)
+	defer cancel()
+	if _, err := client.AgentServiceClient.DestroySandbox(rpcCtx, &grpc.DestroySandboxRequest{}); err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
 			return grpcStatus.Errorf(codes.DeadlineExceeded, "DestroySandboxRequest timed out")
 		}
@@ -1707,8 +1951,8 @@ func (k *kataAgent) createContainer(ctx context.Context, sandbox *Sandbox, c *Co
 	}
 
 	req := &grpc.CreateContainerRequest{
-		ContainerId:  c.id,
-		ExecId:       c.id,
+		ContainerId:  c.agentContainerID(),
+		ExecId:       c.agentContainerID(),
 		Storages:     ctrStorages,
 		Devices:      ctrDevices,
 		OCI:          grpcSpec,
@@ -2186,7 +2430,7 @@ func (k *kataAgent) startContainer(ctx context.Context, sandbox *Sandbox, c *Con
 	defer span.End()
 
 	req := &grpc.StartContainerRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 	}
 
 	_, err := k.sendReq(ctx, req)
@@ -2200,9 +2444,36 @@ func (k *kataAgent) stopContainer(ctx context.Context, sandbox *Sandbox, c Conta
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "stopContainer", kataAgentTracingTags)
 	defer span.End()
 
-	_, err := k.sendReq(ctx, &grpc.RemoveContainerRequest{ContainerId: c.id})
-	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
-		return grpcStatus.Errorf(codes.DeadlineExceeded, "RemoveContainerRequest timed out")
+	// Removing a container races the agent transport just like the RPCs that
+	// already go through sendReqWithReconnect: a VM snapshot resets the vsock
+	// connections, so a RemoveContainerRequest issued around that moment fails
+	// with "ttrpc: closed" even though the agent is alive and will accept the
+	// request on a fresh connection.
+	//
+	// This matters more than it looks. The caller chain is CRI
+	// handleContainerExit -> task.Delete -> shim Delete -> StopContainer. If
+	// that delete fails, containerd defers the TaskExit event through its
+	// event backoff, and for an init container the next pod container does not
+	// start until the retry succeeds. Under concurrent creates the transport
+	// is under enough pressure that this shows up as pods stuck in
+	// PodInitializing, which the ingress then reports as "sandbox not ready"
+	// (HTTP 503). Healing the connection here keeps that failure local.
+	//
+	// Retrying is safe: once the container is gone the agent answers
+	// NOT_FOUND, which means the removal already happened and is treated as
+	// success below.
+	_, err := k.sendReqWithReconnect(ctx, &grpc.RemoveContainerRequest{ContainerId: c.agentContainerID()})
+	if err != nil {
+		if err.Error() == context.DeadlineExceeded.Error() {
+			return grpcStatus.Errorf(codes.DeadlineExceeded, "RemoveContainerRequest timed out")
+		}
+		// The agent already destroyed the container (a retry after a healed
+		// connection, or a concurrent removal). The post-condition holds.
+		if isContainerGoneErr(err) {
+			k.Logger().WithError(err).WithField("container", c.agentContainerID()).
+				Debug("container already removed in agent")
+			return nil
+		}
 	}
 	return err
 }
@@ -2214,12 +2485,17 @@ func (k *kataAgent) signalProcess(ctx context.Context, c *Container, processID s
 		execID = ""
 	}
 	req := &grpc.SignalProcessRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 		ExecId:      execID,
 		Signal:      uint32(signal),
 	}
 
-	_, err := k.sendReq(ctx, req)
+	// Signals are idempotent (a repeated SIGKILL/SIGTERM has no extra effect),
+	// so healing a reset vsock connection and re-sending is safe. This is on
+	// the container teardown path too: c.stop() calls kill() before waiting for
+	// the process, and a reset there would otherwise propagate as a stop
+	// failure.
+	_, err := k.sendReqWithReconnect(ctx, req)
 	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
 		return grpcStatus.Errorf(codes.DeadlineExceeded, "SignalProcessRequest timed out")
 	}
@@ -2228,7 +2504,7 @@ func (k *kataAgent) signalProcess(ctx context.Context, c *Container, processID s
 
 func (k *kataAgent) winsizeProcess(ctx context.Context, c *Container, processID string, height, width uint32) error {
 	req := &grpc.TtyWinResizeRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 		ExecId:      processID,
 		Row:         height,
 		Column:      width,
@@ -2248,7 +2524,7 @@ func (k *kataAgent) updateContainer(ctx context.Context, sandbox *Sandbox, c Con
 	}
 
 	req := &grpc.UpdateContainerRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 		Resources:   grpcResources,
 	}
 
@@ -2261,7 +2537,7 @@ func (k *kataAgent) updateContainer(ctx context.Context, sandbox *Sandbox, c Con
 
 func (k *kataAgent) pauseContainer(ctx context.Context, sandbox *Sandbox, c Container) error {
 	req := &grpc.PauseContainerRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 	}
 
 	_, err := k.sendReq(ctx, req)
@@ -2273,10 +2549,18 @@ func (k *kataAgent) pauseContainer(ctx context.Context, sandbox *Sandbox, c Cont
 
 func (k *kataAgent) resumeContainer(ctx context.Context, sandbox *Sandbox, c Container) error {
 	req := &grpc.ResumeContainerRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 	}
 
+	// Unlike long-lived stream requests, Resume must not retry indefinitely
+	// while the shim holds its service lock. Heal at most one transport reset.
+	gen := k.clientGen.Load()
 	_, err := k.sendReq(ctx, req)
+	if isConnResetErr(err) {
+		if reconnectErr := k.reconnectAtGen(ctx, gen); reconnectErr == nil {
+			_, err = k.sendReq(ctx, req)
+		}
+	}
 	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
 		return grpcStatus.Errorf(codes.DeadlineExceeded, "ResumeContainerRequest timed out")
 	}
@@ -2326,10 +2610,10 @@ func (k *kataAgent) onlineCPUMem(ctx context.Context, cpus uint32, cpuOnly bool)
 
 func (k *kataAgent) statsContainer(ctx context.Context, sandbox *Sandbox, c Container) (*ContainerStats, error) {
 	req := &grpc.StatsContainerRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 	}
 
-	returnStats, err := k.sendReq(ctx, req)
+	returnStats, err := k.sendReqWithReconnect(ctx, req)
 
 	if err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
@@ -2359,21 +2643,45 @@ func (k *kataAgent) statsContainer(ctx context.Context, sandbox *Sandbox, c Cont
 	return containerStats, nil
 }
 
+func (k *kataAgent) dialingContext() context.Context {
+	k.dialOnce.Do(func() {
+		parent := k.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		k.dialCtx, k.cancelDial = context.WithCancel(parent)
+	})
+	return k.dialCtx
+}
+
+func (k *kataAgent) stopDialing() {
+	k.dialingContext()
+	k.cancelDial()
+}
+
 func (k *kataAgent) connect(ctx context.Context) error {
-	if k.dead.Load() {
-		return errors.New("Dead agent")
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
 	}
-	// lockless quick pass
-	if k.client != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dialCtx := k.dialingContext()
+	if err := dialCtx.Err(); err != nil {
+		return err
 	}
 
 	span, _ := katatrace.Trace(ctx, k.Logger(), "connect", kataAgentTracingTags)
 	defer span.End()
 
-	// This is for the first connection only, to prevent race
 	k.Lock()
 	defer k.Unlock()
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
+	}
+	if err := dialCtx.Err(); err != nil {
+		return err
+	}
 	if k.dead.Load() {
 		return errors.New("Dead agent")
 	}
@@ -2382,7 +2690,7 @@ func (k *kataAgent) connect(ctx context.Context) error {
 	}
 
 	k.Logger().WithField("url", k.state.URL).Info("New client")
-	client, err := kataclient.NewAgentClient(k.ctx, k.state.URL, k.dialTimout)
+	client, err := kataclient.NewAgentClient(dialCtx, k.state.URL, k.dialTimout)
 	if err != nil {
 		k.dead.Store(true)
 		return err
@@ -2391,6 +2699,66 @@ func (k *kataAgent) connect(ctx context.Context) error {
 	k.installReqFunc(client)
 	k.client = client
 
+	return nil
+}
+
+// reconnectAtGen rebuilds the agent client unless the transport generation
+// failedGen has already been superseded (someone else rebuilt for the same
+// reset). failedGen is the generation the caller's failed RPC rode: callers
+// failing on an older client share the one rebuild for that reset, while a
+// caller failing after a newer reset still gets its own rebuild.
+//
+// One subtlety: when a rebuild is warranted it closes the shared client, which
+// aborts every RPC still in flight on it (ttrpc: closed). Those callers then
+// enter sendReqWithReconnect's loop themselves and land on the freshly built
+// connection via the generation check - the abort is the signal that drives
+// them off the dead transport, not a verdict on their request.
+func (k *kataAgent) reconnectAtGen(ctx context.Context, failedGen uint64) error {
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
+	}
+
+	span, ctx := katatrace.Trace(ctx, k.Logger(), "reconnect", kataAgentTracingTags)
+	defer span.End()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dialCtx := k.dialingContext()
+	if err := dialCtx.Err(); err != nil {
+		return err
+	}
+
+	k.reconnectMu.Lock()
+	defer k.reconnectMu.Unlock()
+	if k.stopped.Load() {
+		return errors.New("Agent stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := dialCtx.Err(); err != nil {
+		return err
+	}
+
+	if k.clientGen.Load() > failedGen {
+		// Already rebuilt past the caller's reset: ride the fresh client.
+		return nil
+	}
+
+	if err := k.disconnect(ctx); err != nil {
+		k.Logger().WithError(err).Warn("disconnect before reconnect failed")
+	}
+
+	k.Lock()
+	k.dead.Store(false)
+	k.Unlock()
+
+	if err := k.connect(ctx); err != nil {
+		return err
+	}
+
+	k.clientGen.Add(1)
 	return nil
 }
 
@@ -2415,26 +2783,200 @@ func (k *kataAgent) disconnect(ctx context.Context) error {
 	return nil
 }
 
-// check grpc server is serving
+// dead-early-return note: sendReqWithReconnect no longer consults k.dead
+// before healing. markDead() (monitor's verdict) sets the flag and drops the
+// client, but the healing path clears it in reconnectAtGen - deliberately,
+// because "monitor timed out during pause" is precisely the false verdict
+// this recovery exists for.
+
+// check grpc server is serving. A timeout does not mean the agent is dead: a
+// Check issued while the VM is paused (or racing a snapshot that resets the
+// vsock transport) waits out its full timeout on a transport that can never
+// answer, even though the agent is healthy again the moment the VM resumes.
+// So on DeadlineExceeded the connection is rebuilt and the Check retried
+// once: a live agent answers on the fresh connection, a dead one fails the
+// retry too. Without this, a pause->save->resume burst gets the sandbox torn
+// down by the monitor through exactly this path.
 func (k *kataAgent) check(ctx context.Context) error {
-	_, err := k.sendReq(ctx, &grpc.CheckRequest{})
-	if err != nil {
-		if err.Error() == context.DeadlineExceeded.Error() {
-			return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out")
-		}
-		err = fmt.Errorf("Failed to Check if grpc server is working: %s", err)
+	gen := k.clientGen.Load()
+	_, err := k.sendReqWithReconnect(ctx, &grpc.CheckRequest{})
+	if err == nil {
+		return nil
 	}
-	return err
+
+	if err.Error() != context.DeadlineExceeded.Error() {
+		return fmt.Errorf("Failed to Check if grpc server is working: %s", err)
+	}
+
+	k.Logger().WithError(err).Info("agent check timed out, reconnecting and retrying once")
+	if reconnErr := k.reconnectAtGen(ctx, gen); reconnErr != nil {
+		k.Logger().WithError(reconnErr).Warn("reconnect after check timeout failed")
+		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out: %v", reconnErr)
+	}
+	if _, retryErr := k.sendReq(ctx, &grpc.CheckRequest{}); retryErr == nil {
+		return nil
+	} else {
+		k.Logger().WithError(retryErr).Warn("agent check retry failed")
+		return grpcStatus.Errorf(codes.DeadlineExceeded, "CheckRequest timed out: %v", retryErr)
+	}
+}
+
+var (
+	checkFastProbeTimeout   = 500 * time.Millisecond
+	checkFastTotalTimeout   = 25 * time.Second
+	checkFastConnectTimeout = 2 * time.Second
+	checkFastInitialBackoff = 50 * time.Millisecond
+	checkFastMaxBackoff     = 500 * time.Millisecond
+)
+
+func (k *kataAgent) checkFast(ctx context.Context) error {
+	totalCtx, cancel := context.WithTimeout(ctx, checkFastTotalTimeout)
+	defer cancel()
+	backoff := checkFastInitialBackoff
+	var lastErr error
+	attempts := 0
+	needReconnect := false
+
+	for totalCtx.Err() == nil {
+		attempts++
+		gen := k.clientGen.Load()
+		if !needReconnect {
+			connectCtx, connectCancel := context.WithTimeout(totalCtx, checkFastConnectTimeout)
+			err := k.connect(connectCtx)
+			connectCancel()
+			if err != nil {
+				lastErr = err
+				needReconnect = true
+			} else {
+				probeCtx, probeCancel := context.WithTimeout(totalCtx, checkFastProbeTimeout)
+				_, err := k.sendReq(probeCtx, &grpc.CheckRequest{})
+				probeCancel()
+				if err == nil {
+					return nil
+				}
+				if lastErr == nil || totalCtx.Err() == nil || !errors.Is(err, totalCtx.Err()) {
+					lastErr = err
+				}
+				if grpcStatus.Code(err) != codes.DeadlineExceeded &&
+					!errors.Is(err, context.DeadlineExceeded) &&
+					!isConnResetErr(err) &&
+					!errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "EOF") {
+					return fmt.Errorf("Failed to Check if grpc server is working: %w", err)
+				}
+			}
+		}
+
+		k.Logger().WithFields(logrus.Fields{
+			"attempt": attempts,
+			"backoff": backoff,
+		}).WithError(lastErr).Warn("agent fast check retryable failure")
+		timer := time.NewTimer(backoff)
+		select {
+		case <-totalCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if totalCtx.Err() != nil {
+			break
+		}
+		reconnCtx, reconnCancel := context.WithTimeout(totalCtx, checkFastConnectTimeout)
+		err := k.reconnectAtGen(reconnCtx, gen)
+		reconnCancel()
+		if err != nil {
+			lastErr = err
+			needReconnect = true
+			k.Logger().WithFields(logrus.Fields{
+				"attempt": attempts,
+				"backoff": backoff,
+			}).WithError(err).Warn("agent fast check reconnect failed")
+		} else {
+			needReconnect = false
+		}
+		backoff *= 2
+		if backoff > checkFastMaxBackoff {
+			backoff = checkFastMaxBackoff
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = totalCtx.Err()
+	}
+	return fmt.Errorf("CheckRequest failed after %d attempts: %w", attempts, lastErr)
+}
+
+// isConnResetErr reports whether err is a connection-level failure that a
+// fresh client can plausibly fix: the transport was closed or reset under us.
+// RPC-level errors (real agent replies, policy denials) are not in this set,
+// nor are deadlines, which say nothing about the transport.
+func isConnResetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if grpcStatus.Convert(err).Code() == codes.DeadlineExceeded {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "ttrpc: closed") ||
+		strings.Contains(msg, "closed") && strings.Contains(msg, "connection") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "unexpected EOF")
+}
+
+// isContainerGoneErr is only used for RemoveContainerRequest failures. The agent's
+// do_remove_container in src/agent/src/rpc.rs returns NOT_FOUND for an absent
+// container, which makes a retry after a lost response safe. Other status codes,
+// including INTERNAL from older agents, must not be treated as successful removal.
+func isContainerGoneErr(err error) bool {
+	return grpcStatus.Code(err) == codes.NotFound
+}
+
+// sendReqWithReconnect sends a request and, on a connection-level failure,
+// rebuilds the agent client and retries. This is the recovery path for RPCs
+// that race a VM snapshot: firecracker resets all vsock connections open at
+// snapshot time, so a request issued around a save fails on the stale
+// transport even though the agent itself is alive and accepting new
+// connections.
+//
+// The retry is itself sent through the same loop, not returned bare. Long
+// lived RPCs (WaitProcess, GetOOMEvent - both without timeout) can ride one
+// connection across several snapshots: a retry that re-hangs on a freshly
+// reset transport must heal again instead of propagating the reset to its
+// caller, where a wait goroutine would misread it as the process exiting.
+// Each iteration only retries after its own generation's reset is healed, so
+// the loop cannot spin without a snapshot (or a real agent death, which fails
+// the reconnect) driving it.
+func (k *kataAgent) sendReqWithReconnect(spanCtx context.Context, request interface{}) (interface{}, error) {
+	for {
+		gen := k.clientGen.Load()
+		resp, err := k.sendReq(spanCtx, request)
+		if err == nil || !isConnResetErr(err) {
+			return resp, err
+		}
+
+		k.Logger().WithError(err).Info("connection-level failure, reconnecting to agent")
+		if reconnErr := k.reconnectAtGen(spanCtx, gen); reconnErr != nil {
+			k.Logger().WithError(reconnErr).Warn("reconnect after connection failure failed")
+			return resp, err
+		}
+	}
+}
+
+func waitProcessRequest(c *Container, processID string) *grpc.WaitProcessRequest {
+	return &grpc.WaitProcessRequest{
+		ContainerId: c.agentContainerID(),
+		ExecId:      processID,
+	}
 }
 
 func (k *kataAgent) waitProcess(ctx context.Context, c *Container, processID string) (int32, error) {
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "waitProcess", kataAgentTracingTags)
 	defer span.End()
 
-	resp, err := k.sendReq(ctx, &grpc.WaitProcessRequest{
-		ContainerId: c.id,
-		ExecId:      processID,
-	})
+	resp, err := k.sendReqWithReconnect(ctx, waitProcessRequest(c, processID))
 	if err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
 			return 0, grpcStatus.Errorf(codes.DeadlineExceeded, "WaitProcessRequest timed out")
@@ -2447,7 +2989,7 @@ func (k *kataAgent) waitProcess(ctx context.Context, c *Container, processID str
 
 func (k *kataAgent) writeProcessStdin(ctx context.Context, c *Container, ProcessID string, data []byte) (int, error) {
 	resp, err := k.sendReq(ctx, &grpc.WriteStreamRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 		ExecId:      ProcessID,
 		Data:        data,
 	})
@@ -2464,7 +3006,7 @@ func (k *kataAgent) writeProcessStdin(ctx context.Context, c *Container, Process
 
 func (k *kataAgent) closeProcessStdin(ctx context.Context, c *Container, ProcessID string) error {
 	_, err := k.sendReq(ctx, &grpc.CloseStdinRequest{
-		ContainerId: c.id,
+		ContainerId: c.agentContainerID(),
 		ExecId:      ProcessID,
 	})
 	if err != nil && err.Error() == context.DeadlineExceeded.Error() {
@@ -2496,118 +3038,118 @@ type reqFunc func(context.Context, interface{}) (interface{}, error)
 func (k *kataAgent) installReqFunc(c *kataclient.AgentClient) {
 	k.reqHandlers = make(map[string]reqFunc)
 	k.reqHandlers[grpcCheckRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.HealthClient.Check(ctx, req.(*grpc.CheckRequest))
+		return c.HealthClient.Check(ctx, req.(*grpc.CheckRequest))
 	}
 	k.reqHandlers[grpcExecProcessRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.ExecProcess(ctx, req.(*grpc.ExecProcessRequest))
+		return c.AgentServiceClient.ExecProcess(ctx, req.(*grpc.ExecProcessRequest))
 	}
 	k.reqHandlers[grpcCreateSandboxRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.CreateSandbox(ctx, req.(*grpc.CreateSandboxRequest))
+		return c.AgentServiceClient.CreateSandbox(ctx, req.(*grpc.CreateSandboxRequest))
 	}
 	k.reqHandlers[grpcDestroySandboxRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.DestroySandbox(ctx, req.(*grpc.DestroySandboxRequest))
+		return c.AgentServiceClient.DestroySandbox(ctx, req.(*grpc.DestroySandboxRequest))
 	}
 	k.reqHandlers[grpcCreateContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.CreateContainer(ctx, req.(*grpc.CreateContainerRequest))
+		return c.AgentServiceClient.CreateContainer(ctx, req.(*grpc.CreateContainerRequest))
 	}
 	k.reqHandlers[grpcStartContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.StartContainer(ctx, req.(*grpc.StartContainerRequest))
+		return c.AgentServiceClient.StartContainer(ctx, req.(*grpc.StartContainerRequest))
 	}
 	k.reqHandlers[grpcRemoveContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.RemoveContainer(ctx, req.(*grpc.RemoveContainerRequest))
+		return c.AgentServiceClient.RemoveContainer(ctx, req.(*grpc.RemoveContainerRequest))
 	}
 	k.reqHandlers[grpcSignalProcessRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.SignalProcess(ctx, req.(*grpc.SignalProcessRequest))
+		return c.AgentServiceClient.SignalProcess(ctx, req.(*grpc.SignalProcessRequest))
 	}
 	k.reqHandlers[grpcUpdateRoutesRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.UpdateRoutes(ctx, req.(*grpc.UpdateRoutesRequest))
+		return c.AgentServiceClient.UpdateRoutes(ctx, req.(*grpc.UpdateRoutesRequest))
 	}
 	k.reqHandlers[grpcUpdateInterfaceRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.UpdateInterface(ctx, req.(*grpc.UpdateInterfaceRequest))
+		return c.AgentServiceClient.UpdateInterface(ctx, req.(*grpc.UpdateInterfaceRequest))
 	}
 	k.reqHandlers[grpcUpdateEphemeralMountsRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.UpdateEphemeralMounts(ctx, req.(*grpc.UpdateEphemeralMountsRequest))
+		return c.AgentServiceClient.UpdateEphemeralMounts(ctx, req.(*grpc.UpdateEphemeralMountsRequest))
 	}
 	k.reqHandlers[grpcListInterfacesRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.ListInterfaces(ctx, req.(*grpc.ListInterfacesRequest))
+		return c.AgentServiceClient.ListInterfaces(ctx, req.(*grpc.ListInterfacesRequest))
 	}
 	k.reqHandlers[grpcListRoutesRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.ListRoutes(ctx, req.(*grpc.ListRoutesRequest))
+		return c.AgentServiceClient.ListRoutes(ctx, req.(*grpc.ListRoutesRequest))
 	}
 	k.reqHandlers[grpcAddARPNeighborsRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.AddARPNeighbors(ctx, req.(*grpc.AddARPNeighborsRequest))
+		return c.AgentServiceClient.AddARPNeighbors(ctx, req.(*grpc.AddARPNeighborsRequest))
 	}
 	k.reqHandlers[grpcOnlineCPUMemRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.OnlineCPUMem(ctx, req.(*grpc.OnlineCPUMemRequest))
+		return c.AgentServiceClient.OnlineCPUMem(ctx, req.(*grpc.OnlineCPUMemRequest))
 	}
 	k.reqHandlers[grpcUpdateContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.UpdateContainer(ctx, req.(*grpc.UpdateContainerRequest))
+		return c.AgentServiceClient.UpdateContainer(ctx, req.(*grpc.UpdateContainerRequest))
 	}
 	k.reqHandlers[grpcWaitProcessRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.WaitProcess(ctx, req.(*grpc.WaitProcessRequest))
+		return c.AgentServiceClient.WaitProcess(ctx, req.(*grpc.WaitProcessRequest))
 	}
 	k.reqHandlers[grpcTtyWinResizeRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.TtyWinResize(ctx, req.(*grpc.TtyWinResizeRequest))
+		return c.AgentServiceClient.TtyWinResize(ctx, req.(*grpc.TtyWinResizeRequest))
 	}
 	k.reqHandlers[grpcWriteStreamRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.WriteStdin(ctx, req.(*grpc.WriteStreamRequest))
+		return c.AgentServiceClient.WriteStdin(ctx, req.(*grpc.WriteStreamRequest))
 	}
 	k.reqHandlers[grpcCloseStdinRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.CloseStdin(ctx, req.(*grpc.CloseStdinRequest))
+		return c.AgentServiceClient.CloseStdin(ctx, req.(*grpc.CloseStdinRequest))
 	}
 	k.reqHandlers[grpcStatsContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.StatsContainer(ctx, req.(*grpc.StatsContainerRequest))
+		return c.AgentServiceClient.StatsContainer(ctx, req.(*grpc.StatsContainerRequest))
 	}
 	k.reqHandlers[grpcPauseContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.PauseContainer(ctx, req.(*grpc.PauseContainerRequest))
+		return c.AgentServiceClient.PauseContainer(ctx, req.(*grpc.PauseContainerRequest))
 	}
 	k.reqHandlers[grpcResumeContainerRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.ResumeContainer(ctx, req.(*grpc.ResumeContainerRequest))
+		return c.AgentServiceClient.ResumeContainer(ctx, req.(*grpc.ResumeContainerRequest))
 	}
 	k.reqHandlers[grpcReseedRandomDevRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.ReseedRandomDev(ctx, req.(*grpc.ReseedRandomDevRequest))
+		return c.AgentServiceClient.ReseedRandomDev(ctx, req.(*grpc.ReseedRandomDevRequest))
 	}
 	k.reqHandlers[grpcGuestDetailsRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.GetGuestDetails(ctx, req.(*grpc.GuestDetailsRequest))
+		return c.AgentServiceClient.GetGuestDetails(ctx, req.(*grpc.GuestDetailsRequest))
 	}
 	k.reqHandlers[grpcMemHotplugByProbeRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.MemHotplugByProbe(ctx, req.(*grpc.MemHotplugByProbeRequest))
+		return c.AgentServiceClient.MemHotplugByProbe(ctx, req.(*grpc.MemHotplugByProbeRequest))
 	}
 	k.reqHandlers[grpcCopyFileRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.CopyFile(ctx, req.(*grpc.CopyFileRequest))
+		return c.AgentServiceClient.CopyFile(ctx, req.(*grpc.CopyFileRequest))
 	}
 	k.reqHandlers[grpcSetGuestDateTimeRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.SetGuestDateTime(ctx, req.(*grpc.SetGuestDateTimeRequest))
+		return c.AgentServiceClient.SetGuestDateTime(ctx, req.(*grpc.SetGuestDateTimeRequest))
 	}
 	k.reqHandlers[grpcGetOOMEventRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.GetOOMEvent(ctx, req.(*grpc.GetOOMEventRequest))
+		return c.AgentServiceClient.GetOOMEvent(ctx, req.(*grpc.GetOOMEventRequest))
 	}
 	k.reqHandlers[grpcGetMetricsRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.GetMetrics(ctx, req.(*grpc.GetMetricsRequest))
+		return c.AgentServiceClient.GetMetrics(ctx, req.(*grpc.GetMetricsRequest))
 	}
 	k.reqHandlers[grpcAddSwapRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.AddSwap(ctx, req.(*grpc.AddSwapRequest))
+		return c.AgentServiceClient.AddSwap(ctx, req.(*grpc.AddSwapRequest))
 	}
 	k.reqHandlers[grpcVolumeStatsRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.GetVolumeStats(ctx, req.(*grpc.VolumeStatsRequest))
+		return c.AgentServiceClient.GetVolumeStats(ctx, req.(*grpc.VolumeStatsRequest))
 	}
 	k.reqHandlers[grpcResizeVolumeRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.ResizeVolume(ctx, req.(*grpc.ResizeVolumeRequest))
+		return c.AgentServiceClient.ResizeVolume(ctx, req.(*grpc.ResizeVolumeRequest))
 	}
 	k.reqHandlers[grpcGetIPTablesRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.GetIPTables(ctx, req.(*grpc.GetIPTablesRequest))
+		return c.AgentServiceClient.GetIPTables(ctx, req.(*grpc.GetIPTablesRequest))
 	}
 	k.reqHandlers[grpcSetIPTablesRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.SetIPTables(ctx, req.(*grpc.SetIPTablesRequest))
+		return c.AgentServiceClient.SetIPTables(ctx, req.(*grpc.SetIPTablesRequest))
 	}
 	k.reqHandlers[grpcRemoveStaleVirtiofsShareMountsRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.RemoveStaleVirtiofsShareMounts(ctx, req.(*grpc.RemoveStaleVirtiofsShareMountsRequest))
+		return c.AgentServiceClient.RemoveStaleVirtiofsShareMounts(ctx, req.(*grpc.RemoveStaleVirtiofsShareMountsRequest))
 	}
 	k.reqHandlers[grpcSetPolicyRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.SetPolicy(ctx, req.(*grpc.SetPolicyRequest))
+		return c.AgentServiceClient.SetPolicy(ctx, req.(*grpc.SetPolicyRequest))
 	}
 	k.reqHandlers[grpcGetDiagnosticDataRequest] = func(ctx context.Context, req interface{}) (interface{}, error) {
-		return k.client.AgentServiceClient.GetDiagnosticData(ctx, req.(*grpc.GetDiagnosticDataRequest))
+		return c.AgentServiceClient.GetDiagnosticData(ctx, req.(*grpc.GetDiagnosticDataRequest))
 	}
 }
 
@@ -2679,32 +3221,66 @@ func (k *kataAgent) sendReq(spanCtx context.Context, request interface{}) (inter
 
 // readStdout and readStderr are special that we cannot differentiate them with the request types...
 func (k *kataAgent) readProcessStdout(ctx context.Context, c *Container, processID string, data []byte) (int, error) {
-	if err := k.connect(ctx); err != nil {
-		return 0, err
-	}
-	if !k.keepConn {
-		defer k.disconnect(ctx)
-	}
-
-	return k.readProcessStream(c.id, processID, data, k.client.AgentServiceClient.ReadStdout)
+	return k.readProcessStreamWithReconnect(ctx, c, processID, data, false)
 }
 
 // readStdout and readStderr are special that we cannot differentiate them with the request types...
 func (k *kataAgent) readProcessStderr(ctx context.Context, c *Container, processID string, data []byte) (int, error) {
-	if err := k.connect(ctx); err != nil {
-		return 0, err
+	return k.readProcessStreamWithReconnect(ctx, c, processID, data, true)
+}
+
+// Rebind the read method after each reset; retaining the old method would keep
+// issuing reads on the closed client. EOF and agent errors are not retried.
+func (k *kataAgent) readProcessStreamWithReconnect(ctx context.Context, c *Container, processID string, data []byte, stderr bool) (int, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if k.ctx != nil {
+		stop := context.AfterFunc(k.ctx, cancel)
+		defer stop()
+		if k.ctx.Err() != nil {
+			return 0, k.ctx.Err()
+		}
 	}
 	if !k.keepConn {
 		defer k.disconnect(ctx)
 	}
-
-	return k.readProcessStream(c.id, processID, data, k.client.AgentServiceClient.ReadStderr)
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if err := k.connect(ctx); err != nil {
+			return 0, err
+		}
+		k.reconnectMu.Lock()
+		k.Lock()
+		client, gen := k.client, k.clientGen.Load()
+		k.Unlock()
+		k.reconnectMu.Unlock()
+		if client == nil {
+			return 0, fmt.Errorf("agent disconnected during stream read")
+		}
+		read := client.AgentServiceClient.ReadStdout
+		if stderr {
+			read = client.AgentServiceClient.ReadStderr
+		}
+		n, err := k.readProcessStream(ctx, c.agentContainerID(), processID, data, read)
+		if err == nil || !isConnResetErr(err) {
+			return n, err
+		}
+		if ctx.Err() != nil {
+			return n, ctx.Err()
+		}
+		k.Logger().WithField("generation", gen).WithError(err).Debug("reconnecting agent stream")
+		if err := k.reconnectAtGen(ctx, gen); err != nil {
+			return n, err
+		}
+	}
 }
 
 type readFn func(context.Context, *grpc.ReadStreamRequest) (*grpc.ReadStreamResponse, error)
 
-func (k *kataAgent) readProcessStream(containerID, processID string, data []byte, read readFn) (int, error) {
-	resp, err := read(k.ctx, &grpc.ReadStreamRequest{
+func (k *kataAgent) readProcessStream(ctx context.Context, containerID, processID string, data []byte, read readFn) (int, error) {
+	resp, err := read(ctx, &grpc.ReadStreamRequest{
 		ContainerId: containerID,
 		ExecId:      processID,
 		Len:         uint32(len(data))})
@@ -2721,7 +3297,7 @@ func (k *kataAgent) readProcessStream(containerID, processID string, data []byte
 }
 
 func (k *kataAgent) getGuestDetails(ctx context.Context, req *grpc.GuestDetailsRequest) (*grpc.GuestDetailsResponse, error) {
-	resp, err := k.sendReq(ctx, req)
+	resp, err := k.sendReqWithReconnect(ctx, req)
 	if err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
 			return nil, grpcStatus.Errorf(codes.DeadlineExceeded, "GuestDetailsRequest request timed out")
@@ -2861,7 +3437,7 @@ func (k *kataAgent) load(s persistapi.AgentState) {
 
 func (k *kataAgent) getOOMEvent(ctx context.Context) (string, error) {
 	req := &grpc.GetOOMEventRequest{}
-	result, err := k.sendReq(ctx, req)
+	result, err := k.sendReqWithReconnect(ctx, req)
 	if err != nil {
 		if err.Error() == context.DeadlineExceeded.Error() {
 			return "", grpcStatus.Errorf(codes.DeadlineExceeded, "GetOOMEventRequest timed out")

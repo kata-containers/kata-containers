@@ -131,6 +131,47 @@ type SandboxResourceSizing struct {
 	BaseMemMB uint32
 }
 
+// VMRestoreConfig carries snapshot restore inputs for a fresh sandbox create.
+type VMRestoreConfig struct {
+	// ManifestDigest is a sha256 content reference, never a host path. The
+	// versioned CRI restore consumer is not enabled yet; requests fail closed.
+	ManifestDigest string
+
+	// SourcePath is the host-side checkpoint directory containing the VM snapshot files.
+	SourcePath string
+
+	// PendingWorkloadGuestID is the workload container ID retained by the
+	// kata-agent in the restored VM snapshot. It can differ from the new host
+	// task ID.
+	PendingWorkloadGuestID string
+
+	// Source carries guest identities independently of the new host task IDs.
+	// It is metadata, not proof of snapshot or device ownership.
+	Source *RestoreSource
+
+	// DeferWorkloadAdoption keeps the restored workload detached from the infra
+	// host object until a later CRI PodContainer task adopts it.
+	DeferWorkloadAdoption bool
+
+	// RootfsDiffs are exported writable rootfs images that must replace the
+	// jailed drive placeholders before the snapshot is loaded. Slot matches the
+	// BlockDrive slot recorded in the checkpoint config.dump.
+	RootfsDiffs []RootfsDiff
+
+	// Target fields are resolved by the trusted runtime/profile selector before
+	// restore. Empty values preserve legacy non-manifest restore behavior.
+	TargetArchitecture string
+	TargetCPUTemplate  string
+	TargetBOM          RestoreBOM
+}
+
+// RootfsDiff binds an exported rootfs image to a Firecracker drive slot.
+type RootfsDiff struct {
+	BlockDriveID string
+	Slot         string
+	ImagePath    string
+}
+
 // SandboxConfig is a Sandbox configuration.
 type SandboxConfig struct {
 	// Annotations keys must be unique strings and must be name-spaced
@@ -198,6 +239,9 @@ type SandboxConfig struct {
 	// ForceGuestPull enforces guest pull independent of snapshotter annotations.
 	ForceGuestPull bool
 
+	// RestoreConfig requests a VM snapshot restore during sandbox create.
+	RestoreConfig *VMRestoreConfig
+
 	// KubeletRootDir is the kubelet root directory (e.g. /var/lib/kubelet or
 	// /var/lib/k0s/kubelet for k0s). If empty, the runtime uses the default
 	// /var/lib/kubelet for matching ConfigMap/Secret volume paths.
@@ -249,6 +293,13 @@ type Sandbox struct {
 
 	containers map[string]*Container
 
+	// pendingWorkloadGuestID identifies the restored guest workload waiting for
+	// its new host task. adoptedWorkloadGuestID records the one-time adoption.
+	guestSandboxID               string
+	pendingWorkloadGuestID       string
+	pendingWorkloadInitExecToken string
+	adoptedWorkloadGuestID       string
+
 	id string
 
 	network Network
@@ -256,6 +307,11 @@ type Sandbox struct {
 	state types.SandboxState
 
 	sync.Mutex
+
+	// persistLock serializes Save()'s snapshot of s.containers. It is kept
+	// separate from the embedded Mutex so Save stays callable from callers
+	// that already hold that Mutex (the embedded lock is not re-entrant).
+	persistLock sync.Mutex
 
 	swapSizeBytes int64
 	shmSize       uint64
@@ -423,6 +479,59 @@ func (s *Sandbox) GetContainer(containerID string) VCContainer {
 	return nil
 }
 
+// ContainerBlockDrive pairs a container's workload rootfs block drive with the
+// container identity, for Firecracker checkpoint/restore. The drive File is
+// the host-side thin device (devmapper) backing the container writable layer;
+// exporting it with dd conv=sparse is the cross-generational rootfs-diff.
+type ContainerBlockDrive struct {
+	ContainerID  string
+	GuestID      string
+	BlockDriveID string
+	DriveFile    string
+	Slot         string
+}
+
+// GetContainerBlockDrives returns the workload rootfs block drives currently
+// attached to sandbox containers. The rootfs drive is registered by
+// plugDevice under the container state (state.BlockDeviceID), not under the
+// OCI volume device list. Read-only drives (read-only rootfs) are skipped:
+// they carry no diff and can be re-provisioned on the target.
+func (s *Sandbox) GetContainerBlockDrives() []ContainerBlockDrive {
+	s.Lock()
+	defer s.Unlock()
+
+	var drives []ContainerBlockDrive
+	for _, c := range s.containers {
+		rootfsDevID := c.state.BlockDeviceID
+		if rootfsDevID == "" {
+			// Rootfs not block-backed (overlay/9p): no exportable drive.
+			continue
+		}
+		dev := s.devManager.GetDeviceByID(rootfsDevID)
+		if dev == nil {
+			continue
+		}
+		blockDev, ok := dev.(*drivers.BlockDevice)
+		if !ok || blockDev.BlockDrive == nil || blockDev.BlockDrive.ReadOnly {
+			continue
+		}
+		// Firecracker knows this drive by its pool slot (drive_N); the
+		// devManager's BlockDrive.ID is an internal name the restore side
+		// cannot map back to a jailed placeholder. hotplugBlockDevice jails
+		// the device under fcDriveIndexToID(Index), so checkpoint and
+		// restore agree on that spelling for both BlockDriveID and Slot.
+		slot := fcDriveIndexToID(blockDev.BlockDrive.Index)
+		drives = append(drives, ContainerBlockDrive{
+			ContainerID:  c.id,
+			GuestID:      c.agentContainerID(),
+			BlockDriveID: slot,
+			DriveFile:    blockDev.BlockDrive.File,
+			Slot:         slot,
+		})
+	}
+	return drives
+}
+
 // Release closes the agent connection.
 func (s *Sandbox) Release(ctx context.Context) error {
 	s.Logger().Info("release sandbox")
@@ -453,11 +562,16 @@ func (s *Sandbox) Status() SandboxStatus {
 		})
 	}
 
+	hypervisorConfig := s.config.HypervisorConfig
+	if s.hypervisor != nil {
+		hypervisorConfig = s.hypervisor.HypervisorConfig()
+	}
+
 	return SandboxStatus{
 		ID:               s.id,
 		State:            s.state,
 		Hypervisor:       s.config.HypervisorType,
-		HypervisorConfig: s.config.HypervisorConfig,
+		HypervisorConfig: hypervisorConfig,
 		ContainersStatus: contStatusList,
 		Annotations:      s.config.Annotations,
 		EmptyDirMode:     s.config.EmptyDirMode,
@@ -1073,6 +1187,11 @@ func (s *Sandbox) removeContainer(containerID string) error {
 		return types.ErrNeedContainerID
 	}
 
+	// Keep the delete serialized against Save()'s iteration over the same map
+	// (see addContainer / Save).
+	s.persistLock.Lock()
+	defer s.persistLock.Unlock()
+
 	if _, ok := s.containers[containerID]; !ok {
 		return errors.Wrapf(types.ErrNoSuchContainer, "Could not remove the container %q from the sandbox %q containers list",
 			containerID, s.id)
@@ -1098,12 +1217,6 @@ func (s *Sandbox) Delete(ctx context.Context) error {
 		}
 	}
 
-	if !rootless.IsRootless() {
-		if err := s.resourceControllerDelete(); err != nil {
-			s.Logger().WithError(err).Errorf("failed to cleanup the %s resource controllers", s.sandboxController)
-		}
-	}
-
 	if s.monitor != nil {
 		s.monitor.stop()
 	}
@@ -1118,6 +1231,12 @@ func (s *Sandbox) Delete(ctx context.Context) error {
 
 	if err := s.cleanupEphemeralDisks(); err != nil {
 		s.Logger().WithError(err).Error("failed to cleanup ephemeral disks")
+	}
+
+	if !rootless.IsRootless() {
+		if err := s.resourceControllerDelete(); err != nil {
+			s.Logger().WithError(err).Errorf("failed to cleanup the %s resource controllers", s.sandboxController)
+		}
 	}
 
 	if rootless.IsRootless() {
@@ -1654,6 +1773,291 @@ func (s *Sandbox) runPrestartHooks(ctx context.Context, prestartHookFunc func(co
 	return nil
 }
 
+func (s *Sandbox) restoreContainerStates() error {
+	for i := range s.config.Containers {
+		c, err := newContainer(s.ctx, s, &s.config.Containers[i])
+		if err != nil {
+			return err
+		}
+
+		if restore := s.config.RestoreConfig; restore != nil {
+			if restore.Source != nil {
+				identity := restore.Source.Workload
+				if restore.DeferWorkloadAdoption {
+					identity = restore.Source.Infra
+				}
+				c.guestID = identity.GuestID
+				c.process = Process{Token: identity.InitExecToken, Pid: -1, StartTime: time.Now().UTC()}
+			} else if !restore.DeferWorkloadAdoption {
+				c.guestID = restore.PendingWorkloadGuestID
+			}
+		}
+
+		if c.process.Token == "" {
+			c.process = Process{
+				Token:     c.agentContainerID(),
+				StartTime: time.Now().UTC(),
+				Pid:       -1,
+			}
+		}
+
+		if c.state.State == "" {
+			c.state.State = types.StateRunning
+		}
+
+		if err := s.addContainer(c); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ResolveVMRestoreSnapshotPaths validates the VM-state artifact contract shared
+// by shim checkpoint output and Firecracker restore input.
+func ResolveVMRestoreSnapshotPaths(sourcePath string) (memoryPath, devicesStatePath string, err error) {
+	if strings.TrimSpace(sourcePath) == "" {
+		return "", "", fmt.Errorf("missing restore source path")
+	}
+
+	memoryPath = filepath.Join(sourcePath, "memory")
+	devicesStatePath = filepath.Join(sourcePath, "state")
+
+	if _, statErr := os.Stat(memoryPath); statErr != nil {
+		return "", "", fmt.Errorf("restore snapshot memory file %s unavailable: %w", memoryPath, statErr)
+	}
+
+	if _, statErr := os.Stat(devicesStatePath); statErr != nil {
+		return "", "", fmt.Errorf("restore snapshot state file %s unavailable: %w", devicesStatePath, statErr)
+	}
+
+	return memoryPath, devicesStatePath, nil
+}
+
+// resolveRootfsDiffs turns the restore declarations into host image paths.
+// Every declared drive must resolve to an existing file: a checkpoint that
+// exported a writable rootfs cannot be restored without it.
+func resolveRootfsDiffs(rc *VMRestoreConfig) ([]RootfsDiff, error) {
+	if rc == nil || len(rc.RootfsDiffs) == 0 {
+		return nil, nil
+	}
+	diffs := make([]RootfsDiff, 0, len(rc.RootfsDiffs))
+	for _, d := range rc.RootfsDiffs {
+		if d.BlockDriveID == "" || d.ImagePath == "" {
+			return nil, fmt.Errorf("incomplete rootfs diff declaration for drive %q", d.BlockDriveID)
+		}
+		if _, statErr := os.Stat(d.ImagePath); statErr != nil {
+			return nil, fmt.Errorf("rootfs diff for drive %s unavailable: %w", d.BlockDriveID, statErr)
+		}
+		diffs = append(diffs, RootfsDiff(d))
+	}
+	return diffs, nil
+}
+
+// restoreTargetHypervisor starts a fresh VM process that is ready to receive a
+// snapshot, but has not booted a guest. It is deliberately narrower than the
+// public Hypervisor interface because this lifecycle is Firecracker-specific.
+type restoreTargetHypervisor interface {
+	StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) error
+}
+
+// guestPersonalizer rewrites source-baked guest identity after a VM snapshot
+// restore. Only the kata agent implements it; other agents skip
+// personalization (restored guests then keep the source identity).
+type guestPersonalizer interface {
+	PersonalizeRestoredSandbox(ctx context.Context, s *Sandbox) error
+}
+
+// personalizeRestoredGuest rewrites the hostname and machine-id baked into the
+// restored snapshot so concurrent instances restored from the same snapshot do
+// not share host identity. Network identity (MAC/IP) is already fresh: the
+// restore target is created in a new netns with new veth endpoints, and the
+// guest interfaces are reconfigured from those endpoints.
+func (s *Sandbox) personalizeRestoredGuest(ctx context.Context) error {
+	personalizer, ok := s.agent.(guestPersonalizer)
+	if !ok {
+		s.Logger().Warn("agent cannot personalize restored guest; keeping snapshot identity")
+		return nil
+	}
+	return personalizer.PersonalizeRestoredSandbox(ctx, s)
+}
+
+// startRestoreTarget performs only the pre-LoadSnapshot half of Firecracker
+// startup. In particular, it does not call the normal StartVM path, because
+// that path supplies --config-file and boots a guest before LoadSnapshot.
+func (s *Sandbox) startRestoreTarget(ctx context.Context, prestartHookFunc func(context.Context) error, restoreTarget restoreTargetHypervisor, memoryPath, devicesStatePath string) (err error) {
+	caps := s.hypervisor.Capabilities(ctx)
+	if !caps.IsNetworkDeviceHotplugSupported() && prestartHookFunc != nil {
+		if err := s.runPrestartHooks(ctx, prestartHookFunc); err != nil {
+			return err
+		}
+		if !s.config.NetworkConfig.DisableNewNetwork {
+			if _, err := s.network.AddEndpoints(ctx, s, nil, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	defer func() {
+		if err != nil {
+			s.hypervisor.StopVM(ctx, false)
+		}
+	}()
+
+	if err := s.network.Run(ctx, func() error {
+		return restoreTarget.StartVMForRestore(ctx, VmStartTimeout, memoryPath, devicesStatePath)
+	}); err != nil {
+		return err
+	}
+
+	if caps.IsNetworkDeviceHotplugSupported() && prestartHookFunc != nil {
+		if err := s.runPrestartHooks(ctx, prestartHookFunc); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *Sandbox) restoreVM(ctx context.Context, prestartHookFunc func(context.Context) error) (err error) {
+	if err := s.checkVsockFSSnapshot(); err != nil {
+		return err
+	}
+	if s.config.RestoreConfig == nil {
+		return fmt.Errorf("missing restore configuration")
+	}
+
+	if s.config.HypervisorType != FirecrackerHypervisor {
+		return fmt.Errorf("VM restore is not supported for hypervisor %q", s.config.HypervisorType)
+	}
+
+	if source := s.config.RestoreConfig.Source; source != nil {
+		if err := source.Validate(); err != nil {
+			return err
+		}
+		if source.Workload.GuestID != s.config.RestoreConfig.PendingWorkloadGuestID {
+			return fmt.Errorf("source identity does not match pending workload")
+		}
+	}
+
+	memoryPath, devicesStatePath, err := ResolveVMRestoreSnapshotPaths(s.config.RestoreConfig.SourcePath)
+	if err != nil {
+		return err
+	}
+
+	// Stage exported writable rootfs images (rootfs-diff.<driveID>) into the
+	// restore target's drive pool. Missing files are only fatal when the
+	// checkpoint declared them: a read-only-rootfs checkpoint has none.
+	// The hypervisor config was copied at CreateVM time, so re-apply it.
+	if diffs, diffsErr := resolveRootfsDiffs(s.config.RestoreConfig); diffsErr != nil {
+		return diffsErr
+	} else if len(diffs) > 0 {
+		s.config.HypervisorConfig.RestoreRootfsDiffs = diffs
+		if err := s.hypervisor.setConfig(&s.config.HypervisorConfig); err != nil {
+			return err
+		}
+	}
+
+	restoreTarget, ok := s.hypervisor.(restoreTargetHypervisor)
+	if !ok {
+		return fmt.Errorf("firecracker restore target does not support pre-boot restore")
+	}
+
+	if err := s.startRestoreTarget(ctx, prestartHookFunc, restoreTarget, memoryPath, devicesStatePath); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			s.hypervisor.StopVM(ctx, false)
+		}
+	}()
+
+	if err := s.hypervisor.RestoreVM(ctx, true); err != nil {
+		return fmt.Errorf("load VM snapshot failed: %w", err)
+	}
+
+	s.postCreatedNetwork(ctx)
+
+	if err := s.agent.setAgentURL(); err != nil {
+		return fmt.Errorf("restore agent URL setup failed: %w", err)
+	}
+
+	// Confirm the agent answers before the real RPCs below. RestoreVM resets
+	// every vsock connection that was open at snapshot time, so the first
+	// request after resume can ride a transport the guest will never answer;
+	// it then blocks for the whole RPC timeout and the sandbox create fails.
+	// check() heals exactly this: on DeadlineExceeded it rebuilds the client
+	// and retries once on the fresh connection. Cold boot does the same via
+	// startSandbox; the restore path previously skipped it, which showed up as
+	// intermittent "create container timeout" right after a confirmed VM
+	// snapshot load.
+	//
+	// Use checkFast: the post-restore first RPC is *always* on a reset
+	// transport, so the plain check() would block for the full 30s check
+	// timeout before it reconnects. checkFast probes under a short deadline
+	// first, collapsing that fixed cost to ~1.5s while keeping the same
+	// reconnect-and-retry safety net.
+	if err := s.agent.checkFast(ctx); err != nil {
+		return fmt.Errorf("restore agent liveness check failed: %w", err)
+	}
+
+	if err := s.getAndStoreGuestDetails(ctx); err != nil {
+		return fmt.Errorf("restore guest details query failed: %w", err)
+	}
+
+	guestID := strings.TrimSpace(s.config.RestoreConfig.PendingWorkloadGuestID)
+	if guestID == "" {
+		return fmt.Errorf("missing restored workload guest ID")
+	}
+	if source := s.config.RestoreConfig.Source; source != nil {
+		s.guestSandboxID = source.SandboxID
+	}
+	if s.config.RestoreConfig.DeferWorkloadAdoption {
+		s.pendingWorkloadGuestID = guestID
+		if source := s.config.RestoreConfig.Source; source != nil {
+			s.pendingWorkloadInitExecToken = source.Workload.InitExecToken
+		}
+	}
+	if err := s.restoreContainerStates(); err != nil {
+		return fmt.Errorf("restore container state reconstruction failed: %w", err)
+	}
+	if !s.config.RestoreConfig.DeferWorkloadAdoption {
+		for _, c := range s.containers {
+			if err := s.agent.resumeContainer(ctx, s, *c); err != nil {
+				return fmt.Errorf("restore guest container resume failed: %w", err)
+			}
+			c.state.State = types.StateRunning
+		}
+	} else if source := s.config.RestoreConfig.Source; source != nil {
+		// The deferred path still must thaw the frozen-in-snapshot workload:
+		// the stub containers carry the INFRA guest ID (restoreContainerStates),
+		// so locate the paused guest container by the workload declaration and
+		// resume it directly. Personalization execs below join its cgroup and
+		// block on the startup handshake while it stays FROZEN.
+		workload := Container{guestID: source.Workload.GuestID}
+		if err := s.agent.resumeContainer(ctx, s, workload); err != nil {
+			return fmt.Errorf("restore frozen source workload resume failed: %w", err)
+		}
+	}
+
+	// ctr pauses the guest container before checkpointing. Thaw it before
+	// personalization execs join its cgroup, or their startup handshake blocks.
+	// Deferred CRI adoption must not resume the pending workload here.
+	if err := s.personalizeRestoredGuest(ctx); err != nil {
+		return fmt.Errorf("restored guest identity rewrite failed: %w", err)
+	}
+
+	if err := s.setSandboxState(types.StateRunning); err != nil {
+		return fmt.Errorf("restore sandbox state update failed: %w", err)
+	}
+
+	if err := s.storeSandbox(ctx); err != nil {
+		return fmt.Errorf("restore sandbox persistence failed: %w", err)
+	}
+
+	return nil
+}
+
 // startVM starts the VM.
 func (s *Sandbox) startVM(ctx context.Context, prestartHookFunc func(context.Context) error) (err error) {
 	span, ctx := katatrace.Trace(ctx, s.Logger(), "startVM", sandboxTracingTags, map[string]string{"sandbox_id": s.id})
@@ -1748,6 +2152,18 @@ func (s *Sandbox) startVM(ctx context.Context, prestartHookFunc func(context.Con
 
 	s.Logger().Info("VM started")
 
+	if s.cw != nil {
+		s.Logger().Debug("console watcher starts")
+		if err := s.cw.start(s); err != nil {
+			s.cw.stop()
+			return err
+		}
+	}
+
+	if s.config.RestoreConfig != nil {
+		return nil
+	}
+
 	// Once the hypervisor is done starting the sandbox,
 	// we want to guarantee that it is manageable.
 	// For that we need to ask the agent to start the
@@ -1795,6 +2211,12 @@ func (s *Sandbox) stopVMForDeadAgent(ctx context.Context) error {
 }
 
 func (s *Sandbox) addContainer(c *Container) error {
+	// Keep the write serialized against Save()'s iteration over the same map.
+	// Without this the two race and Go aborts the process with
+	// "concurrent map iteration and map write" (see Save for the full story).
+	s.persistLock.Lock()
+	defer s.persistLock.Unlock()
+
 	if _, ok := s.containers[c.id]; ok {
 		return fmt.Errorf("Duplicated container: %s", c.id)
 	}
@@ -1873,6 +2295,58 @@ func (s *Sandbox) CreateContainer(ctx context.Context, contConfig ContainerConfi
 	return c, nil
 }
 
+// AdoptRestoredContainer adds the host-side representation of the single
+// workload already present in a restored VM. It deliberately bypasses guest
+// creation and rootfs/device setup.
+func (s *Sandbox) AdoptRestoredContainer(ctx context.Context, contConfig ContainerConfig, guestID string) (VCContainer, error) {
+	s.Lock()
+	defer s.Unlock()
+
+	guestID = strings.TrimSpace(guestID)
+	if guestID == "" || s.pendingWorkloadGuestID == "" {
+		return nil, fmt.Errorf("no restored workload is pending adoption")
+	}
+	if s.adoptedWorkloadGuestID != "" {
+		return nil, fmt.Errorf("restored workload %q has already been adopted", s.adoptedWorkloadGuestID)
+	}
+	if guestID != s.pendingWorkloadGuestID {
+		return nil, fmt.Errorf("restored workload guest ID mismatch: got %q, want %q", guestID, s.pendingWorkloadGuestID)
+	}
+	if _, exists := s.containers[contConfig.ID]; exists {
+		return nil, fmt.Errorf("Duplicated container: %s", contConfig.ID)
+	}
+
+	initToken := s.pendingWorkloadInitExecToken
+	if initToken == "" {
+		initToken = guestID
+	}
+	c := &Container{
+		ctx:       s.ctx,
+		config:    &contConfig,
+		sandbox:   s,
+		id:        contConfig.ID,
+		sandboxID: s.id,
+		guestID:   guestID,
+		rootFs:    contConfig.RootFs,
+		mounts:    contConfig.Mounts,
+		state:     types.ContainerState{State: types.StateRunning},
+		process:   Process{Token: initToken, Pid: -1, StartTime: time.Now().UTC()},
+	}
+	if err := s.addContainer(c); err != nil {
+		return nil, err
+	}
+
+	s.config.Containers = append(s.config.Containers, contConfig)
+	s.adoptedWorkloadGuestID = guestID
+	if err := s.storeSandbox(ctx); err != nil {
+		s.removeContainer(c.id)
+		s.config.Containers = s.config.Containers[:len(s.config.Containers)-1]
+		s.adoptedWorkloadGuestID = ""
+		return nil, err
+	}
+	return c, nil
+}
+
 // StartContainer starts a container in the sandbox
 func (s *Sandbox) StartContainer(ctx context.Context, containerID string) (VCContainer, error) {
 	// Fetch the container.
@@ -1892,10 +2366,12 @@ func (s *Sandbox) StartContainer(ctx context.Context, containerID string) (VCCon
 
 	s.Logger().WithField("container", containerID).Info("Container is started")
 
-	// Update sandbox resources in case a stopped container
-	// is started
-	if err = s.updateResources(ctx); err != nil {
-		return nil, err
+	// Firecracker virtio-mem sizes the sandbox before starting the guest process.
+	// Other backends retain the post-start update for restarted containers.
+	if !s.firecrackerMemoryHotplugEnabled() {
+		if err = s.updateResources(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	if err = s.checkVCPUsPinning(ctx); err != nil {
@@ -2144,6 +2620,74 @@ func (s *Sandbox) ResumeContainer(ctx context.Context, containerID string) error
 		return err
 	}
 	return nil
+}
+
+func (s *Sandbox) checkVsockFSSnapshot() error {
+	if s.config != nil && s.config.HypervisorType == FirecrackerHypervisor &&
+		s.config.HypervisorConfig.VsockFSDaemon != "" {
+		return fmt.Errorf("snapshot is not supported with vsock filesystem sharing")
+	}
+	return nil
+}
+
+// PauseVM pauses the sandbox VM for a hypervisor snapshot. The monitor is told
+// about the pause so that it does not take an unanswered agent Check - the
+// guest cannot answer while it is paused - for a dead agent.
+func (s *Sandbox) PauseVM(ctx context.Context) error {
+	if err := s.checkVsockFSSnapshot(); err != nil {
+		return err
+	}
+	if err := s.hypervisor.PauseVM(ctx); err != nil {
+		return err
+	}
+	if s.monitor != nil {
+		s.monitor.pause()
+	}
+	return nil
+}
+
+func (s *Sandbox) ensureCheckpointSnapshotPaths() {
+	if s == nil || s.config == nil {
+		return
+	}
+
+	if s.config.HypervisorType != FirecrackerHypervisor {
+		return
+	}
+
+	if s.config.HypervisorConfig.MemoryPath != "" && s.config.HypervisorConfig.DevicesStatePath != "" {
+		return
+	}
+
+	baseDir := filepath.Join(s.store.RunVMStoragePath(), s.id)
+	s.config.HypervisorConfig.MemoryPath = filepath.Join(baseDir, "memory")
+	s.config.HypervisorConfig.DevicesStatePath = filepath.Join(baseDir, "state")
+}
+
+// SaveVM saves the sandbox VM snapshot through the configured hypervisor.
+func (s *Sandbox) SaveVM() error {
+	if err := s.checkVsockFSSnapshot(); err != nil {
+		return err
+	}
+	s.ensureCheckpointSnapshotPaths()
+	if s != nil && s.config != nil {
+		if err := s.hypervisor.setConfig(&s.config.HypervisorConfig); err != nil {
+			return err
+		}
+	}
+	return s.hypervisor.SaveVM()
+}
+
+// ResumeVM resumes the sandbox VM after a hypervisor snapshot. The monitor is
+// told the pause is over whether or not the resume worked: a VM that could not
+// be resumed is not a healthy sandbox either, and the monitor must go back to
+// judging the agent instead of staying silent forever.
+func (s *Sandbox) ResumeVM(ctx context.Context) error {
+	err := s.hypervisor.ResumeVM(ctx)
+	if s.monitor != nil {
+		s.monitor.resume()
+	}
+	return err
 }
 
 // createContainers registers all containers, create the
@@ -2604,13 +3148,19 @@ func (s *Sandbox) hotplugVfioNetworkDevice(ctx context.Context, ep *VfioEndpoint
 	return nil
 }
 
-// updateResources will:
-// - calculate the resources required for the virtual machine, and adjust the virtual machine
-// sizing accordingly. For a given sandbox, it will calculate the number of vCPUs required based
-// on the sum of container requests, plus default CPUs for the VM. Similar is done for memory.
-// If changes in memory or CPU are made, the VM will be updated and the agent will online the
-// applicable CPU and memory.
+func (s *Sandbox) firecrackerMemoryHotplugEnabled() bool {
+	return s.config != nil && s.config.HypervisorType == FirecrackerHypervisor && s.hypervisor != nil && s.hypervisor.HypervisorConfig().VirtioMem
+}
+
+// updateResources resizes the VM for its configured containers and asks the
+// guest agent to online any added CPU and memory.
 func (s *Sandbox) updateResources(ctx context.Context) error {
+	return s.updateResourcesIncluding(ctx, nil, nil)
+}
+
+// Include a stopped container before starting it, or size against a proposed
+// limit without publishing it before the guest accepts the update.
+func (s *Sandbox) updateResourcesIncluding(ctx context.Context, target *Container, limit *int64) error {
 	if s == nil {
 		return errors.New("sandbox is nil")
 	}
@@ -2624,19 +3174,32 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 		return nil
 	}
 
-	sandboxVCPUs, err := s.calculateSandboxCPUs()
+	sandboxVCPUs, err := s.calculateSandboxCPUsIncluding(target)
 	if err != nil {
 		return err
 	}
 	// Add default vcpus for sandbox
 	sandboxVCPUs += s.hypervisor.HypervisorConfig().NumVCPUsF
 
-	sandboxMemoryByte, sandboxneedPodSwap, sandboxSwapByte := s.calculateSandboxMemory()
+	hconfig := s.hypervisor.HypervisorConfig()
+	fcMemoryHotplug := s.config.HypervisorType == FirecrackerHypervisor && hconfig.VirtioMem
+	sandboxMemoryByte, sandboxneedPodSwap, sandboxSwapByte, err := s.calculateSandboxMemoryIncluding(fcMemoryHotplug, target, limit)
+	if err != nil {
+		return err
+	}
 
 	// Add default / rsvd memory for sandbox.
-	hypervisorMemoryByteI64 := int64(s.hypervisor.HypervisorConfig().MemorySize) << utils.MibToBytesShift
+	hypervisorMemoryByteI64 := int64(hconfig.MemorySize) << utils.MibToBytesShift
 	hypervisorMemoryByte := uint64(hypervisorMemoryByteI64)
+	const bytesPerMiB = uint64(1) << utils.MibToBytesShift
+	if fcMemoryHotplug && sandboxMemoryByte > uint64(math.MaxUint32)*bytesPerMiB-hypervisorMemoryByte {
+		return fmt.Errorf("sandbox %q Firecracker memory target exceeds the range of MiB sizes", s.id)
+	}
 	sandboxMemoryByte += hypervisorMemoryByte
+	finalMemoryMB := uint32(sandboxMemoryByte >> utils.MibToBytesShift)
+	if fcMemoryHotplug && sandboxMemoryByte%bytesPerMiB != 0 {
+		finalMemoryMB++
+	}
 	if sandboxneedPodSwap {
 		sandboxSwapByte += hypervisorMemoryByteI64
 	}
@@ -2667,6 +3230,34 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 	}
 	s.Logger().Debugf("Sandbox CPUs: %d", newCPUs)
 
+	if fcMemoryHotplug {
+		// Firecracker validates the final target against its device region. Do
+		// not clamp it through the generic loop: at the cap it cannot progress.
+		if err := s.updateMemory(ctx, finalMemoryMB); err != nil {
+			return err
+		}
+	} else if err := s.updateMemoryInBatches(ctx, finalMemoryMB); err != nil {
+		return err
+	}
+
+	tmpfsMounts, err := s.prepareEphemeralMounts(finalMemoryMB)
+	if err != nil {
+		return err
+	}
+	if err := s.agent.updateEphemeralMounts(ctx, tmpfsMounts); err != nil {
+		// upgrade path: if runtime is newer version, but agent is old
+		// then ignore errUnimplemented
+		if grpcStatus.Convert(err).Code() == codes.Unimplemented {
+			s.Logger().Warnf("agent does not support updateMounts")
+			return nil
+		}
+		return err
+	}
+
+	return nil
+}
+
+func (s *Sandbox) updateMemoryInBatches(ctx context.Context, finalMemoryMB uint32) error {
 	// Update Memory --
 	// If we're using ACPI hotplug for memory, there's a limitation on the amount of memory which can be hotplugged at a single time.
 	// We must have enough free memory in the guest kernel to cover 64bytes per (4KiB) page of memory added for mem_map.
@@ -2677,9 +3268,7 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 	//
 	// If virtio-mem is being used, there isn't such a limitation - we can hotplug the maximum allowed memory at a single time.
 	//
-	newMemoryMB := uint32(sandboxMemoryByte >> utils.MibToBytesShift)
-	finalMemoryMB := newMemoryMB
-
+	var newMemoryMB uint32
 	hconfig := s.hypervisor.HypervisorConfig()
 
 	for {
@@ -2709,25 +3298,9 @@ func (s *Sandbox) updateResources(ctx context.Context) error {
 		}
 
 		if newMemoryMB == finalMemoryMB {
-			break
-		}
-	}
-
-	tmpfsMounts, err := s.prepareEphemeralMounts(finalMemoryMB)
-	if err != nil {
-		return err
-	}
-	if err := s.agent.updateEphemeralMounts(ctx, tmpfsMounts); err != nil {
-		// upgrade path: if runtime is newer version, but agent is old
-		// then ignore errUnimplemented
-		if grpcStatus.Convert(err).Code() == codes.Unimplemented {
-			s.Logger().Warnf("agent does not support updateMounts")
 			return nil
 		}
-		return err
 	}
-
-	return nil
 }
 
 func (s *Sandbox) prepareEphemeralMounts(memoryMB uint32) ([]*grpc.Storage, error) {
@@ -2801,29 +3374,38 @@ func (s *Sandbox) updateMemory(ctx context.Context, newMemoryMB uint32) error {
 	return nil
 }
 
-func (s *Sandbox) calculateSandboxMemory() (uint64, bool, int64) {
+func (s *Sandbox) calculateSandboxMemory(checkOverflow bool) (uint64, bool, int64, error) {
+	return s.calculateSandboxMemoryIncluding(checkOverflow, nil, nil)
+}
+
+func (s *Sandbox) calculateSandboxMemoryIncluding(checkOverflow bool, target *Container, limit *int64) (uint64, bool, int64, error) {
 	memorySandbox := uint64(0)
 	needPodSwap := false
 	swapSandbox := int64(0)
 	for _, c := range s.config.Containers {
 		// Do not hot add again non-running containers resources
-		if cont, ok := s.containers[c.ID]; ok && cont.state.State == types.StateStopped {
+		if cont := s.containers[c.ID]; cont != nil && cont != target && cont.state.State == types.StateStopped {
 			s.Logger().WithField("container", c.ID).Debug("Do not taking into account memory resources of not running containers")
 			continue
 		}
 
+		if target != nil && c.ID == target.id && limit != nil {
+			var memory specs.LinuxMemory
+			if c.Resources.Memory != nil {
+				memory = *c.Resources.Memory
+			}
+			memory.Limit = limit
+			c.Resources.Memory = &memory
+		}
 		if m := c.Resources.Memory; m != nil {
 			currentLimit := int64(0)
 			if m.Limit != nil && *m.Limit > 0 {
 				currentLimit = *m.Limit
+				if checkOverflow && uint64(currentLimit) > math.MaxUint64-memorySandbox {
+					return 0, false, 0, fmt.Errorf("sandbox %q Firecracker memory target overflows when adding container %q memory limit", s.id, c.ID)
+				}
 				memorySandbox += uint64(currentLimit)
 				s.Logger().WithField("memory limit", memorySandbox).Info("Memory Sandbox + Memory Limit ")
-			}
-
-			// Add hugepages memory
-			// HugepageLimit is uint64 - https://github.com/opencontainers/runtime-spec/blob/master/specs-go/config.go#L242
-			for _, l := range c.Resources.HugepageLimits {
-				memorySandbox += l.Limit
 			}
 
 			// Add swap
@@ -2843,18 +3425,32 @@ func (s *Sandbox) calculateSandboxMemory() (uint64, bool, int64) {
 				}
 			}
 		}
+		// OCI permits a hugepage limit without a Memory object. Keep the old
+		// behavior for backends not using Firecracker's checked sizing path.
+		if checkOverflow || c.Resources.Memory != nil {
+			for _, l := range c.Resources.HugepageLimits {
+				if checkOverflow && l.Limit > math.MaxUint64-memorySandbox {
+					return 0, false, 0, fmt.Errorf("sandbox %q Firecracker memory target overflows when adding container %q hugepage limit", s.id, c.ID)
+				}
+				memorySandbox += l.Limit
+			}
+		}
 	}
 
-	return memorySandbox, needPodSwap, swapSandbox
+	return memorySandbox, needPodSwap, swapSandbox, nil
 }
 
 func (s *Sandbox) calculateSandboxCPUs() (float32, error) {
+	return s.calculateSandboxCPUsIncluding(nil)
+}
+
+func (s *Sandbox) calculateSandboxCPUsIncluding(starting *Container) (float32, error) {
 	floatCPU := float32(0)
 	cpusetCount := int(0)
 
 	for _, c := range s.config.Containers {
 		// Do not hot add again non-running containers resources
-		if cont, ok := s.containers[c.ID]; ok && cont.state.State == types.StateStopped {
+		if cont := s.containers[c.ID]; cont != nil && cont != starting && cont.state.State == types.StateStopped {
 			s.Logger().WithField("container", c.ID).Debug("Do not taking into account CPU resources of not running containers")
 			continue
 		}

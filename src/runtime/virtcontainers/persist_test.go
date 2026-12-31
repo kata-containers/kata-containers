@@ -13,9 +13,89 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist"
+	persistapi "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/api"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestHypervisorConfigCPUTemplatePersistenceMapping(t *testing.T) {
+	const cpuTemplate = "T2"
+	sandbox := Sandbox{config: &SandboxConfig{
+		HypervisorConfig: HypervisorConfig{
+			CPUFeatures: "pmu=off",
+			CPUTemplate: cpuTemplate,
+		},
+	}}
+	var state persistapi.SandboxState
+
+	sandbox.dumpConfig(&state)
+	assert.Equal(t, "pmu=off", state.Config.HypervisorConfig.CPUFeatures)
+	assert.Equal(t, cpuTemplate, state.Config.HypervisorConfig.CPUTemplate)
+
+	loaded := HypervisorConfig{
+		CPUFeatures: state.Config.HypervisorConfig.CPUFeatures,
+		CPUTemplate: state.Config.HypervisorConfig.CPUTemplate,
+	}
+	assert.Equal(t, "pmu=off", loaded.CPUFeatures)
+	assert.Equal(t, cpuTemplate, loaded.CPUTemplate)
+}
+
+func TestVsockFSConfigPersistence(t *testing.T) {
+	id := "vsockfs-" + t.Name()
+	sandbox := Sandbox{config: &SandboxConfig{
+		KubeletRootDir: "/custom/kubelet",
+		HypervisorConfig: HypervisorConfig{
+			VsockFSDaemon: "/opt/kata/diod",
+		},
+	}}
+	var state persistapi.SandboxState
+	sandbox.dumpConfig(&state)
+	state.SandboxContainer = id
+	store, err := persist.GetDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Destroy(id)
+	if err := store.ToDisk(state, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadSandboxConfig(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "/opt/kata/diod", loaded.HypervisorConfig.VsockFSDaemon)
+	assert.Equal(t, "/custom/kubelet", loaded.KubeletRootDir)
+}
+
+func TestFirecrackerMemoryHotplugConfigPersistence(t *testing.T) {
+	id := t.Name()
+	sandbox := Sandbox{config: &SandboxConfig{
+		HypervisorType: FirecrackerHypervisor,
+		HypervisorConfig: HypervisorConfig{
+			VirtioMem:            true,
+			MemorySize:           512,
+			DefaultMaxMemorySize: 16384,
+		},
+	}}
+	var state persistapi.SandboxState
+	sandbox.dumpConfig(&state)
+	state.SandboxContainer = id
+	store, err := persist.GetDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Destroy(id)
+	if err := store.ToDisk(state, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadSandboxConfig(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.True(t, loaded.HypervisorConfig.VirtioMem)
+	assert.EqualValues(t, 512, loaded.HypervisorConfig.MemorySize)
+	assert.EqualValues(t, 16384, loaded.HypervisorConfig.DefaultMaxMemorySize)
+}
 
 func TestSandboxRestore(t *testing.T) {
 	var err error

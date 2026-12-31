@@ -1262,17 +1262,22 @@ func addAgentConfigOverrides(ocispec specs.Spec, config *vc.SandboxConfig) error
 func SandboxConfig(ocispec specs.Spec, runtime RuntimeConfig, bundlePath, cid string, detach, systemdCgroup bool) (vc.SandboxConfig, error) {
 	containerConfig, err := ContainerConfig(ocispec, bundlePath, cid, detach)
 	if err != nil {
-		return vc.SandboxConfig{}, err
+		return vc.SandboxConfig{}, fmt.Errorf("container configuration failed: %w", err)
 	}
 
 	shmSize, err := getShmSize(containerConfig)
 	if err != nil {
-		return vc.SandboxConfig{}, err
+		if ocispec.Annotations["io.containerd.checkpoint.restore"] == "true" && os.IsNotExist(err) {
+			shmSize = vc.DefaultShmSize
+			ociLog.WithError(err).Warn("restore shared memory source is unavailable; using default size")
+		} else {
+			return vc.SandboxConfig{}, fmt.Errorf("shared memory sizing failed: %w", err)
+		}
 	}
 
 	networkConfig, err := networkConfig(ocispec, cid, runtime)
 	if err != nil {
-		return vc.SandboxConfig{}, err
+		return vc.SandboxConfig{}, fmt.Errorf("network configuration failed: %w", err)
 	}
 
 	sandboxConfig := vc.SandboxConfig{
@@ -1327,7 +1332,7 @@ func SandboxConfig(ocispec specs.Spec, runtime RuntimeConfig, bundlePath, cid st
 	}
 
 	if err := addAnnotations(ocispec, &sandboxConfig, runtime); err != nil {
-		return vc.SandboxConfig{}, err
+		return vc.SandboxConfig{}, fmt.Errorf("sandbox annotations failed: %w", err)
 	}
 
 	// If we are utilizing static resource management for the sandbox, ensure that the hypervisor is started

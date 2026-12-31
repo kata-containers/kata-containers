@@ -14,6 +14,8 @@ type FcConfig struct {
 
 	MachineConfig *models.MachineConfiguration `json:"machine-config"`
 
+	MemoryHotplug *models.MemoryHotplugConfig `json:"memory-hotplug,omitempty"`
+
 	Vsock *models.Vsock `json:"vsock,omitempty"`
 
 	Logger *models.Logger `json:"logger,omitempty"`

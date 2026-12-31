@@ -119,18 +119,22 @@ func SetEphemeralStorageType(ociSpec specs.Spec, disableGuestEmptyDir bool, empt
 
 // CreateSandbox create a sandbox container
 func CreateSandbox(ctx context.Context, vci vc.VC, ociSpec specs.Spec, runtimeConfig oci.RuntimeConfig, rootFs vc.RootFs,
-	containerID, bundlePath string, disableOutput, systemdCgroup bool) (_ vc.VCSandbox, _ vc.Process, err error) {
+	containerID, bundlePath string, disableOutput, systemdCgroup bool, restoreConfig *vc.VMRestoreConfig) (_ vc.VCSandbox, _ vc.Process, err error) {
 	span, ctx := katatrace.Trace(ctx, nil, "CreateSandbox", createTracingTags)
 	katatrace.AddTags(span, "container_id", containerID)
 	defer span.End()
 
 	sandboxConfig, err := oci.SandboxConfig(ociSpec, runtimeConfig, bundlePath, containerID, disableOutput, systemdCgroup)
 	if err != nil {
+		if restoreConfig != nil {
+			return nil, vc.Process{}, fmt.Errorf("restore OCI sandbox configuration failed: %w", err)
+		}
 		return nil, vc.Process{}, err
 	}
 
 	// setup shared path in hypervisor config:
 	sandboxConfig.HypervisorConfig.SharedPath = vc.GetSharePath(containerID)
+	sandboxConfig.RestoreConfig = restoreConfig
 
 	if err := checkForFIPS(&sandboxConfig); err != nil {
 		return nil, vc.Process{}, err
@@ -140,6 +144,9 @@ func CreateSandbox(ctx context.Context, vci vc.VC, ociSpec specs.Spec, runtimeCo
 		if rootFs.Source != "" && !vc.HasOptionPrefix(rootFs.Options, vc.VirtualVolumePrefix) && !vc.IsErofsRootFS(rootFs) {
 			realPath, err := ResolvePath(rootFs.Source)
 			if err != nil {
+				if restoreConfig != nil {
+					return nil, vc.Process{}, fmt.Errorf("restore rootfs source resolution failed for %s: %w", rootFs.Source, err)
+				}
 				return nil, vc.Process{}, err
 			}
 			rootFs.Source = realPath
@@ -158,10 +165,23 @@ func CreateSandbox(ctx context.Context, vci vc.VC, ociSpec specs.Spec, runtimeCo
 		}
 	}
 
+	// A live checkpoint retains the source sandbox's network namespace path,
+	// which can point into /proc after the source sandbox process has exited.
+	// The restored VM needs a fresh host-side namespace owned by the new task.
+	if restoreConfig != nil && sandboxConfig.NetworkConfig.NetworkID != "" {
+		if _, statErr := os.Stat(sandboxConfig.NetworkConfig.NetworkID); os.IsNotExist(statErr) {
+			kataUtilsLogger.WithField("netns", sandboxConfig.NetworkConfig.NetworkID).Warn("restore source network namespace is unavailable; creating a new namespace")
+			sandboxConfig.NetworkConfig.NetworkID = ""
+		}
+	}
+
 	// Important to create the network namespace before the sandbox is
 	// created, because it is not responsible for the creation of the
 	// netns if it does not exist.
 	if err := SetupNetworkNamespace(&sandboxConfig.NetworkConfig); err != nil {
+		if restoreConfig != nil {
+			return nil, vc.Process{}, fmt.Errorf("restore network namespace setup failed: %w", err)
+		}
 		return nil, vc.Process{}, err
 	}
 
@@ -203,6 +223,9 @@ func CreateSandbox(ctx context.Context, vci vc.VC, ociSpec specs.Spec, runtimeCo
 		return nil
 	})
 	if err != nil {
+		if restoreConfig != nil {
+			return nil, vc.Process{}, fmt.Errorf("restore virtcontainers sandbox creation failed: %w", err)
+		}
 		return nil, vc.Process{}, err
 	}
 
@@ -245,6 +268,23 @@ func checkForFIPS(sandboxConfig *vc.SandboxConfig) error {
 	}
 
 	return nil
+}
+
+// AdoptRestoredContainer builds the host-side container configuration from OCI
+// and binds it to a workload already present in the restored guest.
+func AdoptRestoredContainer(ctx context.Context, sandbox vc.VCSandbox, ociSpec specs.Spec, containerID, bundlePath string, disableOutput bool, guestID string) (vc.Process, error) {
+	delete(ociSpec.Annotations, vcAnnotations.Policy)
+	delete(ociSpec.Annotations, vcAnnotations.Initdata)
+
+	contConfig, err := oci.ContainerConfig(ociSpec, bundlePath, containerID, disableOutput)
+	if err != nil {
+		return vc.Process{}, err
+	}
+	c, err := sandbox.AdoptRestoredContainer(ctx, contConfig, guestID)
+	if err != nil {
+		return vc.Process{}, err
+	}
+	return c.Process(), nil
 }
 
 // CreateContainer create a container

@@ -65,6 +65,10 @@ func (m *mockHypervisor) SaveVM() error {
 	return nil
 }
 
+func (m *mockHypervisor) RestoreVM(ctx context.Context, resume bool) error {
+	return nil
+}
+
 func (m *mockHypervisor) AddDevice(ctx context.Context, devInfo interface{}, devType DeviceType) error {
 	return nil
 }

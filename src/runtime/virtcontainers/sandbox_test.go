@@ -22,9 +22,12 @@ import (
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/drivers"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
+	deviceManager "github.com/kata-containers/kata-containers/src/runtime/pkg/device/manager"
 	ktu "github.com/kata-containers/kata-containers/src/runtime/pkg/katatestutils"
 	exp "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/experimental"
+	persistapi "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/api"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/persist/fs"
+	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/agent/protocols/grpc"
 
 	vcAnnotations "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/annotations"
 	"github.com/kata-containers/kata-containers/src/runtime/virtcontainers/types"
@@ -95,6 +98,487 @@ func testCreateSandbox(t *testing.T, id string,
 	}
 
 	return sandbox, nil
+}
+
+func TestRestoreContainerStatesDefaultsToRunning(t *testing.T) {
+	assert := assert.New(t)
+
+	s := &Sandbox{
+		ctx:   context.Background(),
+		id:    testSandboxID,
+		store: &mockPersistDriver{},
+		config: &SandboxConfig{
+			Containers: []ContainerConfig{{ID: testContainerID}},
+		},
+		containers: make(map[string]*Container),
+	}
+
+	err := s.restoreContainerStates()
+	assert.NoError(err)
+
+	c, ok := s.containers[testContainerID]
+	assert.True(ok)
+	assert.Equal(types.StateRunning, c.state.State)
+	assert.Equal(testContainerID, c.process.Token)
+	assert.Equal(-1, c.process.Pid)
+}
+
+func TestRestoreContainerStatesDoesNotAssignPendingGuestIDToInfra(t *testing.T) {
+	assert := assert.New(t)
+	guestContainerID := "checkpoint-container"
+
+	s := &Sandbox{
+		ctx:   context.Background(),
+		id:    testSandboxID,
+		store: &mockPersistDriver{},
+		config: &SandboxConfig{
+			Containers: []ContainerConfig{{ID: testContainerID}},
+			RestoreConfig: &VMRestoreConfig{
+				PendingWorkloadGuestID: guestContainerID,
+				DeferWorkloadAdoption:  true,
+			},
+		},
+		containers: make(map[string]*Container),
+	}
+
+	err := s.restoreContainerStates()
+	assert.NoError(err)
+
+	c := s.containers[testContainerID]
+	assert.Equal(testContainerID, c.agentContainerID())
+	assert.Equal(testContainerID, c.process.Token)
+}
+
+func TestAdoptRestoredContainerIdentityAndOneTimePolicy(t *testing.T) {
+	assert := assert.New(t)
+	const guestID = "checkpoint-container"
+	store := &mockPersistDriver{}
+	network, err := NewNetwork(&NetworkConfig{DisableNewNetwork: true})
+	assert.NoError(err)
+	s := &Sandbox{
+		ctx:                    context.Background(),
+		id:                     testSandboxID,
+		store:                  store,
+		config:                 &SandboxConfig{},
+		containers:             make(map[string]*Container),
+		hypervisor:             &mockHypervisor{},
+		network:                network,
+		devManager:             deviceManager.NewDeviceManager("", false, "", 0, nil),
+		pendingWorkloadGuestID: guestID,
+	}
+
+	_, err = s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: "mismatch"}, "wrong-id")
+	assert.ErrorContains(err, "mismatch")
+
+	adopted, err := s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: testContainerID}, guestID)
+	assert.NoError(err)
+	container := adopted.(*Container)
+	assert.Equal(testContainerID, container.ID())
+	assert.Equal(guestID, container.agentContainerID())
+	assert.Equal(guestID, container.Process().Token)
+	assert.Equal(types.StateRunning, container.state.State)
+	assert.Equal(guestID, s.adoptedWorkloadGuestID)
+	assert.Equal(guestID, store.lastSandboxState.PendingWorkloadGuestID)
+	assert.Equal(guestID, store.lastSandboxState.AdoptedWorkloadGuestID)
+	assert.Equal(guestID, store.lastContainerStates[testContainerID].GuestID)
+
+	_, err = s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: "second-task"}, guestID)
+	assert.ErrorContains(err, "already been adopted")
+}
+
+func TestAdoptRestoredContainerRequiresPendingIdentity(t *testing.T) {
+	s := &Sandbox{config: &SandboxConfig{}, containers: make(map[string]*Container)}
+	_, err := s.AdoptRestoredContainer(context.Background(), ContainerConfig{ID: testContainerID}, "guest")
+	assert.ErrorContains(t, err, "no restored workload is pending")
+}
+
+func TestResolveVMRestoreSnapshotPathsRejectsEmptySourcePath(t *testing.T) {
+	assert := assert.New(t)
+
+	_, _, err := ResolveVMRestoreSnapshotPaths("")
+	assert.Error(err)
+	assert.Contains(err.Error(), "missing restore source path")
+}
+
+func TestResolveVMRestoreSnapshotPathsSuccess(t *testing.T) {
+	assert := assert.New(t)
+
+	dir := t.TempDir()
+	memoryPath := filepath.Join(dir, "memory")
+	statePath := filepath.Join(dir, "state")
+	assert.NoError(os.WriteFile(memoryPath, []byte("memory"), 0o600))
+	assert.NoError(os.WriteFile(statePath, []byte("state"), 0o600))
+
+	gotMemoryPath, gotStatePath, err := ResolveVMRestoreSnapshotPaths(dir)
+	assert.NoError(err)
+	assert.Equal(memoryPath, gotMemoryPath)
+	assert.Equal(statePath, gotStatePath)
+}
+
+func TestRestoreVMMissingRestoreConfig(t *testing.T) {
+	assert := assert.New(t)
+
+	s := &Sandbox{
+		ctx:    context.Background(),
+		id:     testSandboxID,
+		config: &SandboxConfig{},
+	}
+
+	err := s.restoreVM(context.Background(), nil)
+	assert.Error(err)
+	assert.Contains(err.Error(), "missing restore configuration")
+}
+
+func TestRestoreVMRejectsUnsupportedHypervisor(t *testing.T) {
+	assert := assert.New(t)
+
+	s := &Sandbox{
+		ctx: context.Background(),
+		id:  testSandboxID,
+		config: &SandboxConfig{
+			HypervisorType: QemuHypervisor,
+			RestoreConfig:  &VMRestoreConfig{SourcePath: t.TempDir()},
+		},
+	}
+
+	err := s.restoreVM(context.Background(), nil)
+	assert.Error(err)
+	assert.Contains(err.Error(), "VM restore is not supported for hypervisor")
+}
+
+func TestRestoreVMRejectsMissingMemorySnapshot(t *testing.T) {
+	assert := assert.New(t)
+
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state")
+	err := os.WriteFile(statePath, []byte("state"), 0o600)
+	assert.NoError(err)
+
+	s := &Sandbox{
+		ctx: context.Background(),
+		id:  testSandboxID,
+		config: &SandboxConfig{
+			HypervisorType: FirecrackerHypervisor,
+			RestoreConfig:  &VMRestoreConfig{SourcePath: dir},
+		},
+	}
+
+	err = s.restoreVM(context.Background(), nil)
+	assert.Error(err)
+	assert.Contains(err.Error(), "restore snapshot memory file")
+}
+
+func TestRestoreVMRejectsMissingStateSnapshot(t *testing.T) {
+	assert := assert.New(t)
+
+	dir := t.TempDir()
+	memoryPath := filepath.Join(dir, "memory")
+	err := os.WriteFile(memoryPath, []byte("memory"), 0o600)
+	assert.NoError(err)
+
+	s := &Sandbox{
+		ctx: context.Background(),
+		id:  testSandboxID,
+		config: &SandboxConfig{
+			HypervisorType: FirecrackerHypervisor,
+			RestoreConfig:  &VMRestoreConfig{SourcePath: dir},
+		},
+	}
+
+	err = s.restoreVM(context.Background(), nil)
+	assert.Error(err)
+	assert.Contains(err.Error(), "restore snapshot state file")
+}
+
+type countingAgent struct {
+	*mockAgent
+	startSandboxCalls int
+}
+
+func (a *countingAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {
+	a.startSandboxCalls++
+	return nil
+}
+
+type restoreTrackingAgent struct {
+	*mockAgent
+	setAgentURLCalls     int
+	getGuestDetailsCalls int
+}
+
+func (a *restoreTrackingAgent) setAgentURL() error {
+	a.setAgentURLCalls++
+	return nil
+}
+
+func (a *restoreTrackingAgent) getGuestDetails(context.Context, *grpc.GuestDetailsRequest) (*grpc.GuestDetailsResponse, error) {
+	a.getGuestDetailsCalls++
+	return &grpc.GuestDetailsResponse{
+		MemBlockSizeBytes:      1 << 20,
+		AgentDetails:           &grpc.AgentDetails{SupportsSeccomp: true},
+		SupportMemHotplugProbe: true,
+	}, nil
+}
+
+type restoreTrackingHypervisor struct {
+	*mockHypervisor
+	startCalls          int
+	restoreTargetCalls  int
+	restoreCalls        int
+	stopCalls           int
+	restoreErr          error
+	restoreMemoryPath   string
+	restoreStatePath    string
+	resumeArgs          []bool
+	lifecycleOperations []string
+}
+
+func (h *restoreTrackingHypervisor) StartVM(ctx context.Context, timeout int) error {
+	h.startCalls++
+	h.lifecycleOperations = append(h.lifecycleOperations, "start")
+	return h.mockHypervisor.StartVM(ctx, timeout)
+}
+
+func (h *restoreTrackingHypervisor) StartVMForRestore(ctx context.Context, timeout int, memoryPath, devicesStatePath string) error {
+	h.restoreTargetCalls++
+	h.restoreMemoryPath = memoryPath
+	h.restoreStatePath = devicesStatePath
+	h.lifecycleOperations = append(h.lifecycleOperations, "restore-target")
+	return nil
+}
+
+func (h *restoreTrackingHypervisor) RestoreVM(ctx context.Context, resume bool) error {
+	h.restoreCalls++
+	h.resumeArgs = append(h.resumeArgs, resume)
+	h.lifecycleOperations = append(h.lifecycleOperations, "load-snapshot")
+	return h.restoreErr
+}
+
+func (h *restoreTrackingHypervisor) StopVM(ctx context.Context, waitOnly bool) error {
+	h.stopCalls++
+	h.lifecycleOperations = append(h.lifecycleOperations, "stop")
+	return h.mockHypervisor.StopVM(ctx, waitOnly)
+}
+
+type mockPersistDriver struct {
+	toDiskCalls         int
+	lastSandboxState    persistapi.SandboxState
+	lastContainerStates map[string]persistapi.ContainerState
+}
+
+func (m *mockPersistDriver) ToDisk(ss persistapi.SandboxState, cs map[string]persistapi.ContainerState) error {
+	m.toDiskCalls++
+	m.lastSandboxState = ss
+	m.lastContainerStates = cs
+	return nil
+}
+
+func (m *mockPersistDriver) FromDisk(sid string) (persistapi.SandboxState, map[string]persistapi.ContainerState, error) {
+	return persistapi.SandboxState{}, nil, nil
+}
+
+func (m *mockPersistDriver) Destroy(sid string) error {
+	return nil
+}
+
+func (m *mockPersistDriver) Lock(sid string, exclusive bool) (func() error, error) {
+	return func() error { return nil }, nil
+}
+
+func (m *mockPersistDriver) RunStoragePath() string {
+	return ""
+}
+
+func (m *mockPersistDriver) RunVMStoragePath() string {
+	return ""
+}
+
+func TestRestoreVMSuccess(t *testing.T) {
+	assert := assert.New(t)
+
+	dir := t.TempDir()
+	memoryPath := filepath.Join(dir, "memory")
+	statePath := filepath.Join(dir, "state")
+	assert.NoError(os.WriteFile(memoryPath, []byte("memory"), 0o600))
+	assert.NoError(os.WriteFile(statePath, []byte("state"), 0o600))
+
+	network, err := NewNetwork(&NetworkConfig{DisableNewNetwork: true})
+	assert.NoError(err)
+
+	hypervisor := &restoreTrackingHypervisor{mockHypervisor: &mockHypervisor{}}
+	agent := &restoreTrackingAgent{mockAgent: &mockAgent{}}
+	store := &mockPersistDriver{}
+
+	s := &Sandbox{
+		ctx:        context.Background(),
+		id:         testSandboxID,
+		agent:      agent,
+		hypervisor: hypervisor,
+		network:    network,
+		store:      store,
+		devManager: manager.NewDeviceManager(config.VirtioSCSI, false, "", 0, nil),
+		containers: make(map[string]*Container),
+		state: types.SandboxState{
+			BlockIndexMap: make(map[int]struct{}),
+		},
+		config: &SandboxConfig{
+			HypervisorType: FirecrackerHypervisor,
+			HypervisorConfig: HypervisorConfig{
+				MemorySize: 1,
+			},
+			RestoreConfig: &VMRestoreConfig{
+				SourcePath:             dir,
+				PendingWorkloadGuestID: "checkpoint-workload",
+				DeferWorkloadAdoption:  true,
+			},
+			Containers: []ContainerConfig{{ID: testContainerID}},
+		},
+	}
+
+	err = s.restoreVM(context.Background(), nil)
+	assert.NoError(err)
+	assert.Equal(0, hypervisor.startCalls)
+	assert.Equal(1, hypervisor.restoreTargetCalls)
+	assert.Equal(memoryPath, hypervisor.restoreMemoryPath)
+	assert.Equal(statePath, hypervisor.restoreStatePath)
+	assert.Equal(1, hypervisor.restoreCalls)
+	assert.Equal([]bool{true}, hypervisor.resumeArgs)
+	assert.Equal([]string{"restore-target", "load-snapshot"}, hypervisor.lifecycleOperations)
+	assert.Equal(1, agent.setAgentURLCalls)
+	assert.Equal(1, agent.getGuestDetailsCalls)
+	assert.Equal(types.StateRunning, s.state.State)
+	assert.Equal(uint32(1), s.state.GuestMemoryBlockSizeMB)
+	assert.True(s.state.GuestMemoryHotplugProbe)
+	assert.True(s.seccompSupported)
+	assert.Equal(1, store.toDiskCalls)
+	assert.Equal(string(types.StateRunning), store.lastSandboxState.State)
+	assert.Equal("checkpoint-workload", store.lastSandboxState.PendingWorkloadGuestID)
+	assert.Empty(store.lastSandboxState.AdoptedWorkloadGuestID)
+
+	containerState, ok := store.lastContainerStates[testContainerID]
+	assert.True(ok)
+	assert.Equal(string(types.StateRunning), containerState.State)
+
+	c, ok := s.containers[testContainerID]
+	assert.True(ok)
+	assert.Equal(types.StateRunning, c.state.State)
+	assert.Equal(testContainerID, c.process.Token)
+	assert.Equal(-1, c.process.Pid)
+}
+
+func TestRestoreVMStopsTargetAfterLoadSnapshotFailure(t *testing.T) {
+	assert := assert.New(t)
+
+	dir := t.TempDir()
+	memoryPath := filepath.Join(dir, "memory")
+	statePath := filepath.Join(dir, "state")
+	assert.NoError(os.WriteFile(memoryPath, []byte("memory"), 0o600))
+	assert.NoError(os.WriteFile(statePath, []byte("state"), 0o600))
+
+	network, err := NewNetwork(&NetworkConfig{DisableNewNetwork: true})
+	assert.NoError(err)
+
+	hypervisor := &restoreTrackingHypervisor{
+		mockHypervisor: &mockHypervisor{},
+		restoreErr:     fmt.Errorf("load snapshot failed"),
+	}
+	s := &Sandbox{
+		ctx:        context.Background(),
+		id:         testSandboxID,
+		hypervisor: hypervisor,
+		network:    network,
+		config: &SandboxConfig{
+			HypervisorType: FirecrackerHypervisor,
+			RestoreConfig:  &VMRestoreConfig{SourcePath: dir},
+		},
+	}
+
+	err = s.restoreVM(context.Background(), nil)
+	assert.Error(err)
+	assert.Equal(1, hypervisor.stopCalls)
+	assert.Equal([]string{"restore-target", "load-snapshot", "stop"}, hypervisor.lifecycleOperations)
+}
+
+func TestStartVMRestoreSkipsAgentStartSandbox(t *testing.T) {
+	assert := assert.New(t)
+
+	network, err := NewNetwork(&NetworkConfig{DisableNewNetwork: true})
+	assert.NoError(err)
+
+	agent := &countingAgent{mockAgent: &mockAgent{}}
+	s := &Sandbox{
+		ctx:        context.Background(),
+		id:         testSandboxID,
+		agent:      agent,
+		hypervisor: &mockHypervisor{},
+		network:    network,
+		config: &SandboxConfig{
+			HypervisorType: MockHypervisor,
+			HypervisorConfig: HypervisorConfig{
+				MemorySize: 1,
+			},
+			RestoreConfig: &VMRestoreConfig{SourcePath: t.TempDir()},
+		},
+	}
+
+	err = s.startVM(context.Background(), nil)
+	assert.NoError(err)
+	assert.Equal(0, agent.startSandboxCalls)
+}
+
+func TestSaveVMInjectsFirecrackerSnapshotPaths(t *testing.T) {
+	assert := assert.New(t)
+
+	rootDir := t.TempDir()
+	fs.EnableMockTesting(rootDir)
+	defer fs.EnableMockTesting("")
+
+	store, err := fs.MockAutoInit()
+	assert.NoError(err)
+
+	hypervisor := &mockHypervisor{}
+	s := &Sandbox{
+		id:         testSandboxID,
+		hypervisor: hypervisor,
+		store:      store,
+		config: &SandboxConfig{
+			HypervisorType: FirecrackerHypervisor,
+			HypervisorConfig: HypervisorConfig{
+				MemorySize: 1,
+			},
+		},
+	}
+
+	err = s.SaveVM()
+	assert.NoError(err)
+	assert.Equal(filepath.Join(store.RunVMStoragePath(), testSandboxID, "memory"), s.config.HypervisorConfig.MemoryPath)
+	assert.Equal(filepath.Join(store.RunVMStoragePath(), testSandboxID, "state"), s.config.HypervisorConfig.DevicesStatePath)
+	assert.Equal(s.config.HypervisorConfig.MemoryPath, hypervisor.config.MemoryPath)
+	assert.Equal(s.config.HypervisorConfig.DevicesStatePath, hypervisor.config.DevicesStatePath)
+}
+
+func TestStatusUsesHypervisorSnapshotPaths(t *testing.T) {
+	configuredMemory := filepath.Join(t.TempDir(), "configured-memory")
+	configuredState := filepath.Join(t.TempDir(), "configured-state")
+	actualMemory := filepath.Join(t.TempDir(), "actual-memory")
+	actualState := filepath.Join(t.TempDir(), "actual-state")
+
+	hypervisor := &mockHypervisor{config: HypervisorConfig{
+		MemoryPath:       actualMemory,
+		DevicesStatePath: actualState,
+	}}
+	s := &Sandbox{
+		id:         testSandboxID,
+		hypervisor: hypervisor,
+		config: &SandboxConfig{HypervisorConfig: HypervisorConfig{
+			MemoryPath:       configuredMemory,
+			DevicesStatePath: configuredState,
+		}},
+	}
+
+	status := s.Status()
+	assert.Equal(t, actualMemory, status.HypervisorConfig.MemoryPath)
+	assert.Equal(t, actualState, status.HypervisorConfig.DevicesStatePath)
 }
 
 func TestCreateEmptySandbox(t *testing.T) {
@@ -295,7 +779,8 @@ func TestCalculateSandboxMem(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sandbox.config.Containers = tt.containers
-			mem, needSwap, swap := sandbox.calculateSandboxMemory()
+			mem, needSwap, swap, err := sandbox.calculateSandboxMemory(false)
+			assert.NoError(t, err)
 			assert.Equal(t, mem, tt.want)
 			assert.Equal(t, needSwap, false)
 			assert.Equal(t, swap, int64(0))
@@ -370,7 +855,8 @@ func TestCalculateSandboxMemHandlesNegativeLimits(t *testing.T) {
 	container.Resources.Memory = &specs.LinuxMemory{Limit: &limit}
 
 	sandbox.config.Containers = []ContainerConfig{container}
-	mem, needSwap, swap := sandbox.calculateSandboxMemory()
+	mem, needSwap, swap, err := sandbox.calculateSandboxMemory(false)
+	assert.NoError(t, err)
 	assert.Equal(t, mem, uint64(0))
 	assert.Equal(t, needSwap, false)
 	assert.Equal(t, swap, int64(0))
@@ -997,6 +1483,41 @@ func TestDeleteContainer(t *testing.T) {
 
 	_, err = s.DeleteContainer(context.Background(), contID)
 	assert.Nil(t, err, "Failed to delete container %s in sandbox %s: %v", contID, s.ID(), err)
+}
+
+func TestDeleteContainerAfterExit(t *testing.T) {
+	// Regression test: a container whose processes have exited stays in the
+	// Running state at the virtcontainers level (only the shim's task status
+	// is updated). Deleting it must succeed, otherwise the shim reports
+	// "Container not ready or stopped, impossible to delete", containerd
+	// defers the TaskExit event through its backoff, and the next pod
+	// container start is delayed (most visibly for an init container).
+	s, err := testCreateSandbox(t, testSandboxID, MockHypervisor, newHypervisorConfig(nil, nil), NetworkConfig{}, nil, nil)
+	assert.Nil(t, err, "VirtContainers should not allow empty sandboxes")
+	defer cleanUp()
+
+	contID := "999"
+	contConfig := newTestContainerConfigNoop(contID)
+	_, err = s.CreateContainer(context.Background(), contConfig)
+	assert.Nil(t, err, "Failed to create container %+v in sandbox %+v: %v", contConfig, s, err)
+
+	err = s.Start(context.Background())
+	assert.Nil(t, err, "Failed to start sandbox: %v", err)
+
+	_, err = s.StartContainer(context.Background(), contID)
+	assert.Nil(t, err, "Failed to start container %s: %v", contID, err)
+
+	// In this mock the container is left in the Running state, mirroring what
+	// the shim observes after the task exits; Delete must still succeed.
+	c, err := s.findContainer(contID)
+	assert.Nil(t, err, "Failed to find container %s: %v", contID, err)
+	assert.Equal(t, types.StateRunning, c.state.State, "container should be running before delete")
+
+	_, err = s.DeleteContainer(context.Background(), contID)
+	assert.Nil(t, err, "Failed to delete exited container %s in sandbox %s: %v", contID, s.ID(), err)
+
+	_, err = s.findContainer(contID)
+	assert.NotNil(t, err, "Deleted container must be removed from the sandbox")
 }
 
 func TestStartContainer(t *testing.T) {

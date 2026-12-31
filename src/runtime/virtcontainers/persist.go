@@ -37,6 +37,10 @@ func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistap
 	ss.State = string(s.state.State)
 	ss.SandboxCgroupPath = s.state.SandboxCgroupPath
 	ss.OverheadCgroupPath = s.state.OverheadCgroupPath
+	ss.GuestSandboxID = s.guestSandboxID
+	ss.PendingWorkloadGuestID = s.pendingWorkloadGuestID
+	ss.PendingWorkloadInitExecToken = s.pendingWorkloadInitExecToken
+	ss.AdoptedWorkloadGuestID = s.adoptedWorkloadGuestID
 
 	for id, cont := range s.containers {
 		state := persistapi.ContainerState{}
@@ -49,6 +53,7 @@ func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistap
 			FsType:        cont.state.Fstype,
 		}
 		state.CgroupPath = cont.state.CgroupPath
+		state.GuestID = cont.guestID
 		cs[id] = state
 	}
 
@@ -192,6 +197,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		DisableGuestSeccomp: sconfig.DisableGuestSeccomp,
 		EnableVCPUsPinning:  sconfig.EnableVCPUsPinning,
 		GuestSeLinuxLabel:   sconfig.GuestSeLinuxLabel,
+		KubeletRootDir:      sconfig.KubeletRootDir,
 	}
 
 	ss.Config.SandboxBindMounts = append(ss.Config.SandboxBindMounts, sconfig.SandboxBindMounts...)
@@ -204,6 +210,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		NumVCPUsF:                     sconfig.HypervisorConfig.NumVCPUsF,
 		DefaultMaxVCPUs:               sconfig.HypervisorConfig.DefaultMaxVCPUs,
 		MemorySize:                    sconfig.HypervisorConfig.MemorySize,
+		DefaultMaxMemorySize:          sconfig.HypervisorConfig.DefaultMaxMemorySize,
 		DefaultBridges:                sconfig.HypervisorConfig.DefaultBridges,
 		Msize9p:                       sconfig.HypervisorConfig.Msize9p,
 		MemSlots:                      sconfig.HypervisorConfig.MemSlots,
@@ -216,6 +223,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		FirmwarePath:                  sconfig.HypervisorConfig.FirmwarePath,
 		MachineAccelerators:           sconfig.HypervisorConfig.MachineAccelerators,
 		CPUFeatures:                   sconfig.HypervisorConfig.CPUFeatures,
+		CPUTemplate:                   sconfig.HypervisorConfig.CPUTemplate,
 		HypervisorPath:                sconfig.HypervisorConfig.HypervisorPath,
 		HypervisorPathList:            sconfig.HypervisorConfig.HypervisorPathList,
 		JailerPath:                    sconfig.HypervisorConfig.JailerPath,
@@ -228,6 +236,7 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 		EntropySource:                 sconfig.HypervisorConfig.EntropySource,
 		EntropySourceList:             sconfig.HypervisorConfig.EntropySourceList,
 		SharedFS:                      sconfig.HypervisorConfig.SharedFS,
+		VsockFSDaemon:                 sconfig.HypervisorConfig.VsockFSDaemon,
 		VirtioFSDaemon:                sconfig.HypervisorConfig.VirtioFSDaemon,
 		VirtioFSDaemonList:            sconfig.HypervisorConfig.VirtioFSDaemonList,
 		VirtioFSCache:                 sconfig.HypervisorConfig.VirtioFSCache,
@@ -281,6 +290,32 @@ func (s *Sandbox) Save() error {
 		cs = make(map[string]persistapi.ContainerState)
 	)
 
+	// Serialize the state dump against concurrent mutation of s.containers.
+	//
+	// The dump* helpers below iterate s.containers (dumpState, dumpDevices,
+	// dumpProcess, dumpMounts) and were previously unprotected. A container
+	// exiting on its own drives StopContainer -> storeSandbox -> Save while
+	// another goroutine may concurrently add or remove entries. Go reports
+	// that as "fatal error: concurrent map iteration and map write", which is
+	// NOT recoverable: the shim process dies outright, taking the Firecracker
+	// VM with it. The caller then sees a deleted task and a dead sandbox
+	// (exit_status=255), and for an init container the workload container is
+	// never created - surfacing as a sandbox stuck in PodInitializing and an
+	// eventual 503.
+	//
+	// persistLock is a dedicated mutex, deliberately separate from the
+	// embedded sync.Mutex that guards the rest of the Sandbox. Several
+	// callers already hold s.Mutex when they reach storeSandbox (for example
+	// AdoptRestoredContainer), so reusing that lock here would deadlock: it
+	// is not re-entrant. A separate lock keeps Save safe to call from any
+	// caller and only serializes the snapshot itself.
+	//
+	// Taking it here (once per Save) rather than per helper also keeps the
+	// snapshot consistent: a mutation between two dumps would otherwise
+	// produce a torn state file.
+	s.persistLock.Lock()
+	defer s.persistLock.Unlock()
+
 	s.dumpVersion(&ss)
 	s.dumpState(&ss, cs)
 	s.dumpHypervisor(&ss)
@@ -306,9 +341,14 @@ func (s *Sandbox) loadState(ss persistapi.SandboxState) {
 	s.state.SandboxCgroupPath = ss.SandboxCgroupPath
 	s.state.OverheadCgroupPath = ss.OverheadCgroupPath
 	s.state.GuestMemoryHotplugProbe = ss.GuestMemoryHotplugProbe
+	s.guestSandboxID = ss.GuestSandboxID
+	s.pendingWorkloadGuestID = ss.PendingWorkloadGuestID
+	s.pendingWorkloadInitExecToken = ss.PendingWorkloadInitExecToken
+	s.adoptedWorkloadGuestID = ss.AdoptedWorkloadGuestID
 }
 
 func (c *Container) loadContState(cs persistapi.ContainerState) {
+	c.guestID = cs.GuestID
 	c.state = types.ContainerState{
 		State:         types.StateString(cs.State),
 		BlockDeviceID: cs.Rootfs.BlockDeviceID,
@@ -434,6 +474,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		DisableGuestSeccomp: savedConf.DisableGuestSeccomp,
 		EnableVCPUsPinning:  savedConf.EnableVCPUsPinning,
 		GuestSeLinuxLabel:   savedConf.GuestSeLinuxLabel,
+		KubeletRootDir:      savedConf.KubeletRootDir,
 	}
 	sconfig.SandboxBindMounts = append(sconfig.SandboxBindMounts, savedConf.SandboxBindMounts...)
 
@@ -446,6 +487,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		NumVCPUsF:                     hconf.NumVCPUsF,
 		DefaultMaxVCPUs:               hconf.DefaultMaxVCPUs,
 		MemorySize:                    hconf.MemorySize,
+		DefaultMaxMemorySize:          hconf.DefaultMaxMemorySize,
 		DefaultBridges:                hconf.DefaultBridges,
 		Msize9p:                       hconf.Msize9p,
 		MemSlots:                      hconf.MemSlots,
@@ -458,6 +500,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		FirmwarePath:                  hconf.FirmwarePath,
 		MachineAccelerators:           hconf.MachineAccelerators,
 		CPUFeatures:                   hconf.CPUFeatures,
+		CPUTemplate:                   hconf.CPUTemplate,
 		HypervisorPath:                hconf.HypervisorPath,
 		HypervisorPathList:            hconf.HypervisorPathList,
 		JailerPath:                    hconf.JailerPath,
@@ -470,6 +513,7 @@ func loadSandboxConfig(id string) (*SandboxConfig, error) {
 		EntropySource:                 hconf.EntropySource,
 		EntropySourceList:             hconf.EntropySourceList,
 		SharedFS:                      hconf.SharedFS,
+		VsockFSDaemon:                 hconf.VsockFSDaemon,
 		VirtioFSDaemon:                hconf.VirtioFSDaemon,
 		VirtioFSDaemonList:            hconf.VirtioFSDaemonList,
 		VirtioFSCache:                 hconf.VirtioFSCache,

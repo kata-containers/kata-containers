@@ -356,6 +356,10 @@ type Container struct {
 
 	process Process
 
+	// guestID is the kata-agent container ID. During VM restore it remains the
+	// checkpoint ID while id is the new containerd task ID.
+	guestID string
+
 	rootFs RootFs
 
 	systemMountsInfo SystemMountsInfo
@@ -363,6 +367,16 @@ type Container struct {
 
 // ID returns the container identifier string.
 func (c *Container) ID() string {
+	return c.id
+}
+
+// agentContainerID returns the identity understood by the kata-agent. A VM
+// restore may receive a new containerd task ID while the restored agent keeps
+// the container ID captured in the VM snapshot.
+func (c *Container) agentContainerID() string {
+	if c.guestID != "" {
+		return c.guestID
+	}
 	return c.id
 }
 
@@ -508,6 +522,7 @@ func (c *Container) mountSharedDirMounts(ctx context.Context, sharedDirMounts, i
 			ignoredMounts[m.Source] = Mount{Source: m.Source}
 			continue
 		}
+		storages = append(storages, sharedFile.volumeStorages...)
 		sharedDirMount := Mount{
 			Source:      sharedFile.guestPath,
 			Destination: m.Destination,
@@ -558,10 +573,20 @@ func (c *Container) mountSharedDirMounts(ctx context.Context, sharedDirMounts, i
 	return storages, nil
 }
 
-func (c *Container) unmountHostMounts(ctx context.Context) error {
+func (c *Container) unmountHostMounts(ctx context.Context) (retErr error) {
 	span, ctx := katatrace.Trace(ctx, c.Logger(), "unmountHostMounts", containerTracingTags, map[string]string{"container_id": c.id})
 	defer span.End()
 
+	if sharer, ok := c.sandbox.fsShare.(interface {
+		UnshareContainer(context.Context, string) error
+	}); ok {
+		defer func() {
+			if err := sharer.UnshareContainer(ctx, c.id); err != nil {
+				c.Logger().WithError(err).Warn("failed to stop vsock fs exports")
+				retErr = errors.Join(retErr, err)
+			}
+		}()
+	}
 	unmountFunc := func(m Mount) (err error) {
 		span, _ := katatrace.Trace(ctx, c.Logger(), "unmount", containerTracingTags, map[string]string{"container_id": c.id, "host-path": m.HostPath})
 		defer func() {
@@ -1543,9 +1568,30 @@ func (c *Container) create(ctx context.Context) (err error) {
 }
 
 func (c *Container) delete(ctx context.Context) error {
-	if c.state.State != types.StateReady &&
-		c.state.State != types.StateStopped {
-		return fmt.Errorf("Container not ready or stopped, impossible to delete")
+	switch c.state.State {
+	case types.StateReady, types.StateStopped:
+		// Container never started, or already stopped: nothing to clean up
+		// beyond removing it from the sandbox.
+	case types.StateRunning, types.StatePaused:
+		// A container whose processes have all exited is never moved to
+		// StateStopped by virtcontainers itself. The shim observes the exit
+		// through WaitProcess and only updates its own task status, leaving
+		// c.state.State at Running (or Paused). Rejecting the delete here
+		// makes the shim fail Delete() with "Container not ready or stopped,
+		// impossible to delete"; containerd wraps that as "failed to stop
+		// container" and defers the TaskExit event through its event
+		// backoff, which stalls the next pod container (for an init
+		// container: the whole remaining pod startup).
+		//
+		// Run the stop path to release the guest-side resources (drives,
+		// devices, mounts) and record the stopped state. force is set
+		// because the process already exited, so the state transition must
+		// not be the thing that fails us.
+		if err := c.stop(ctx, true); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("Container in state %q, impossible to delete", c.state.State)
 	}
 
 	// Remove the container from sandbox structure
@@ -1591,6 +1637,10 @@ func (c *Container) start(ctx context.Context) error {
 		return err
 	}
 
+	if c.state.State == types.StateRunning {
+		return nil
+	}
+
 	if c.state.State != types.StateReady &&
 		c.state.State != types.StateStopped {
 		return fmt.Errorf("Container not ready or stopped, impossible to start")
@@ -1598,6 +1648,12 @@ func (c *Container) start(ctx context.Context) error {
 
 	if err := c.state.ValidTransition(c.state.State, types.StateRunning); err != nil {
 		return err
+	}
+
+	if c.sandbox.firecrackerMemoryHotplugEnabled() {
+		if err := c.sandbox.updateResourcesIncluding(ctx, c, nil); err != nil {
+			return err
+		}
 	}
 
 	if err := c.sandbox.agent.startContainer(ctx, c.sandbox, c); err != nil {
@@ -1644,13 +1700,13 @@ func (c *Container) stop(ctx context.Context, force bool) error {
 	// wait the process here to make sure the process has exited before to
 	// issue stopContainer, otherwise the RemoveContainerRequest in it will
 	// get failed if the process hasn't exited.
-	c.sandbox.agent.waitProcess(ctx, c, c.id)
+	c.sandbox.agent.waitProcess(ctx, c, c.process.Token)
 
 	if c.sandbox.config.HypervisorConfig.SharedFS == config.NoSharedFS &&
 		c.config.Annotations["io.kubernetes.container.terminationMessagePolicy"] == "File" {
 		terminationMessagePath := c.config.Annotations["io.kubernetes.container.terminationMessagePath"]
 		if terminationMessagePath != "" {
-			data, err := c.sandbox.agent.getDiagnosticData(ctx, "termination_log", c.id)
+			data, err := c.sandbox.agent.getDiagnosticData(ctx, "termination_log", c.agentContainerID())
 			if err != nil {
 				c.Logger().WithError(err).Warn("Failed to get termination message from guest")
 			} else if data != "" {
@@ -1743,8 +1799,11 @@ func (c *Container) enter(ctx context.Context, cmd types.Cmd) (*Process, error) 
 }
 
 func (c *Container) wait(ctx context.Context, processID string) (int32, error) {
+	// Pausing execution is not process termination. The outer checkpoint owner
+	// may still hold the guest frozen after the VM transport has resumed.
 	if c.state.State != types.StateReady &&
-		c.state.State != types.StateRunning {
+		c.state.State != types.StateRunning &&
+		c.state.State != types.StatePaused {
 		return 0, fmt.Errorf("Container not ready or running, " +
 			"impossible to wait")
 	}
@@ -1832,16 +1891,32 @@ func (c *Container) update(ctx context.Context, resources specs.LinuxResources) 
 		}
 	}
 
-	if c.config.Resources.Memory == nil {
-		c.config.Resources.Memory = &specs.LinuxMemory{}
-	}
-
-	if mem := resources.Memory; mem != nil && mem.Limit != nil {
-		c.config.Resources.Memory.Limit = mem.Limit
-	}
-
-	if err := c.sandbox.updateResources(ctx); err != nil {
-		return err
+	mem := resources.Memory
+	var configured *ContainerConfig
+	if c.sandbox.firecrackerMemoryHotplugEnabled() && mem != nil && mem.Limit != nil {
+		// c.config can point into an older backing array after another Create.
+		for i := range c.sandbox.config.Containers {
+			if cfg := &c.sandbox.config.Containers[i]; cfg.ID == c.id {
+				configured = cfg
+				break
+			}
+		}
+		if configured == nil {
+			return fmt.Errorf("missing resource configuration for container %q", c.id)
+		}
+		if err := c.sandbox.updateResourcesIncluding(ctx, c, mem.Limit); err != nil {
+			return err
+		}
+	} else {
+		if c.config.Resources.Memory == nil {
+			c.config.Resources.Memory = &specs.LinuxMemory{}
+		}
+		if mem != nil && mem.Limit != nil {
+			c.config.Resources.Memory.Limit = mem.Limit
+		}
+		if err := c.sandbox.updateResources(ctx); err != nil {
+			return err
+		}
 	}
 
 	// Cpus/Mems in cgroup cpuset are host-relative; clear Cpus since vCPU
@@ -1857,7 +1932,25 @@ func (c *Container) update(ctx context.Context, resources specs.LinuxResources) 
 		}
 	}
 
-	return c.sandbox.agent.updateContainer(ctx, c.sandbox, *c, resources)
+	if err := c.sandbox.agent.updateContainer(ctx, c.sandbox, *c, resources); err != nil {
+		return err
+	}
+	if configured != nil {
+		// Only publish an accepted limit. Memory already plugged into the VM
+		// stays available even when the guest rejects a limit change.
+		c.sandbox.persistLock.Lock()
+		var memory specs.LinuxMemory
+		if configured.Resources.Memory != nil {
+			memory = *configured.Resources.Memory
+		}
+		memory.Limit = mem.Limit
+		configured.Resources.Memory = &memory
+		if c.config.ID == c.id {
+			c.config.Resources.Memory = &memory
+		}
+		c.sandbox.persistLock.Unlock()
+	}
+	return nil
 }
 
 func (c *Container) pause(ctx context.Context) error {

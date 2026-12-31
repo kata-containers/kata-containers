@@ -20,6 +20,8 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/api"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
@@ -70,6 +72,74 @@ func TestKataAgentConnect(t *testing.T) {
 	err = k.connect(context.Background())
 	assert.NoError(err)
 	assert.NotNil(k.client)
+}
+
+func TestWaitProcessRequestUsesGuestContainerIdentity(t *testing.T) {
+	container := &Container{id: "new-task-id", guestID: "checkpoint-container-id"}
+
+	req := waitProcessRequest(container, "checkpoint-container-id")
+
+	assert.Equal(t, "checkpoint-container-id", req.ContainerId)
+	assert.Equal(t, "checkpoint-container-id", req.ExecId)
+}
+
+func TestRestoredContainerUsesGuestProcessTokenForStopWait(t *testing.T) {
+	container := &Container{
+		id:      "new-task-id",
+		guestID: "checkpoint-container-id",
+		process: Process{Token: "checkpoint-container-id"},
+	}
+
+	req := waitProcessRequest(container, container.process.Token)
+
+	assert.Equal(t, "checkpoint-container-id", req.ContainerId)
+	assert.Equal(t, "checkpoint-container-id", req.ExecId)
+}
+
+func TestIsContainerGoneErr(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil"},
+		{
+			name: "not found with changed message",
+			err:  grpcStatus.Error(codes.NotFound, "container no longer exists"),
+			want: true,
+		},
+		{
+			name: "wrapped not found",
+			err:  fmt.Errorf("remove failed: %w", grpcStatus.Error(codes.NotFound, "missing container")),
+			want: true,
+		},
+		{
+			name: "internal with legacy message",
+			err:  grpcStatus.Error(codes.Internal, "Invalid container id"),
+		},
+		{
+			name: "permission denied with legacy message",
+			err:  grpcStatus.Error(codes.PermissionDenied, "Invalid container id"),
+		},
+		{
+			name: "invalid argument",
+			err:  grpcStatus.Error(codes.InvalidArgument, "Invalid container id"),
+		},
+		{
+			name: "deadline exceeded",
+			err:  grpcStatus.Error(codes.DeadlineExceeded, "request timed out"),
+		},
+		{
+			name: "untyped legacy message",
+			err:  fmt.Errorf("Invalid container id"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isContainerGoneErr(tt.err))
+		})
+	}
 }
 
 func TestKataAgentDisconnect(t *testing.T) {

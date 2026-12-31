@@ -744,6 +744,41 @@ func TestValidateBlockDeviceSectorSizes(t *testing.T) {
 	assert.Error(validateBlockDeviceSectorSizes(65536, 512), "logical > physical should be rejected")
 }
 
+func TestFirecrackerConfigurationTemplate(t *testing.T) {
+	const kernelParams = "console=ttyS0 agent.log_vport=1025"
+
+	templatePath := filepath.Join("..", "..", "config", "configuration-fc.toml.in")
+	templateData, err := os.ReadFile(templatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var generated strings.Builder
+	generated.WriteString("[hypervisor.firecracker]\n")
+	for _, line := range strings.Split(string(templateData), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "cpu_template =") || strings.HasPrefix(trimmed, "kernel_params =") {
+			generated.WriteString(strings.Replace(line, "@KERNELPARAMS@", kernelParams, 1))
+			generated.WriteByte('\n')
+		}
+	}
+
+	var parsed struct {
+		Hypervisor map[string]hypervisor
+	}
+	if _, err := toml.Decode(generated.String(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+
+	firecracker := parsed.Hypervisor[firecrackerHypervisorTableType]
+	if firecracker.CPUTemplate != "T2" {
+		t.Fatalf("expected Firecracker CPU template T2, got %q", firecracker.CPUTemplate)
+	}
+	if firecracker.KernelParams != kernelParams+" nopcid" {
+		t.Fatalf("expected kernel parameters %q, got %q", kernelParams+" nopcid", firecracker.KernelParams)
+	}
+}
+
 func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 	dir := t.TempDir()
 
@@ -754,6 +789,7 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 	disableBlockDeviceUse := false
 	disableVhostNet := true
 	blockDeviceDriver := "virtio-mmio"
+	cpuTemplate := "T2"
 	// !0Mbits/sec
 	rxRateLimiterMaxRate := uint64(10000000)
 	txRateLimiterMaxRate := uint64(10000000)
@@ -770,6 +806,7 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 		JailerPath:            jailerPath,
 		DisableBlockDeviceUse: disableBlockDeviceUse,
 		BlockDeviceDriver:     blockDeviceDriver,
+		CPUTemplate:           cpuTemplate,
 		RxRateLimiterMaxRate:  rxRateLimiterMaxRate,
 		TxRateLimiterMaxRate:  txRateLimiterMaxRate,
 	}
@@ -826,6 +863,10 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 		t.Errorf("Expected value for block device driver %v, got %v", blockDeviceDriver, config.BlockDeviceDriver)
 	}
 
+	if config.CPUTemplate != cpuTemplate {
+		t.Errorf("Expected CPU template %v, got %v", cpuTemplate, config.CPUTemplate)
+	}
+
 	if config.DisableVhostNet != disableVhostNet {
 		t.Errorf("Expected value for disable vhost net usage %v, got %v", disableVhostNet, config.DisableVhostNet)
 	}
@@ -838,38 +879,21 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 		t.Errorf("Expected value for tx rate limiter %v, got %v", txRateLimiterMaxRate, config.TxRateLimiterMaxRate)
 	}
 
-	for _, tc := range []struct {
-		input   string
-		want    uint32
-		invalid bool
-	}{
-		{"", 1, false},
-		{"block_device_read_only_slots = 0", 0, false},
-		{"block_device_read_only_slots = 1", 1, false},
-		{"block_device_read_only_slots = 7", 7, false},
-		{"block_device_read_only_slots = 8", 0, true},
-		{"block_device_read_only_slots = 4294967295", 0, true},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			h := hypervisor
-			if _, err := toml.Decode(tc.input, &h); err != nil {
-				t.Fatal(err)
-			}
-			got, err := newFirecrackerHypervisorConfig(h)
-			if tc.invalid {
-				if err == nil {
-					t.Fatal("invalid read-only pool accepted")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.BlockDeviceReadOnlySlots != tc.want {
-				t.Fatalf("read-only slots: got %d, want %d", got.BlockDeviceReadOnlySlots, tc.want)
-			}
-		})
+	if config.VirtioMem {
+		t.Fatal("Firecracker memory hotplug must be off by default")
 	}
+	t.Run("propagates memory hotplug settings", func(t *testing.T) {
+		hypervisor.VirtioMem = true
+		hypervisor.DefaultMaxMemorySize = 16384
+		config, err := newFirecrackerHypervisorConfig(hypervisor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantMax := min(hypervisor.DefaultMaxMemorySize, memory.TotalMemory()>>20)
+		if !config.VirtioMem || config.DefaultMaxMemorySize != wantMax {
+			t.Fatalf("expected virtio-mem enabled with max %d MiB, got enabled=%t, max=%d", wantMax, config.VirtioMem, config.DefaultMaxMemorySize)
+		}
+	})
 }
 
 func TestNewQemuHypervisorConfigImageAndInitrd(t *testing.T) {

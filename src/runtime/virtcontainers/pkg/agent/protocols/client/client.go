@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdlayher/vsock"
@@ -39,8 +40,7 @@ const (
 
 var defaultDialTimeout = 30 * time.Second
 
-var hybridVSockPort uint32
-var hybridVSockErrors uint32 = 0
+var hybridVSockErrors atomic.Uint32
 
 const hybridVSockErrorsSkip uint32 = 128
 
@@ -59,7 +59,7 @@ type AgentClient struct {
 	conn               *ttrpc.Client
 }
 
-type dialer func(string, time.Duration) (net.Conn, error)
+type dialer func(context.Context, string, time.Duration) (net.Conn, error)
 
 // NewAgentClient creates a new agent gRPC client and handles both unix and vsock addresses.
 //
@@ -81,10 +81,13 @@ func NewAgentClient(ctx context.Context, sock string, timeout uint32) (*AgentCli
 		agentClientLog.WithField("timeout", timeout).Debug("custom dialing timeout has been set")
 	}
 
-	var conn net.Conn
-	var d = agentDialer(parsedAddr)
-	conn, err = d(grpcAddr, dialTimeout)
+	d := agentDialer(parsedAddr)
+	conn, err := d(ctx, grpcAddr, dialTimeout)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		conn.Close()
 		return nil, err
 	}
 
@@ -231,13 +234,10 @@ func parse(sock string) (string, *url.URL, error) {
 		if len(hvsocket) != 2 {
 			return "", nil, grpcStatus.Errorf(codes.InvalidArgument, "Invalid hybrid vsock scheme: %s", sock)
 		}
-		// Save port since agent dialer not sent the port to the hybridVSock dialer
-		var port uint64
-		if port, err = strconv.ParseUint(hvsocket[1], 10, 32); err != nil {
+		if _, err = strconv.ParseUint(hvsocket[1], 10, 32); err != nil {
 			return "", nil, grpcStatus.Errorf(codes.InvalidArgument, "Invalid hybrid vsock port %s: %v", sock, err)
 		}
-		hybridVSockPort = uint32(port)
-		grpcAddr = HybridVSockScheme + ":" + hvsocket[0]
+		grpcAddr = HybridVSockScheme + ":" + addr.Path
 	case RemoteSockScheme:
 		if addr.Host != "" {
 			return "", nil, grpcStatus.Errorf(codes.InvalidArgument, "Invalid remote sock scheme: host address must be empty: %s", sock)
@@ -260,13 +260,13 @@ func parse(sock string) (string, *url.URL, error) {
 func agentDialer(addr *url.URL) dialer {
 	switch addr.Scheme {
 	case VSockSocketScheme:
-		return VsockDialer
+		return vsockDialer
 	case HybridVSockScheme:
-		return HybridVSockDialer
+		return hybridVSockDialer
 	case RemoteSockScheme:
-		return RemoteSockDialer
+		return remoteSockDialer
 	case MockHybridVSockScheme:
-		return MockHybridVSockDialer
+		return mockHybridVSockDialer
 	default:
 		return nil
 	}
@@ -320,26 +320,18 @@ func parseGrpcHybridVSockAddr(sock string) (string, uint32, error) {
 // it is not reasonable to have such aggressive backoffs which would kill kata
 // containers boot up speed. For more information, see
 // https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md
-func commonDialer(timeout time.Duration, dialFunc func() (net.Conn, error), timeoutErrMsg error) (net.Conn, error) {
-	t := time.NewTimer(timeout)
-	cancel := make(chan bool)
+func commonDialer(ctx context.Context, timeout time.Duration, dialFunc func(context.Context) (net.Conn, error), timeoutErr error) (net.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	ch := make(chan net.Conn)
 	go func() {
-		for {
-			select {
-			case <-cancel:
-				// canceled or channel closed
-				return
-			default:
-			}
-
-			conn, err := dialFunc()
+		for dialCtx.Err() == nil {
+			conn, err := dialFunc(dialCtx)
 			if err == nil {
-				// Send conn back iff timer is not fired
-				// Otherwise there might be no one left reading it
-				if t.Stop() {
-					ch <- conn
-				} else {
+				select {
+				case ch <- conn:
+				case <-dialCtx.Done():
 					conn.Close()
 				}
 				return
@@ -347,144 +339,128 @@ func commonDialer(timeout time.Duration, dialFunc func() (net.Conn, error), time
 		}
 	}()
 
-	var conn net.Conn
-	var ok bool
 	select {
-	case conn, ok = <-ch:
-		if !ok {
-			return nil, timeoutErrMsg
+	case conn := <-ch:
+		if err := dialCtx.Err(); err == nil {
+			return conn, nil
 		}
-	case <-t.C:
-		cancel <- true
-		return nil, timeoutErrMsg
+		conn.Close()
+	case <-dialCtx.Done():
 	}
-
-	return conn, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, timeoutErr
 }
 
 func VsockDialer(sock string, timeout time.Duration) (net.Conn, error) {
+	return vsockDialer(context.Background(), sock, timeout)
+}
+
+func vsockDialer(ctx context.Context, sock string, timeout time.Duration) (net.Conn, error) {
 	cid, port, err := parseGrpcVsockAddr(sock)
 	if err != nil {
 		return nil, err
 	}
 
-	dialFunc := func() (net.Conn, error) {
+	// The vsock dependency has no context-aware Dial. The common dialer
+	// releases its caller on cancellation and closes any late connection.
+	dialFunc := func(context.Context) (net.Conn, error) {
 		return vsock.Dial(cid, port, nil)
 	}
 
 	timeoutErr := grpcStatus.Errorf(codes.DeadlineExceeded, "timed out connecting to vsock %d:%d", cid, port)
-
-	return commonDialer(timeout, dialFunc, timeoutErr)
+	return commonDialer(ctx, timeout, dialFunc, timeoutErr)
 }
 
-// HybridVSockDialer dials to a hybrid virtio socket
+// HybridVSockDialer dials to a hybrid virtio socket.
 func HybridVSockDialer(sock string, timeout time.Duration) (net.Conn, error) {
+	return hybridVSockDialer(context.Background(), sock, timeout)
+}
+
+func hybridVSockDialer(ctx context.Context, sock string, timeout time.Duration) (net.Conn, error) {
 	udsPath, port, err := parseGrpcHybridVSockAddr(sock)
 	if err != nil {
 		return nil, err
 	}
 
-	dialFunc := func() (net.Conn, error) {
-		handshakeTimeout := 10 * time.Second
-		conn, err := net.DialTimeout("unix", udsPath, timeout)
+	dialFunc := func(ctx context.Context) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", udsPath)
 		if err != nil {
 			return nil, err
 		}
-
-		if port == 0 {
-			// use the port read at parse()
-			port = hybridVSockPort
-		}
-
-		// Once the connection is opened, the following command MUST BE sent,
-		// the hypervisor needs to know the port number where the agent is listening in order to
-		// create the connection
-		if _, err = fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
+		// Closing the socket on cancel interrupts a peer that never answers CONNECT.
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer stop()
+		if err := hybridVSockHandshake(conn, port); err != nil {
 			conn.Close()
-			return nil, err
-		}
-
-		errChan := make(chan error)
-
-		go func() {
-			reader := bufio.NewReader(conn)
-			response, err := reader.ReadString('\n')
-			if err != nil {
-				errChan <- err
-				return
+			if count := hybridVSockErrors.Add(1); (count-1)%hybridVSockErrorsSkip == 0 {
+				agentClientLog.WithField("Error", err).WithField("count", count).Debug("HybridVsock trivial handshake failed")
 			}
-
-			agentClientLog.WithField("response", response).Debug("HybridVsock trivial handshake")
-
-			if strings.Contains(response, "OK") {
-				errChan <- nil
-			} else {
-				errChan <- errors.New("HybridVsock trivial handshake failed with malformed response code")
-			}
-		}()
-
-		select {
-		case err = <-errChan:
-			if err != nil {
-				conn.Close()
-
-				// With full debug logging enabled there might be around 1,500 redials in a tight loop, so
-				// skip logging some of these failures to avoid flooding the log.
-				errorsCount := hybridVSockErrors
-				if errorsCount%hybridVSockErrorsSkip == 0 {
-					agentClientLog.WithField("Error", err).WithField("count", errorsCount).Debug("HybridVsock trivial handshake failed")
-				}
-				hybridVSockErrors = errorsCount + 1
-
-				return nil, err
-			}
-			return conn, nil
-		case <-time.After(handshakeTimeout):
-			// Timeout: kernel vsock implementation has a race condition, where no response is given
-			// Instead of waiting forever for a response, timeout after a fair amount of time.
-			// See: https://lore.kernel.org/netdev/668b0eda8823564cd604b1663dc53fbaece0cd4e.camel@intel.com/
-			conn.Close()
-			return nil, errors.New("timeout waiting for hybrid vsocket handshake")
-		}
-	}
-
-	timeoutErr := grpcStatus.Errorf(codes.DeadlineExceeded, "timed out connecting to hybrid vsocket %s", sock)
-	return commonDialer(timeout, dialFunc, timeoutErr)
-}
-
-// RemoteSockDialer dials to an agent in a remote hypervisor sandbox
-func RemoteSockDialer(sock string, timeout time.Duration) (net.Conn, error) {
-
-	s := strings.Split(sock, ":")
-	if len(s) != 2 || s[0] != RemoteSockScheme {
-		return nil, fmt.Errorf("failed to parse remote sock: %q", sock)
-	}
-	socketPath := s[1]
-
-	logrus.Printf("Dialing remote sock: %q %q", socketPath, sock)
-
-	dialFunc := func() (net.Conn, error) {
-		conn, err := net.Dial("unix", socketPath)
-		if err != nil {
-			logrus.Errorf("failed to dial remote sock %q: %v", socketPath, err)
 			return nil, err
 		}
 		return conn, nil
 	}
 
-	timeoutErr := grpcStatus.Errorf(codes.DeadlineExceeded, "timed out connecting to remote sock: %s", socketPath)
-
-	return commonDialer(timeout, dialFunc, timeoutErr)
+	timeoutErr := grpcStatus.Errorf(codes.DeadlineExceeded, "timed out connecting to hybrid vsocket %s", sock)
+	return commonDialer(ctx, timeout, dialFunc, timeoutErr)
 }
 
-// just for tests use.
-func MockHybridVSockDialer(sock string, timeout time.Duration) (net.Conn, error) {
-	sock = strings.TrimPrefix(sock, "mock:")
+func hybridVSockHandshake(conn net.Conn, port uint32) error {
+	// A vsock setup race can leave the peer silent; retry after a bounded
+	// handshake. See https://lore.kernel.org/netdev/668b0eda8823564cd604b1663dc53fbaece0cd4e.camel@intel.com/.
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
+		return err
+	}
+	response, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	agentClientLog.WithField("response", response).Debug("HybridVsock trivial handshake")
+	if !strings.Contains(response, "OK") {
+		return errors.New("HybridVsock trivial handshake failed with malformed response code")
+	}
+	return conn.SetDeadline(time.Time{})
+}
 
-	dialFunc := func() (net.Conn, error) {
-		return net.DialTimeout("unix", sock, timeout)
+// RemoteSockDialer dials to an agent in a remote hypervisor sandbox.
+func RemoteSockDialer(sock string, timeout time.Duration) (net.Conn, error) {
+	return remoteSockDialer(context.Background(), sock, timeout)
+}
+
+func remoteSockDialer(ctx context.Context, sock string, timeout time.Duration) (net.Conn, error) {
+	s := strings.Split(sock, ":")
+	if len(s) != 2 || s[0] != RemoteSockScheme {
+		return nil, fmt.Errorf("failed to parse remote sock: %q", sock)
+	}
+	socketPath := s[1]
+	logrus.Printf("Dialing remote sock: %q %q", socketPath, sock)
+
+	dialFunc := func(ctx context.Context) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+		if err != nil {
+			logrus.Errorf("failed to dial remote sock %q: %v", socketPath, err)
+		}
+		return conn, err
 	}
 
+	timeoutErr := grpcStatus.Errorf(codes.DeadlineExceeded, "timed out connecting to remote sock %s", socketPath)
+	return commonDialer(ctx, timeout, dialFunc, timeoutErr)
+}
+
+// MockHybridVSockDialer is for tests.
+func MockHybridVSockDialer(sock string, timeout time.Duration) (net.Conn, error) {
+	return mockHybridVSockDialer(context.Background(), sock, timeout)
+}
+
+func mockHybridVSockDialer(ctx context.Context, sock string, timeout time.Duration) (net.Conn, error) {
+	sock = strings.TrimPrefix(sock, "mock:")
+	dialFunc := func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}
 	timeoutErr := grpcStatus.Errorf(codes.DeadlineExceeded, "timed out connecting to mock hybrid vsocket %s", sock)
-	return commonDialer(timeout, dialFunc, timeoutErr)
+	return commonDialer(ctx, timeout, dialFunc, timeoutErr)
 }

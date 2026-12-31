@@ -306,14 +306,48 @@ func (c *LinuxCgroup) Delete() error {
 		return cg.Delete()
 	case *cgroup2.Manager:
 		if IsSystemdCgroup(c.ID()) && c.sandboxCgroupOnly {
+			if err := evacuateSelfFromCgroupV2(unifiedMountpoint, cg, uint64(os.Getpid())); err != nil {
+				c.Logger().WithError(err).Warn("failed to move current process out of systemd scope before delete")
+			}
 			if err := cg.DeleteSystemd(); err != nil {
 				return err
 			}
+			return deleteCgroupV2AfterSystemd(cg)
 		}
 		return cg.Delete()
 	default:
 		return ErrCgroupMode
 	}
+}
+
+func evacuateSelfFromCgroupV2(mountpoint string, cg *cgroup2.Manager, pid uint64) error {
+	procs, err := cg.Procs(true)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	for _, proc := range procs {
+		if proc != pid {
+			continue
+		}
+		rootCg, err := cgroup2.Load("/", cgroup2.WithMountpoint(mountpoint))
+		if err != nil {
+			return err
+		}
+		return rootCg.AddProc(pid)
+	}
+
+	return nil
+}
+
+func deleteCgroupV2AfterSystemd(cg *cgroup2.Manager) error {
+	if err := cg.Delete(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (c *LinuxCgroup) Stat() (interface{}, error) {
