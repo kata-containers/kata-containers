@@ -179,7 +179,11 @@ teardown() {
 	[[ "${KATA_HYPERVISOR}" == qemu*-runtime-rs ]] || skip "block volume reuse is tested for QEMU on runtime-rs only (KATA_HYPERVISOR=${KATA_HYPERVISOR})"
 
 	kubectl describe "pod/${pod_name}" || true
-	kubectl get events --field-selector "involvedObject.name=${pod_name}" || true
+	local pod_uid
+	pod_uid="$(kubectl get pod "${pod_name}" -o jsonpath='{.metadata.uid}')" || true
+	if [[ -n "${pod_uid}" ]]; then
+		kubectl get events --field-selector "involvedObject.uid=${pod_uid}" || true
+	fi
 
 	# Let pending requests through before the volume is taken apart.
 	[[ -n "${loop_dev:-}" ]] && set_volume_delays 0 0 0 || true
