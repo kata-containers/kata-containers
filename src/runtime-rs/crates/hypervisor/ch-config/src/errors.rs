@@ -90,8 +90,11 @@ pub enum MemoryConfigError {
     #[error("Cannot calculate hotplug memory size from default memory: {0}")]
     BadMemSizeForHotplug(u64),
 
-    #[error("Cannot align hotplug memory size from pmem: {0}")]
-    BadPmemAlign(u64),
+    #[error("Cannot align hotplug memory size: {0}")]
+    BadHotplugAlign(u64),
+
+    #[error("virtio-mem cannot be combined with memory preallocation")]
+    VirtioMemPrefaultUnsupported,
 
     #[error("Failed to query system memory information: {0}")]
     SysInfoFail(#[source] nix::errno::Errno),
