@@ -42,6 +42,21 @@ impl FcInner {
         }
     }
 
+    /// The Firecracker `cache_type` for the configured block device cache
+    /// options, or None to leave Firecracker's default ("Unsafe"). This mirrors
+    /// the Go runtime: `block_device_cache_set` turns caching on, and
+    /// `block_device_cache_noflush` selects the unsafe variant.
+    fn drive_cache_type(&self) -> Option<&'static str> {
+        let blockdev = &self.config.blockdev_info;
+        blockdev.block_device_cache_set.then(|| {
+            if blockdev.block_device_cache_noflush {
+                "Unsafe"
+            } else {
+                "Writeback"
+            }
+        })
+    }
+
     fn jail_resource(&self, src: &str, dst: &str) -> Result<String> {
         if src.is_empty() || dst.is_empty() {
             return Err(anyhow!("invalid param src {} dst {}", src, dst));
@@ -152,6 +167,7 @@ impl FcInner {
         // We create some placeholder drives to be used for patching block devices while the vmm is
         // running, as firecracker does not support device hotplug.
         let readonly_slots = self.drive_slot_range(true)?;
+        let cache_type = self.drive_cache_type();
         for i in 1..DRIVE_POOL_END {
             let full_path_name = format!("{abs_path}/drive{i}");
 
@@ -163,15 +179,17 @@ impl FcInner {
                 false => abs_path.clone(),
                 true => rel_path.clone(),
             };
-            let body: String = json!({
+            let mut body = json!({
                 "drive_id": format!("drive{}",i),
                 "path_on_host": format!("{}/drive{}", path_on_host, i),
                 "is_root_device": false,
                 "is_read_only": readonly_slots.contains(&i)
-            })
-            .to_string();
+            });
+            if let Some(cache_type) = cache_type {
+                body["cache_type"] = json!(cache_type);
+            }
 
-            self.request_with_retry(Method::PUT, &format!("/drives/drive{i}"), body)
+            self.request_with_retry(Method::PUT, &format!("/drives/drive{i}"), body.to_string())
                 .await?;
         }
 
@@ -409,6 +427,94 @@ impl FcInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Empty;
+    use hyper::{server::conn::http1, service::service_fn, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+
+    #[tokio::test]
+    async fn prepare_vmm_resources_puts_drive_cache_type() {
+        for (noflush, expected) in [(false, "Writeback"), (true, "Unsafe")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let socket = tmp.path().join("fc.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let requests = requests.clone();
+                    http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                                let requests = requests.clone();
+                                async move {
+                                    let method = request.method().clone();
+                                    let path = request.uri().path().to_string();
+                                    let body = request
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .unwrap()
+                                        .to_bytes();
+                                    let body = serde_json::from_slice::<serde_json::Value>(&body)
+                                        .unwrap();
+                                    requests.send((method, path, body)).unwrap();
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::NO_CONTENT)
+                                            .body(Empty::<Bytes>::new())
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let mut fc = FcInner::new(sender);
+            fc.asock_path = socket.to_string_lossy().into_owned();
+            fc.vm_path = tmp.path().to_string_lossy().into_owned();
+            fc.config.blockdev_info.block_device_cache_set = true;
+            fc.config.blockdev_info.block_device_cache_noflush = noflush;
+            fc.config.blockdev_info.block_device_driver = "virtio-blk-mmio".into();
+            fc.config.boot_info.rootfs_type = "ext4".into();
+
+            fc.prepare_vmm_resources().await.unwrap();
+
+            let mut saw_boot = false;
+            let mut drive_puts = 0;
+            while let Ok((method, path, body)) = received.try_recv() {
+                if path == "/boot-source" {
+                    saw_boot = true;
+                    assert!(body.get("cache_type").is_none());
+                    continue;
+                }
+                let Some(drive_id) = path.strip_prefix("/drives/") else {
+                    continue;
+                };
+                if !drive_id.starts_with(DRIVE_PREFIX) {
+                    continue;
+                }
+                assert_eq!(method, Method::PUT);
+                assert_eq!(
+                    body.get("cache_type").and_then(|value| value.as_str()),
+                    Some(expected),
+                    "PUT {path} payload: {body}"
+                );
+                drive_puts += 1;
+            }
+            assert!(saw_boot, "boot source request was not observed");
+            assert!(
+                drive_puts > 0,
+                "placeholder drive PUT requests were not observed"
+            );
+            server.abort();
+        }
+    }
 
     #[test]
     fn drive_slots_are_partitioned_reusable_and_bounded() {
@@ -453,5 +559,19 @@ mod tests {
         assert_eq!(fc.drive_slot_for_block_device(2, false).unwrap(), 2);
         assert_eq!(fc.drive_slot_for_block_device(8, false).unwrap(), 3);
         assert_eq!(fc.drive_slot_for_block_device(3, true).unwrap(), 8);
+    }
+
+    #[test]
+    fn drive_cache_type_follows_block_device_options() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let mut fc = FcInner::new(sender);
+
+        assert_eq!(fc.drive_cache_type(), None);
+
+        fc.config.blockdev_info.block_device_cache_set = true;
+        assert_eq!(fc.drive_cache_type(), Some("Writeback"));
+
+        fc.config.blockdev_info.block_device_cache_noflush = true;
+        assert_eq!(fc.drive_cache_type(), Some("Unsafe"));
     }
 }

@@ -905,6 +905,8 @@ func newFirecrackerHypervisorConfig(h hypervisor) (vc.HypervisorConfig, error) {
 		DisableNestingChecks:     h.DisableNestingChecks,
 		BlockDeviceDriver:        blockDriver,
 		BlockDeviceReadOnlySlots: readOnlySlots,
+		BlockDeviceCacheSet:      h.BlockDeviceCacheSet,
+		BlockDeviceCacheNoflush:  h.BlockDeviceCacheNoflush,
 		EnableIOThreads:          h.EnableIOThreads,
 		IndepIOThreads:           h.indepiothreads(),
 		DisableVhostNet:          true, // vhost-net backend is not supported in Firecracker

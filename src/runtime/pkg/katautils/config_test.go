@@ -870,6 +870,35 @@ func TestNewFirecrackerHypervisorConfig(t *testing.T) {
 			}
 		})
 	}
+
+	// Firecracker honours these two options in fc.go, so the TOML values must
+	// reach HypervisorConfig like they do for QEMU and Cloud Hypervisor.
+	for _, tc := range []struct {
+		input       string
+		wantSet     bool
+		wantNoflush bool
+	}{
+		{"block_device_cache_set = true", true, false},
+		{"block_device_cache_noflush = true", false, true},
+		{"block_device_cache_set = true\nblock_device_cache_noflush = true", true, true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			h := hypervisor
+			if _, err := toml.Decode(tc.input, &h); err != nil {
+				t.Fatal(err)
+			}
+			got, err := newFirecrackerHypervisorConfig(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.BlockDeviceCacheSet != tc.wantSet {
+				t.Errorf("block_device_cache_set: got %v, want %v", got.BlockDeviceCacheSet, tc.wantSet)
+			}
+			if got.BlockDeviceCacheNoflush != tc.wantNoflush {
+				t.Errorf("block_device_cache_noflush: got %v, want %v", got.BlockDeviceCacheNoflush, tc.wantNoflush)
+			}
+		})
+	}
 }
 
 func TestNewQemuHypervisorConfigImageAndInitrd(t *testing.T) {
