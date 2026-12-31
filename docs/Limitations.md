@@ -176,7 +176,7 @@ data that the workload can write before kubelet observes that the `sizeLimit`
 has been exceeded and evicts the pod.
 
 At the time of writing, the filesystem metadata allocation with the current
-`block-plain` ext4 formatting options is expected to be approximately 0.08% of
+`block-plain` ext4 formatting options is expected to be approximately 0.17% of
 the logical filesystem size. The exact value depends on the ext4 formatting
 options and `e2fsprogs` version. The `block-encrypted` variant can incur
 additional encryption and integrity metadata overhead. In testing with a
@@ -184,7 +184,7 @@ additional encryption and integrity metadata overhead. In testing with a
 compared with approximately 2.5 GB of total metadata allocation.
 
 Current operational mitigations are to provide enough `sizeLimit` headroom for
-filesystem metadata  (i.e. such that `sizeLimit` is greater than 0.08% of the
+filesystem metadata  (i.e. such that `sizeLimit` is greater than 0.17% of the
 host filesystem size) or place kubelet's volume data on a smaller dedicated
 filesystem. There is currently no Kata configuration option that caps the
 block-backed `emptyDir` image size.
