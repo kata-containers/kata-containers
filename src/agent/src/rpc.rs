@@ -830,14 +830,17 @@ impl AgentService {
         let cid = &req.container_id;
         let eid = &req.exec_id;
 
-        let term_exit_notifier;
+        let mut exit_rx;
         let reader = {
             let mut sandbox = self.sandbox.lock().await;
             let p = sandbox
                 .find_container_process(cid.as_str(), eid.as_str())
                 .map_err(sandbox_err_to_ttrpc)?;
 
-            term_exit_notifier = p.term_exit_notifier.clone();
+            exit_rx = p
+                .exit_rx
+                .clone()
+                .ok_or_else(|| anyhow!("missing process exit channel"))?;
 
             if p.term_master.is_some() {
                 p.get_reader(StreamType::TermMaster)
@@ -861,9 +864,9 @@ impl AgentService {
         // Cancellation and polling model: Rust async is polled, not preempted.
         // `Future::poll()` is a synchronous function call that runs to completion and
         // returns Ready or Pending (`std::future::Future`).
-        // Readiness notifications (Waker::wake / Tokio Notify) only schedule the task
+        // Readiness notifications (Waker::wake / Tokio watch) only schedule the task
         // to be polled again later; they do not interrupt an in-progress poll.
-        // Therefore, a Notify becoming ready while `poll_read()` is executing cannot cause
+        // Therefore, the exit channel becoming ready while `poll_read()` is executing cannot cause
         // the read future to be dropped mid-way; cancellation can only happen when the branch
         // is still pending between polls (Tokio `select!` cancels by dropping non-selected futures).
         // Detailed information, please refer to Tokio doc for more information:
@@ -885,12 +888,14 @@ impl AgentService {
             biased;
 
             v = &mut read_fut => v?,
-            _ = term_exit_notifier.notified() => {
+            // The reaper closes the channel when the process exits. It stays closed, so an
+            // exit that happened before this call is seen as well.
+            _ = exit_rx.changed() => {
                 // Drain-after-exit rationale:
                 // The process has exited, but the data may still be buffered in the pipe/pty.
                 // We should keep waiting for the same in-flight read for a bounded window to drain the data.
                 //
-                // It enters this branch only if `term_exit_notifier.notified()` fires. It then try to "drain"
+                // It enters this branch only if `exit_rx.changed()` fires. It then try to "drain"
                 // any remaining buffered output for a short, bounded time window:
                 // - If non-empty data is read: return immediately.
                 // - else then return empty data as EOF.
@@ -2814,12 +2819,14 @@ mod tests {
     use anyhow::{bail, ensure};
     use nix::mount;
     use nix::sched::{unshare, CloneFlags};
+    use nix::sys::signal::{kill, Signal};
     use oci::{
         HookBuilder, HooksBuilder, Linux, LinuxBuilder, LinuxDeviceCgroupBuilder, LinuxNamespace,
         LinuxNamespaceBuilder, LinuxResourcesBuilder, SpecBuilder,
     };
     use oci_spec::runtime::{LinuxNamespaceType, Root};
     use serial_test::serial;
+    use std::os::fd::FromRawFd;
     use tempfile::{tempdir, TempDir};
     use test_utils::{assert_result, skip_if_not_root};
     use ttrpc::{r#async::TtrpcContext, MessageHeader};
@@ -2901,6 +2908,133 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    // The signal handler reaps with waitpid(-1), so run it in a separate process
+    // where it cannot consume children belonging to other tests.
+    #[test]
+    fn test_read_stream_with_detached_child() {
+        skip_if_not_root!();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rpc::tests::read_stream_with_detached_child_process",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn read_stream_with_detached_child_process() {
+        const CID: &str = "some_id";
+        const EID: &str = "exec";
+        const DEADLINE: Duration = Duration::from_secs(5);
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let (container, _root) = create_linuxcontainer();
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        sandbox.add_container(container);
+        let sandbox = Arc::new(Mutex::new(sandbox));
+        let service = AgentService {
+            sandbox: sandbox.clone(),
+            init_mode: true,
+            oma: None,
+        };
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(crate::signal::setup_signal_handler(
+            logger.clone(),
+            sandbox.clone(),
+            shutdown_rx,
+        ));
+        // Let the handler register for SIGCHLD before starting any process.
+        tokio::task::yield_now().await;
+
+        // (output size, whether the process exits before the first read)
+        // The second output does not fit in the pipe, so the process can only
+        // exit once most of it has been read.
+        for (size, exits_first) in [(8_000, true), (300_000, false)] {
+            let mut process =
+                Process::new(&logger, &oci::Process::default(), EID, false, 0, None).unwrap();
+            // Hold the sandbox lock so that the exit is not handled before the
+            // process is registered.
+            let mut guard = sandbox.lock().await;
+            process.pid = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "setsid sleep 60 & echo $! >&2; head -c {size} /dev/zero | tr '\\0' x"
+                    ),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(unsafe { std::process::Stdio::from_raw_fd(process.stdout.unwrap()) })
+                .stderr(unsafe { std::process::Stdio::from_raw_fd(process.stderr.unwrap()) })
+                .spawn()
+                .unwrap()
+                .id() as pid_t;
+            let mut exit_rx = process.exit_rx.clone().unwrap();
+            let container = guard.get_container(CID).unwrap();
+            container.processes.insert(EID.to_string(), process);
+            drop(guard);
+
+            if exits_first {
+                timeout(DEADLINE, exit_rx.changed())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            }
+
+            let read_to_eof = |stdout| {
+                let service = &service;
+                let req = protocols::agent::ReadStreamRequest {
+                    container_id: CID.to_string(),
+                    exec_id: EID.to_string(),
+                    len: 4096,
+                    ..Default::default()
+                };
+                async move {
+                    let mut output = Vec::new();
+                    loop {
+                        match timeout(DEADLINE, service.do_read_stream(&req, stdout)).await {
+                            Ok(resp) => match resp.unwrap().data {
+                                data if data.is_empty() => return (output, true),
+                                data => output.extend(data),
+                            },
+                            Err(_) => return (output, false),
+                        }
+                    }
+                }
+            };
+            let ((stdout, stdout_eof), (stderr, stderr_eof)) =
+                tokio::join!(read_to_eof(true), read_to_eof(false));
+
+            // The child must have held the pipes for the whole test.
+            let child: pid_t = String::from_utf8(stderr).unwrap().trim().parse().unwrap();
+            kill(Pid::from_raw(child), Signal::SIGKILL).unwrap();
+
+            assert_eq!(stdout.len(), size);
+            assert!(stdout.iter().all(|b| *b == b'x'));
+            assert!(
+                stdout_eof && stderr_eof,
+                "read hung after exit: size {}, stdout EOF {}, stderr EOF {}",
+                size,
+                stdout_eof,
+                stderr_eof
+            );
+
+            let mut guard = sandbox.lock().await;
+            let container = guard.get_container(CID).unwrap();
+            container.processes.remove(EID).unwrap();
+        }
     }
 
     #[tokio::test]
