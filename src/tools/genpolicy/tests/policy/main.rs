@@ -449,6 +449,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_copyfile_denied() {
+        runtests_variant(
+            "copyfile",
+            &Variant {
+                cases: "testcases-denied.json",
+                settings_patch: serde_json::from_str(include_str!(
+                    "../../drop-in-examples/30-deny-copyfile-drop-in.json"
+                ))
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_create_sandbox() {
         runtests("createsandbox").await;
     }

@@ -1,0 +1,9 @@
+[
+  {
+    "_copyright": "Copyright (c) 2026 Microsoft Corporation; Copyright (c) 2026 NVIDIA Corporation",
+    "_license": "SPDX-License-Identifier: Apache-2.0",
+    "op": "replace",
+    "path": "/request_defaults/CopyFileRequest",
+    "value": []
+  }
+]

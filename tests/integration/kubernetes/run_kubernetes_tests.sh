@@ -53,6 +53,7 @@ else
 	)
 
 	K8S_TEST_SMALL_HOST_TEE_POLICY_UNION=( \
+		"k8s-policy-deny-copyfile.bats" \
 		"k8s-policy-hard-coded.bats" \
 		"k8s-policy-deployment.bats" \
 		"k8s-policy-deployment-sc.bats" \
