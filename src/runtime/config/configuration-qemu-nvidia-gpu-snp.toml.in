@@ -764,6 +764,11 @@ disable_guest_empty_dir = @DEFDISABLEGUESTEMPTYDIR@
 #
 emptydir_mode = "@DEFEMPTYDIRMODE_COCO@"
 
+# Mount block-plain emptyDir with ext4 `noinit_itable` to skip background inode-table zeroing.
+# Ignored for other modes. When enabled with agent policy, set `emptyDir_plain.options` to ["discard", "noinit_itable"].
+# (default: false)
+emptydir_noinit_itable = false
+
 # Enabled experimental feature list, format: ["a", "b"].
 # Experimental features are features not stable enough for production,
 # they may break compatibility, and are prepared for a big version bump.

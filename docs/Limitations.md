@@ -177,17 +177,30 @@ has been exceeded and evicts the pod.
 
 At the time of writing, the filesystem metadata allocation with the current
 `block-plain` ext4 formatting options is expected to be approximately 0.08% of
-the logical filesystem size. The exact value depends on the ext4 formatting
-options and `e2fsprogs` version. The `block-encrypted` variant can incur
-additional encryption and integrity metadata overhead. In testing with a
-2.9 TB logical filesystem, this additional overhead was approximately 50 MB,
-compared with approximately 2.5 GB of total metadata allocation.
+the logical filesystem size. Most of it is the guest kernel zeroing every ext4
+inode table in the background after the first mount (`mkfs.ext4` leaves
+`lazy_itable_init` enabled and cannot mark the block groups of a block device
+as already zeroed). The exact value depends on the ext4 formatting options and
+`e2fsprogs` version. The `block-encrypted` variant can incur additional
+encryption and integrity metadata overhead. In testing with a 2.9 TB logical
+filesystem, this additional overhead was approximately 50 MB, compared with
+approximately 2.5 GB of total metadata allocation.
 
-Current operational mitigations are to provide enough `sizeLimit` headroom for
-filesystem metadata  (i.e. such that `sizeLimit` is greater than 0.08% of the
-host filesystem size) or place kubelet's volume data on a smaller dedicated
-filesystem. There is currently no Kata configuration option that caps the
-block-backed `emptyDir` image size.
+For `block-plain`, setting `emptydir_noinit_itable = true` under `[runtime]`
+(default `false`) mounts the guest ext4 filesystem with `noinit_itable`,
+skipping background inode-table zeroing so inode blocks allocate only as files
+are created. It has no effect on `block-encrypted`.
+
+With agent policy enabled, `emptyDir_plain.options` in `genpolicy-settings.json`
+must match the exact option list and order the runtime sends or mounts are
+denied: `["discard", "noinit_itable"]` when block discard is supported (all Go
+hypervisors; `runtime-rs` with Cloud Hypervisor, QEMU, Dragonball, OpenVMM), or
+`["noinit_itable"]` otherwise (`runtime-rs` Firecracker, remote).
+
+Current mitigations are enabling `emptydir_noinit_itable` for `block-plain`,
+sizing `sizeLimit` above 0.08% of the host filesystem (when off or for
+`block-encrypted`), or placing kubelet volumes on a smaller dedicated
+filesystem. No Kata setting caps the block-backed `emptyDir` image size.
 
 Potential solutions and mitigations are tracked in Kata Containers
 [`emptyDir.sizeLimit` issue #2438](https://github.com/kata-containers/kata-containers/issues/2438).
