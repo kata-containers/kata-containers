@@ -305,12 +305,11 @@ impl CloudHypervisorInner {
             .is_direct
             .unwrap_or(self.config.blockdev_info.block_device_cache_direct);
 
+        let (bw_rate, bw_burst) = self.config.blockdev_info.disk_rate_limiter_bw_bytes();
         disk_config.rate_limiter_config = RateLimiterConfig::new(
-            self.config.blockdev_info.disk_rate_limiter_bw_max_rate,
+            bw_rate,
             self.config.blockdev_info.disk_rate_limiter_ops_max_rate,
-            self.config
-                .blockdev_info
-                .disk_rate_limiter_bw_one_time_burst,
+            bw_burst,
             self.config
                 .blockdev_info
                 .disk_rate_limiter_ops_one_time_burst,
@@ -748,6 +747,19 @@ mod tests {
         let contents = std::fs::read_to_string(&descriptor).unwrap();
         assert!(contents.contains(&format!("RW 1 FLAT \"{}\" 0", first.display())));
         assert!(contents.contains(&format!("RW 2 FLAT \"{}\" 0", second.display())));
+    }
+
+    #[test]
+    fn test_disk_bandwidth_limit_is_in_bits() {
+        let mut ch = CloudHypervisorInner::default();
+        ch.config.blockdev_info.disk_rate_limiter_bw_max_rate = 80_000_000;
+        ch.config.blockdev_info.disk_rate_limiter_bw_one_time_burst = Some(8_000_000);
+
+        let disk = ch.make_disk_config(&BlockConfigModern::default()).unwrap();
+
+        let bandwidth = disk.rate_limiter_config.unwrap().bandwidth.unwrap();
+        assert_eq!(bandwidth.size, 10_000_000);
+        assert_eq!(bandwidth.one_time_burst, Some(1_000_000));
     }
 
     #[test]
