@@ -17,7 +17,6 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use shim_interface::shim_mgmt::client::MgmtClient;
 use slog::{self, info};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
@@ -97,7 +96,7 @@ async fn metrics_uri_handler<B>(req: Request<B>) -> Result<Response<Full<Bytes>>
 
     if let Some(uri_query) = req.uri().query() {
         if let Ok(sandbox_id) = parse_sandbox_id(uri_query) {
-            response_body += &get_runtime_metrics(sandbox_id)
+            response_body += &get_runtime_metrics(&sandbox_id)
                 .await
                 .context(format!("{response_body}\nFailed to Get Runtime Metrics"))?;
         }
@@ -141,17 +140,11 @@ async fn not_found_uri_handler<B>(_req: Request<B>) -> Result<Response<Full<Byte
         .map_err(|e| anyhow!("Failed to Build Response {:?}", e))
 }
 
-fn parse_sandbox_id(uri: &str) -> Result<&str> {
-    let uri_pairs: HashMap<_, _> = uri
-        .split_whitespace()
-        .map(|s| s.split_at(s.find('=').unwrap_or(0)))
-        .map(|(key, val)| (key, &val[1..]))
-        .collect();
-
-    match uri_pairs.get("sandbox") {
-        Some(sid) => Ok(sid.to_owned()),
-        None => Err(anyhow!("params sandbox not found")),
-    }
+fn parse_sandbox_id(uri: &str) -> Result<String> {
+    url::form_urlencoded::parse(uri.as_bytes())
+        .find(|(key, val)| key == "sandbox" && !val.is_empty())
+        .map(|(_, val)| val.into_owned())
+        .ok_or_else(|| anyhow!("params sandbox not found"))
 }
 
 #[cfg(test)]
@@ -160,8 +153,17 @@ mod tests {
 
     #[test]
     fn test_parse_sandbox_id() {
-        assert!(parse_sandbox_id("sandbox=demo_sandbox").unwrap() == "demo_sandbox");
+        assert_eq!(
+            parse_sandbox_id("sandbox=demo_sandbox").unwrap(),
+            "demo_sandbox"
+        );
+        assert_eq!(parse_sandbox_id("sandbox=demo&debug=1").unwrap(), "demo");
+        assert_eq!(parse_sandbox_id("foo=bar&sandbox=demo").unwrap(), "demo");
+        assert_eq!(parse_sandbox_id("sandbox=a%2Db").unwrap(), "a-b");
         assert!(parse_sandbox_id("foo=bar").is_err());
+        assert!(parse_sandbox_id("é").is_err());
+        assert!(parse_sandbox_id("sandbox").is_err());
+        assert!(parse_sandbox_id("sandbox=").is_err());
     }
 
     #[tokio::test]
