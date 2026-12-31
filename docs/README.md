@@ -47,6 +47,8 @@ Documents that help to understand and contribute to Kata Containers.
 * [Kata Containers design](./design/README.md): More Kata Containers design documents
 * [Kata Containers threat model](./threat-model/threat-model.md): Kata Containers threat model
 * [Maintenance in Kata Containers](./Maintenance.md): Classification of the levels of maintenance/support in the project
+* [Deprecation process](./deprecation.md): How features, components and platforms are deprecated and removed
+* [Removed features](./removed-features.md): Historical record of features that have been removed
 
 ### How to Contribute
 

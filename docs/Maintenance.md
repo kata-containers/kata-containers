@@ -17,7 +17,10 @@ We have five categories of maintenance/support:
   missing/outdated documentation, or lacking CI tests to ensure its stability
 1. Not maintained: No current maintainers, but the community is open to receive them. May be moved into deprecated
 1. Experimental: A new(ish) feature that hasn't reached maturity yet. Not recommended for use
-1. Deprecated: Deprecated and unsupported. Recommended to move away from it. Might have a date/release target for removal
+1. Deprecated: Deprecated and unsupported. Recommended to move away from it. Entries deprecated via
+  the [deprecation process](deprecation.md) record the release they were deprecated in, the earliest release
+  eligible for removal, and a link to the deprecation issue; older entries may carry a date/release target for
+  removal
 
 ## Becoming a maintainer
 
