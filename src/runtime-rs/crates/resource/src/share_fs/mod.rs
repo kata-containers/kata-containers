@@ -19,7 +19,8 @@ pub use nydus::nydus_daemon::{Nydusd, NydusdConfig};
 mod utils;
 use tokio::sync::Mutex;
 pub use utils::{
-    do_get_guest_path, do_get_guest_share_path, do_get_host_path, get_host_rw_shared_path,
+    do_get_guest_local_path, do_get_guest_path, do_get_guest_share_path, do_get_host_path,
+    get_host_rw_shared_path,
 };
 mod virtio_fs_share_mount;
 pub(crate) use virtio_fs_share_mount::cleanup_host_share_path;
@@ -62,6 +63,11 @@ pub fn kata_host_shared_dir() -> String {
 
 pub fn kata_guest_share_dir() -> String {
     prefix_with_rootless_dir(DEFAULT_KATA_GUEST_SHARE_DIR)
+}
+
+/// Base directory for guest-local paths, independent of the host VMM user.
+pub fn kata_guest_local_dir() -> &'static str {
+    DEFAULT_KATA_GUEST_SHARE_DIR
 }
 
 /// The virtiofs mount point in the guest for nydusd mode.
