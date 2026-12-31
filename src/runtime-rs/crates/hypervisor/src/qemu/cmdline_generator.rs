@@ -3363,7 +3363,7 @@ impl<'a> QemuCmdLine<'a> {
         self.memory.max_size != 0 && self.memory.num_slots != 0
     }
 
-    pub fn add_nvdimm(&mut self, path: &str, is_readonly: bool) -> Result<()> {
+    pub fn add_nvdimm(&mut self, index: u64, path: &str, is_readonly: bool) -> Result<()> {
         self.machine.set_nvdimm(true);
         if self.memory.max_size == 0 || self.memory.num_slots == 0 {
             info!(
@@ -3383,11 +3383,12 @@ impl<'a> QemuCmdLine<'a> {
             }
         };
 
-        let mut mem_file = MemoryBackendFile::new("TODO", path, filesize);
+        let id = format!("mem{index}");
+        let mut mem_file = MemoryBackendFile::new(&id, path, filesize);
         mem_file.set_readonly(is_readonly);
         self.devices.push(Box::new(mem_file));
 
-        let nvdimm = DeviceNvdimm::new("TODO", is_readonly);
+        let nvdimm = DeviceNvdimm::new(&id, is_readonly);
         self.devices.push(Box::new(nvdimm));
 
         Ok(())
@@ -4188,6 +4189,30 @@ mod tests {
             .iter()
             .flat_map(|param| param.split(','))
             .any(|param| param == expected)
+    }
+
+    #[actix_rt::test]
+    #[serial]
+    async fn test_multiple_nvdimm_backends() {
+        let mut config = test_qemu_config(Some("none"), false);
+        config.memory_info.memory_slots = 2;
+        config.memory_info.default_maxmemory = 4096;
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(QMP_SOCKET_FILE);
+        let mut cmdline = QemuCmdLine::new("multiple-nvdimm", &config).unwrap();
+        for index in [0, 3] {
+            let path = dir.path().join(index.to_string());
+            std::fs::write(&path, [0_u8; 4096]).unwrap();
+            cmdline
+                .add_nvdimm(index, path.to_str().unwrap(), true)
+                .unwrap();
+        }
+        let params = cmdline.build().await.unwrap();
+        for id in ["mem0", "mem3"] {
+            assert!(contains_param(&params, &format!("id={id}")));
+            assert!(contains_param(&params, &format!("memdev={id}")));
+        }
+        let _ = std::fs::remove_file(QMP_SOCKET_FILE);
     }
 
     fn test_qemu_config(shared_fs: Option<&str>, enable_mem_prealloc: bool) -> HypervisorConfig {
