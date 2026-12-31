@@ -118,6 +118,7 @@ impl ShimExecutor {
                     err
                 ),
             }
+            return Err(e).context("cleanup runtime state");
         }
 
         Ok(rsp)
