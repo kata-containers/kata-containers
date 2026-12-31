@@ -1127,6 +1127,10 @@ static-checks-build: $(GENERATED_FILES)
 
 $(TARGET): $(GENERATED_FILES) $(TARGET_PATH)
 
+ifeq ($(TRIPLE),loongarch64-unknown-linux-musl)
+        override EXTRA_RUSTFLAGS += -C target-feature=+crt-static
+endif
+
 # Cargo tracks feature selections; Make's timestamp check does not.
 .PHONY: force-runtime-build
 force-runtime-build:
