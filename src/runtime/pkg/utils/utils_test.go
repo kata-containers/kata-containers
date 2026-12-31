@@ -34,6 +34,30 @@ func TestGzipAccepted(t *testing.T) {
 			result: true,
 		},
 		{
+			header: "gzip;q=0",
+			result: false,
+		},
+		{
+			header: "gzip;q=0.0",
+			result: false,
+		},
+		{
+			header: "gzip; q=0.000",
+			result: false,
+		},
+		{
+			header: "deflate, gzip;q=0",
+			result: false,
+		},
+		{
+			header: "gzip;q=0.001",
+			result: true,
+		},
+		{
+			header: "deflate, gzip;q=1.0",
+			result: true,
+		},
+		{
 			header: "deflate, gzip;q=1.0, *;q=0.5",
 			result: true,
 		},
@@ -45,7 +69,7 @@ func TestGzipAccepted(t *testing.T) {
 		tc := testCases[i]
 		h[acceptEncodingHeader] = []string{tc.header}
 		b := GzipAccepted(h)
-		assert.Equal(tc.result, b)
+		assert.Equal(tc.result, b, "Accept-Encoding: %s", tc.header)
 	}
 }
 
