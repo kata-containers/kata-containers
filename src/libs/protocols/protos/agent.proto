@@ -640,6 +640,7 @@ message MemAgentMemcgConfig {
 	optional uint32 period_psi_percent_limit = 5;
 	optional uint32 eviction_psi_percent_limit = 6;
 	optional uint64 eviction_run_aging_count_min = 7;
+	optional uint64 eviction_batch_pages = 8;
 }
 
 message MemAgentCompactConfig {

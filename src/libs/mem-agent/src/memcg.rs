@@ -31,6 +31,7 @@ pub struct SingleOptionConfig {
     pub period_psi_percent_limit: Option<u8>,
     pub eviction_psi_percent_limit: Option<u8>,
     pub eviction_run_aging_count_min: Option<u64>,
+    pub eviction_batch_pages: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +59,7 @@ pub struct SingleConfig {
     pub period_psi_percent_limit: u8,
     pub eviction_psi_percent_limit: u8,
     pub eviction_run_aging_count_min: u64,
+    pub eviction_batch_pages: u64,
 }
 
 impl Default for SingleConfig {
@@ -70,6 +72,7 @@ impl Default for SingleConfig {
             period_psi_percent_limit: 1,
             eviction_psi_percent_limit: 1,
             eviction_run_aging_count_min: 3,
+            eviction_batch_pages: 4096,
         }
     }
 }
@@ -106,6 +109,9 @@ impl SingleConfig {
         }
         if let Some(p) = new_config.eviction_run_aging_count_min {
             self.eviction_run_aging_count_min = p;
+        }
+        if let Some(p) = new_config.eviction_batch_pages {
+            self.eviction_batch_pages = p;
         }
 
         need_reset
@@ -1239,12 +1245,16 @@ impl MemCG {
                         ei.last_min_lru_anon = ci.min_lru_anon;
                     }
 
-                    let swap_not_available = match self.swap_not_available() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            ret = Err(anyhow!("swap_not_available failed: {e:?}"));
-                            break 'main_loop;
+                    let swap_not_available = if swap {
+                        match self.swap_not_available() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                ret = Err(anyhow!("swap_not_available failed: {e:?}"));
+                                break 'main_loop;
+                            }
                         }
+                    } else {
+                        true
                     };
 
                     // get swapiness
@@ -1278,7 +1288,13 @@ impl MemCG {
                         swappiness
                     );
 
-                    match mglru::run_eviction(ci.memcg_id, ci.numa_id, ci.min_seq, swappiness, 1) {
+                    match mglru::run_eviction(
+                        ci.memcg_id,
+                        ci.numa_id,
+                        ci.min_seq,
+                        swappiness,
+                        config.eviction_batch_pages.max(1) as usize,
+                    ) {
                         Ok(_) => {}
                         Err(e) => {
                             error!(

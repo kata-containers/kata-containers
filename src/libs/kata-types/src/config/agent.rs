@@ -38,6 +38,8 @@ pub struct MemAgent {
     pub memcg_eviction_psi_percent_limit: Option<u8>,
     #[serde(default)]
     pub memcg_eviction_run_aging_count_min: Option<u64>,
+    #[serde(default)]
+    pub memcg_eviction_batch_pages: Option<u64>,
 
     #[serde(default)]
     pub compact_disable: Option<bool>,
