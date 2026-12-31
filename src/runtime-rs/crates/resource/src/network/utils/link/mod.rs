@@ -14,7 +14,7 @@ pub use manager::get_link_from_message;
 
 use std::os::unix::io::RawFd;
 
-use netlink_packet_route::link::State;
+use netlink_packet_route::link::{NetkitMode, State};
 
 #[cfg(test)]
 pub use create::net_test_utils;
@@ -145,4 +145,8 @@ pub trait Link: Send + Sync {
     fn attrs(&self) -> &LinkAttrs;
     fn set_attrs(&mut self, attr: LinkAttrs);
     fn r#type(&self) -> &str;
+    /// The mode of a netkit device, None for any other device.
+    fn netkit_mode(&self) -> Option<NetkitMode> {
+        None
+    }
 }

@@ -5,7 +5,7 @@
 //
 
 use netlink_packet_route::link::{
-    InfoBridge, InfoData, InfoKind, LinkAttribute, LinkInfo, LinkMessage,
+    InfoBridge, InfoData, InfoKind, InfoNetkit, LinkAttribute, LinkInfo, LinkMessage, NetkitMode,
 };
 
 use super::{Link, LinkAttrs};
@@ -100,6 +100,11 @@ fn link_info(mut infos: Vec<LinkInfo>) -> Box<dyn Link> {
                         link = Some(Box::new(Veth::default()));
                     }
                 }
+                InfoKind::Netkit => {
+                    if link.is_none() {
+                        link = Some(Box::new(Netkit::default()));
+                    }
+                }
                 InfoKind::IpVlan => {
                     if link.is_none() {
                         link = Some(Box::new(IpVlan::default()));
@@ -132,6 +137,9 @@ fn link_info(mut infos: Vec<LinkInfo>) -> Box<dyn Link> {
                 }
                 InfoData::Veth(_) => {
                     link = Some(Box::new(Veth::default()));
+                }
+                InfoData::Netkit(infos) => {
+                    link = Some(Box::new(parse_netkit(infos)));
                 }
                 InfoData::IpVlan(_) => {
                     link = Some(Box::new(IpVlan::default()));
@@ -184,6 +192,16 @@ fn parse_bridge(mut ibs: Vec<InfoBridge>) -> Bridge {
     bridge
 }
 
+fn parse_netkit(infos: Vec<InfoNetkit>) -> Netkit {
+    let mut netkit = Netkit::default();
+    for info in infos {
+        if let InfoNetkit::Mode(mode) = info {
+            netkit.mode = Some(mode);
+        }
+    }
+    netkit
+}
+
 macro_rules! impl_network_dev {
     ($r_type: literal , $r_struct: ty) => {
         impl Link for $r_struct {
@@ -227,3 +245,24 @@ pub struct Bridge {
 }
 
 impl_network_dev!("bridge", Bridge);
+
+#[derive(Debug, PartialEq, Eq, Clone, Default)]
+pub struct Netkit {
+    attrs: Option<LinkAttrs>,
+    mode: Option<NetkitMode>,
+}
+
+impl Link for Netkit {
+    fn attrs(&self) -> &LinkAttrs {
+        self.attrs.as_ref().unwrap()
+    }
+    fn set_attrs(&mut self, attr: LinkAttrs) {
+        self.attrs = Some(attr);
+    }
+    fn r#type(&self) -> &'static str {
+        "netkit"
+    }
+    fn netkit_mode(&self) -> Option<NetkitMode> {
+        self.mode
+    }
+}
