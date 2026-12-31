@@ -40,9 +40,10 @@ macro_rules! declare_index {
         let current_index = if let Some(index) = $self.$released_index.pop() {
             index
         } else {
-            $self.$index
+            let index = $self.$index;
+            $self.$index += 1;
+            index
         };
-        $self.$index += 1;
         Ok(current_index)
     }};
 }
@@ -986,6 +987,18 @@ mod tests {
             .await
             .unwrap();
         assert!(d.write().await.new_device(&pmem).await.is_err());
+    }
+
+    #[test]
+    fn reusing_a_device_index_preserves_the_next_unused_index() -> Result<()> {
+        let mut info = super::SharedInfo::default();
+        for is_pmem in [false, true] {
+            assert_eq!(info.declare_device_index(is_pmem)?, 0);
+            info.release_device_index(0, is_pmem);
+            assert_eq!(info.declare_device_index(is_pmem)?, 0);
+            assert_eq!(info.declare_device_index(is_pmem)?, 1);
+        }
+        Ok(())
     }
 
     #[tokio::test]
