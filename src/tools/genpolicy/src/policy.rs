@@ -68,6 +68,9 @@ pub struct PolicyData {
 
     /// Cluster-level settings read from genpolicy-settings.json.
     pub cluster_config: ClusterConfig,
+
+    /// Watchable volume settings read from genpolicy-settings.json.
+    pub guest_volumes: GuestVolumes,
 }
 
 /// OCI Container spec. This struct is very similar to the Spec struct from
@@ -455,6 +458,26 @@ pub struct CommonData {
     pub privileged_caps: Vec<String>,
 }
 
+/// Policy mount source of the watchable volumes that the host ships as EROFS
+/// images, whose guest mount point the agent picks.
+pub const GUEST_VOLUME_SOURCE: &str = "$(guest-volume)";
+
+/// How the host ships watchable volumes - configMaps, secrets, projected and
+/// downward API volumes - when runtime-rs has no shared filesystem: as EROFS
+/// images on block devices, protected by dm-verity.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GuestVolumes {
+    /// Whether the host ships watchable volumes this way.
+    pub enabled: bool,
+    /// File system type of the volume storages.
+    pub fstype: String,
+    /// Anchored regexes, in order, for the options of the volume storages.
+    pub options: Vec<String>,
+    /// Destinations of the settings mounts that are watchable volumes, such as
+    /// the service account token.
+    pub mounts: Vec<String>,
+}
+
 /// Configuration from "kubectl config".
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterConfig {
@@ -705,6 +728,7 @@ impl AgentPolicy {
             sandbox,
             devices: self.config.settings.devices.clone(),
             cluster_config: self.config.settings.cluster_config.clone(),
+            guest_volumes: self.config.settings.guest_volumes.clone(),
         };
 
         let json_data = serde_json::to_string_pretty(&policy_data).unwrap();

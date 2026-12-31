@@ -651,6 +651,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_volumes_guest_volumes() {
+        let dir = "createcontainer/volumes/guest_volumes";
+        let overlay =
+            include_str!("../../drop-in-examples/30-watchable-volume-images-drop-in.json");
+        runtests_variant(
+            dir,
+            &Variant {
+                settings_patch: serde_json::from_str(overlay).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await;
+        runtests_variant(
+            dir,
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([
+                    {"op": "add", "path": "/spec/containers/0/volumeMounts/0/subPathExpr", "value": "key"}
+                ])),
+                request_patch: json_patch(serde_json::json!([
+                    {"op": "replace", "path": "/OCI/Mounts/12/source", "value": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-1234567890abcdef-cm"},
+                    {"op": "remove", "path": "/storages/2"}
+                ])),
+                cases: "testcases-subpathexpr.json",
+                settings_patch: serde_json::from_str(overlay).unwrap(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_create_container_volumes_config_map() {
         runtests("createcontainer/volumes/config_map").await;
     }

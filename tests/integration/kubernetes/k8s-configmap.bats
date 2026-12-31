@@ -54,7 +54,16 @@ setup() {
 	grep_pod_exec_output "${pod_env_name}" "KUBE_CONFIG_2=value-2" "${exec_command[@]}"
 }
 
+@test "Read a ConfigMap from a volume-mounted pod" {
+	kubectl create -f "${configmap_yaml_file}"
+	kubectl create -f "${pod_volume_yaml_file}"
+	kubectl wait --for=condition=Ready --timeout="${timeout}" pod "${pod_volume_name}"
+
+	grep_pod_exec_output "${pod_volume_name}" "value-1" "${check_config_exec_command[@]}"
+}
+
 @test "ConfigMap propagation to volume-mounted pod" {
+	is_watchable_volume_image_runtime_class && skip "volumes shipped as EROFS images do not see updates"
 	original_value="value-1"
 	updated_value="updated-value-1"
 

@@ -48,6 +48,13 @@ pub fn get_policy_mounts(
             let mut mount = s_mount.clone();
             adjust_termination_path(&mut mount, yaml_container);
 
+            if settings.guest_volumes.enabled
+                && mount.type_.eq("bind")
+                && settings.guest_volumes.mounts.contains(&s_mount.destination)
+            {
+                mount.source = policy::GUEST_VOLUME_SOURCE.to_string();
+            }
+
             let guest_file_mount = mount.source.is_empty()
                 && mount.type_.eq("bind")
                 && settings.guest_file_mounts.contains(&s_mount.destination);
@@ -170,9 +177,17 @@ pub fn get_mount_and_storage(
     } else if yaml_volume.configMap.is_some() || yaml_volume.secret.is_some() {
         get_config_map_mount_and_storage(settings, p_mounts, storages, yaml_mount);
     } else if yaml_volume.projected.is_some() {
-        get_shared_bind_mount(yaml_mount, p_mounts, "rprivate", "ro");
+        if settings.guest_volumes.enabled && yaml_mount.subPathExpr.is_none() {
+            get_guest_volume_mount(yaml_mount, p_mounts);
+        } else {
+            get_shared_bind_mount(yaml_mount, p_mounts, "rprivate", "ro");
+        }
     } else if yaml_volume.downwardAPI.is_some() {
-        get_downward_api_mount(yaml_mount, p_mounts);
+        if settings.guest_volumes.enabled && yaml_mount.subPathExpr.is_none() {
+            get_guest_volume_mount(yaml_mount, p_mounts);
+        } else {
+            get_downward_api_mount(yaml_mount, p_mounts);
+        }
     } else {
         todo!("Unsupported volume type {:?}", yaml_volume);
     }
@@ -389,6 +404,15 @@ fn get_config_map_mount_and_storage(
     storages: &mut Vec<agent::Storage>,
     yaml_mount: &pod::VolumeMount,
 ) {
+    if settings.guest_volumes.enabled {
+        if yaml_mount.subPathExpr.is_some() {
+            get_shared_bind_mount(yaml_mount, p_mounts, "rprivate", "ro");
+        } else {
+            get_guest_volume_mount(yaml_mount, p_mounts);
+        }
+        return;
+    }
+
     let settings_volumes = &settings.volumes;
     let settings_config_map = &settings_volumes.configMap;
     debug!("Settings configMap: {:?}", settings_config_map);
@@ -418,6 +442,18 @@ fn get_config_map_mount_and_storage(
         source: format!("{}{name}$", settings_config_map.mount_point),
         options: settings_config_map.options.clone(),
     });
+}
+
+/// A watchable volume, mounted by the agent from an EROFS image at a guest
+/// path of its choosing.
+fn get_guest_volume_mount(yaml_mount: &pod::VolumeMount, p_mounts: &mut Vec<policy::KataMount>) {
+    add_shared_bind_mount(
+        yaml_mount,
+        p_mounts,
+        policy::GUEST_VOLUME_SOURCE.to_string(),
+        "rprivate",
+        "ro",
+    );
 }
 
 fn get_shared_bind_mount(

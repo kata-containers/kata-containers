@@ -33,6 +33,8 @@ pub struct Settings {
     /// to runtime-rs without a shared filesystem.
     #[serde(default)]
     pub guest_file_mounts: Vec<String>,
+    #[serde(default)]
+    pub guest_volumes: policy::GuestVolumes,
     pub sandbox: policy::SandboxData,
 
     /// Source regexes of the system file mounts that the runtime adds for

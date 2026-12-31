@@ -177,6 +177,22 @@ For workloads that use an agent policy, also enable the
 `30-guest-file-mounts-drop-in.json` genpolicy overlay before generating that
 policy. The runtime and policy settings must agree.
 
+## Watchable volume images
+
+On the Rust runtime with `shared_fs = "none"`, watchable Kubernetes volumes
+can be sent as read-only EROFS images instead of copied as files. To opt in,
+set `enable_watchable_volume_images = true` in `[runtime]`. For workloads with
+an agent policy, apply the `30-watchable-volume-images-drop-in.json` genpolicy
+overlay independently of the guest-file overlay.
+
+The host needs `mkfs.erofs` and `veritysetup`, and the guest needs EROFS and
+dm-verity kernel support. Kata's release builds include agent support for
+dm-verity by default. If you build the agent directly from `src/agent`, set
+`USE_DEVMAPPER=yes`; otherwise the agent rejects these volumes.
+
+Updates to the original volumes are not visible in
+running containers; recreate the containers to pick them up.
+
 ## containerd Configuration
 
 For containerd, annotations specified in the pod spec are passed down to Kata

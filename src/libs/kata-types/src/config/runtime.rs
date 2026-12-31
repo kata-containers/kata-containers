@@ -162,6 +162,10 @@ pub struct Runtime {
     #[serde(default)]
     pub enable_guest_file_mounts: bool,
 
+    /// Use EROFS images for watchable volumes when there is no shared filesystem.
+    #[serde(default)]
+    pub enable_watchable_volume_images: bool,
+
     /// Specifies how Kubernetes emptyDir volumes are handled.
     ///
     /// Options:

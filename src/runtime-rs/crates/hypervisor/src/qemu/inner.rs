@@ -24,7 +24,7 @@ use crate::utils::{
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use kata_sys_util::netns::NetnsGuard;
-use kata_types::config::hypervisor::{RootlessUser, VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
+use kata_types::config::hypervisor::{RootlessUser, VIRTIO_BLK_CCW, VIRTIO_BLK_PCI, VIRTIO_SCSI};
 use kata_types::prefix_with_rootless_dir;
 use kata_types::rootless::is_rootless;
 use kata_types::{
@@ -1386,12 +1386,9 @@ impl QemuInner {
             DeviceType::BlockModern(ref block_device) => {
                 let (index, driver) = {
                     let cfg = &block_device.lock().await.config;
-                    (
-                        cfg.index,
-                        self.config.blockdev_info.block_device_driver.clone(),
-                    )
+                    (cfg.index, qmp_block_driver(&cfg.driver_option)?)
                 };
-                qmp.hotunplug_block_device(&driver, index)
+                qmp.hotunplug_block_device(driver, index)
                     .context("hotunplug block device")?;
             }
             DeviceType::VfioModern(ref vfio_device) => {
@@ -1482,7 +1479,7 @@ impl QemuInner {
                         cfg.no_drop,
                         cfg.source.clone(),
                         cfg.discard_unmap,
-                        self.config.blockdev_info.block_device_driver.clone(),
+                        qmp_block_driver(&cfg.driver_option)?,
                         cfg.logical_sector_size,
                         cfg.physical_sector_size,
                     )
@@ -1497,6 +1494,7 @@ impl QemuInner {
                 let iothread = if self.config.enable_iothreads
                     && self.config.indep_iothreads > 0
                     && driver == VIRTIO_BLK_PCI
+                    && self.config.blockdev_info.block_device_driver == VIRTIO_BLK_PCI
                 {
                     // Use the first independent iothread (indep_iothread_0)
                     Some("indep_iothread_0")
@@ -1507,7 +1505,7 @@ impl QemuInner {
                 // Second, execute the asynchronous hotplug without holding the lock.
                 let (pci_path, addr_str) = qmp
                     .hotplug_block_device(
-                        &driver,
+                        driver,
                         index,
                         &path_on_host,
                         &aio,
@@ -1687,6 +1685,17 @@ impl Persist for QemuInner {
     }
 }
 
+fn qmp_block_driver(driver_option: &str) -> Result<&'static str> {
+    match driver_option {
+        KATA_BLK_DEV_TYPE => Ok(VIRTIO_BLK_PCI),
+        KATA_CCW_DEV_TYPE => Ok(VIRTIO_BLK_CCW),
+        KATA_SCSI_DEV_TYPE => Ok(VIRTIO_SCSI),
+        _ => Err(anyhow!(
+            "unsupported QEMU block hotplug driver {driver_option}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -1696,6 +1705,14 @@ mod tests {
     use crate::qemu::Qemu;
     use crate::Hypervisor;
     use rstest::rstest;
+
+    #[test]
+    fn block_hotplug_uses_the_devices_transport() {
+        assert_eq!(qmp_block_driver(KATA_BLK_DEV_TYPE).unwrap(), VIRTIO_BLK_PCI);
+        assert_eq!(qmp_block_driver(KATA_CCW_DEV_TYPE).unwrap(), VIRTIO_BLK_CCW);
+        assert_eq!(qmp_block_driver(KATA_SCSI_DEV_TYPE).unwrap(), VIRTIO_SCSI);
+        assert!(qmp_block_driver(KATA_NVDIMM_DEV_TYPE).is_err());
+    }
 
     #[tokio::test]
     async fn a_qemu_that_exits_before_qmp_is_ready_is_reported_at_once() {

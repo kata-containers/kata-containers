@@ -8,6 +8,7 @@ pub(crate) mod block_emptydir_volume;
 mod block_volume;
 mod default_volume;
 mod ephemeral_volume;
+pub(crate) mod erofs_volume;
 mod guest_file_volume;
 pub mod hugepage;
 mod local_volume;
@@ -48,6 +49,7 @@ pub struct VolumeContext<'a> {
     pub agent: Arc<dyn Agent>,
     pub emptydir_mode: &'a str,
     pub enable_guest_file_mounts: bool,
+    pub enable_watchable_volume_images: bool,
     pub fs_sharing_supported: bool,
     pub block_device_discard_supported: bool,
 }
@@ -202,6 +204,18 @@ impl VolumeResource {
                     guest_file_volume::GuestFileVolume::new(m, spec, ctx.agent.clone())
                         .await
                         .with_context(|| format!("new guest file volume {m:?}"))?,
+                )
+            } else if ctx.enable_watchable_volume_images
+                && share_fs.is_none()
+                && share_fs_volume::is_share_fs_volume(m)
+                && erofs_volume::is_erofs_volume(m)
+            {
+                // Without a shared filesystem, watchable volumes reach the
+                // guest as verified EROFS images instead of through CopyFile.
+                Arc::new(
+                    erofs_volume::ErofsVolume::new(d, m, sid, cid)
+                        .await
+                        .with_context(|| format!("new erofs volume {m:?}"))?,
                 )
             } else if share_fs_volume::is_share_fs_volume(m) {
                 Arc::new(
