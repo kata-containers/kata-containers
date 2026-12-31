@@ -20,7 +20,10 @@ use kata_types::annotations::KATA_ANNO_CFG_RUNTIME_ENVD;
 use nix::{
     errno::Errno,
     fcntl::{fcntl, open, AtFlags, FcntlArg, OFlag},
-    sys::stat::{fstat, Mode, SFlag},
+    sys::{
+        stat::{fstat, Mode, SFlag},
+        wait::waitpid,
+    },
     unistd::{dup2_stderr, dup2_stdin, dup2_stdout, execveat, fork, ForkResult},
 };
 
@@ -106,13 +109,81 @@ impl Envd {
                 let error_output = fcntl(std::io::stderr(), FcntlArg::F_DUPFD_CLOEXEC(3))
                     .ok()
                     .map(|fd| unsafe { File::from_raw_fd(fd) });
-                let error = self.exec().unwrap_err();
-                if let Some(mut output) = error_output {
-                    let _ = writeln!(output, "envd start failed: {error:#}");
-                }
-                unsafe { libc::_exit(127) }
+                self.run_with_subreaper(error_output)
             }
         }
+    }
+
+    /// Run envd under a child subreaper that reaps its orphaned descendants.
+    ///
+    /// envd waits only for the processes it starts itself. In a VM their
+    /// orphans are reaped by systemd as PID 1, but in a container PID 1 is the
+    /// image entrypoint, which usually never waits, so every orphan would stay
+    /// a zombie until the container is destroyed. This supervisor adopts them
+    /// instead. It keeps neither the workload's standard streams nor the
+    /// descriptors saved for envd, and it never returns.
+    fn run_with_subreaper(self, mut error_output: Option<File>) -> ! {
+        if let Err(err) = capctl::prctl::set_subreaper(true) {
+            // A seccomp policy that rejects prctl must not keep envd from
+            // starting, so fall back to the direct exec path. Its orphans then
+            // stay unreaped, as they did before the subreaper existed.
+            report_error(
+                &mut error_output,
+                format_args!("envd subreaper unavailable ({err}); starting envd directly"),
+            );
+            self.exec_or_exit(error_output)
+        }
+
+        // The supervisor must not keep the workload's output open.
+        if let Err(err) = redirect_stdio_to_null() {
+            report_error(
+                &mut error_output,
+                format_args!("envd start failed: redirect stdio: {err:#}"),
+            );
+            unsafe { libc::_exit(127) }
+        }
+
+        match unsafe { fork() } {
+            Err(err) => {
+                report_error(
+                    &mut error_output,
+                    format_args!("envd start failed: fork envd: {err}"),
+                );
+                unsafe { libc::_exit(127) }
+            }
+            // The signal mask and the SIGCHLD disposition are untouched, so
+            // envd inherits the workload's signal state unchanged.
+            Ok(ForkResult::Child) => self.exec_or_exit(error_output),
+            Ok(ForkResult::Parent { .. }) => {
+                drop(error_output);
+                drop(self);
+                close_extra_fds();
+
+                loop {
+                    match waitpid(None, None) {
+                        Ok(_) | Err(Errno::EINTR) => {}
+                        // The kernel reparents a dying process's children to the
+                        // nearest subreaper before that process becomes waitable,
+                        // so ECHILD means the whole envd tree is gone and reaped.
+                        // Park instead of exiting, so the supervisor itself does
+                        // not become a zombie of the workload.
+                        Err(Errno::ECHILD) => loop {
+                            std::thread::park();
+                        },
+                        Err(_) => unsafe { libc::_exit(127) },
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_or_exit(self, mut error_output: Option<File>) -> ! {
+        let err = self.exec().unwrap_err();
+        report_error(
+            &mut error_output,
+            format_args!("envd start failed: {err:#}"),
+        );
+        unsafe { libc::_exit(127) }
     }
 
     fn exec(&self) -> Result<Infallible> {
@@ -129,10 +200,7 @@ impl Envd {
             })
             .collect::<Result<_, _>>()?;
 
-        let null = File::options().read(true).write(true).open("/dev/null")?;
-        dup2_stdin(&null)?;
-        dup2_stdout(&null)?;
-        dup2_stderr(&null)?;
+        redirect_stdio_to_null()?;
 
         execveat(
             &self.binary_fd,
@@ -142,6 +210,43 @@ impl Envd {
             AtFlags::AT_EMPTY_PATH,
         )
         .context("execute envd by fd")
+    }
+}
+
+fn report_error(error_output: &mut Option<File>, message: std::fmt::Arguments<'_>) {
+    if let Some(out) = error_output {
+        let _ = writeln!(out, "{message}");
+    }
+}
+
+fn redirect_stdio_to_null() -> Result<()> {
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    dup2_stdin(&null)?;
+    dup2_stdout(&null)?;
+    dup2_stderr(&null)?;
+    Ok(())
+}
+
+/// Close every inherited descriptor above the standard streams.
+///
+/// The supervisor never execs, so it would hold every descriptor it inherited
+/// until the container is destroyed and keep the read end of a passfd pipe or
+/// socket from ever reaching EOF. Closing them restores the `O_CLOEXEC`
+/// contract the direct exec path relied on. Scanning `/proc/self/fd` needs
+/// only `openat`, `newfstatat`, `getdents64` and `close`, unlike `close_range`,
+/// which a strict seccomp policy may reject.
+fn close_extra_fds() {
+    let fds: Vec<i32> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&fd| fd >= 3)
+            .collect(),
+        Err(_) => return,
+    };
+    // The directory handle is dropped with the iterator, so closing its own
+    // descriptor again only fails with EBADF.
+    for fd in fds {
+        unsafe { libc::close(fd) };
     }
 }
 
@@ -263,26 +368,265 @@ mod tests {
         }
     }
 
-    #[test]
-    fn child_exec_failure_exits_without_returning() {
+    /// Run `check` in a forked process, so it can start envd without affecting
+    /// the caller's children or standard streams.
+    fn in_isolated_process(check: impl FnOnce() -> Result<(), String>) {
         use nix::sys::wait::{waitpid, WaitStatus};
-
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("invalid-elf");
-        fs::write(&file, "invalid executable").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-        let envd = test_envd(&file, vec![]);
 
         match unsafe { fork() }.unwrap() {
             ForkResult::Child => {
-                envd.start();
-                let exited = matches!(waitpid(None, None), Ok(WaitStatus::Exited(_, 127)));
-                unsafe { libc::_exit(if exited { 0 } else { 1 }) }
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+                let code = match outcome {
+                    Ok(Ok(())) => 0,
+                    Ok(Err(reason)) => {
+                        eprintln!("envd test failed: {reason}");
+                        1
+                    }
+                    Err(_) => 1,
+                };
+                stop_children();
+                unsafe { libc::_exit(code) }
             }
             ForkResult::Parent { child } => {
                 assert_eq!(waitpid(child, None).unwrap(), WaitStatus::Exited(child, 0));
             }
         }
+    }
+
+    /// Stop the processes this process started. The subreaper parks until the
+    /// container is destroyed, so it never exits on its own.
+    fn stop_children() {
+        use nix::{
+            sys::{
+                signal::{kill, Signal},
+                wait::waitpid,
+            },
+            unistd::Pid,
+        };
+
+        let Ok(children) = fs::read_to_string("/proc/thread-self/children") else {
+            return;
+        };
+        for pid in children.split_whitespace() {
+            let Ok(pid) = pid.parse::<i32>() else {
+                continue;
+            };
+            let pid = Pid::from_raw(pid);
+            let _ = kill(pid, Signal::SIGKILL);
+            let _ = waitpid(pid, None);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn exec_failure_is_reported_while_the_subreaper_stays_alive() {
+        use nix::{
+            sys::wait::{waitpid, WaitPidFlag, WaitStatus},
+            unistd::{dup2_stderr, pipe2, Pid},
+        };
+        use std::{
+            io::Read,
+            time::{Duration, Instant},
+        };
+
+        in_isolated_process(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("invalid-elf");
+            fs::write(&file, "invalid executable").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let (error_read, error_write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+            let saved_stderr = fcntl(std::io::stderr(), FcntlArg::F_DUPFD_CLOEXEC(3)).unwrap();
+            dup2_stderr(&error_write).unwrap();
+            drop(error_write);
+
+            test_envd(&file, vec![]).start();
+
+            // Release the pipe's write end, so reading it ends at EOF once
+            // envd has reported the failure and the subreaper has dropped it.
+            unsafe {
+                libc::dup2(saved_stderr, libc::STDERR_FILENO);
+                libc::close(saved_stderr);
+            }
+
+            let mut error = String::new();
+            let mut reader = File::from(error_read);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut chunk = [0u8; 256];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => error.push_str(&String::from_utf8_lossy(&chunk[..count])),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(format!("no envd exec failure reported: {error}"));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("read envd error output: {err}")),
+                }
+            }
+            if !error.contains("envd start failed") {
+                return Err(format!("unexpected envd output: {error}"));
+            }
+
+            // The subreaper parks after reaping envd instead of exiting, so it
+            // does not become a zombie of the workload.
+            let children = fs::read_to_string("/proc/thread-self/children")
+                .map_err(|err| format!("read children: {err}"))?;
+            let children: Vec<&str> = children.split_whitespace().collect();
+            if children.len() != 1 {
+                return Err(format!("expected one subreaper, got {children:?}"));
+            }
+            let subreaper = Pid::from_raw(children[0].parse().unwrap());
+            if !matches!(
+                waitpid(subreaper, Some(WaitPidFlag::WNOHANG)),
+                Ok(WaitStatus::StillAlive)
+            ) {
+                return Err("the subreaper exited instead of parking".to_string());
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn orphaned_descendants_are_reaped_after_envd_exits() {
+        use nix::{
+            sys::signal::{kill, Signal},
+            unistd::Pid,
+        };
+        use std::time::{Duration, Instant};
+
+        // The parent of `pid`, from the field after the process name, which may
+        // itself contain spaces and parentheses.
+        fn parent_of(pid: Pid) -> std::io::Result<i32> {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+            stat.rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+                .and_then(|ppid| ppid.parse().ok())
+                .ok_or_else(|| std::io::Error::other(format!("no parent in {stat}")))
+        }
+
+        in_isolated_process(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("orphan");
+            // The stand-in envd exits at once and leaves a descendant behind,
+            // the way an envd command's orphan outlives its parent. The
+            // descendant stays alive until it is killed below, so its adoption
+            // can be observed.
+            let args = vec![
+                "-c".to_string(),
+                format!(
+                    "sh -c 'echo $$ > \"{path}\"; exec sleep 30' & exit 0",
+                    path = pidfile.display()
+                ),
+            ];
+            test_envd(Path::new("/bin/sh"), args).start();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let orphan = loop {
+                let recorded = fs::read_to_string(&pidfile).unwrap_or_default();
+                if let Ok(pid) = recorded.trim().parse::<i32>() {
+                    break Pid::from_raw(pid);
+                }
+                if Instant::now() >= deadline {
+                    return Err("the descendant never started".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+
+            // The subreaper itself has to adopt the orphan. Waiting for the
+            // orphan to leave /proc alone would also pass on a host whose PID 1
+            // reaps, which hides a missing subreaper.
+            let children = fs::read_to_string("/proc/thread-self/children")
+                .map_err(|err| format!("read children: {err}"))?;
+            let supervisor = children
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| "no subreaper was started".to_string())?
+                .parse::<i32>()
+                .map_err(|err| format!("parse subreaper pid: {err}"))?;
+            loop {
+                match parent_of(orphan) {
+                    Ok(parent) if parent == supervisor => break,
+                    Ok(parent) => {
+                        if Instant::now() >= deadline {
+                            let _ = kill(orphan, Signal::SIGKILL);
+                            return Err(format!(
+                                "orphan {orphan} was adopted by {parent}, not the subreaper {supervisor}"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            let _ = kill(orphan, Signal::SIGKILL);
+                            return Err(format!("read orphan parent: {err}"));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let _ = kill(orphan, Signal::SIGKILL);
+
+            // A zombie keeps its /proc entry, a reaped process does not.
+            loop {
+                match fs::read_to_string(format!("/proc/{orphan}/stat")) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Ok(stat) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!("orphan {orphan} was not reaped: {stat}"));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("read orphan status: {err}")),
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn supervisor_releases_inherited_descriptors() {
+        use nix::unistd::pipe2;
+        use std::{
+            io::Read,
+            time::{Duration, Instant},
+        };
+
+        in_isolated_process(|| {
+            // Not O_CLOEXEC: the supervisor never execs, so it has to close
+            // the inherited write end itself or this reader never sees EOF.
+            let (read_end, write_end) = pipe2(OFlag::O_NONBLOCK).unwrap();
+            test_envd(
+                Path::new("/bin/sh"),
+                vec!["-c".to_string(), "exit 0".to_string()],
+            )
+            .start();
+            drop(write_end);
+
+            let mut reader = File::from(read_end);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut byte = [0u8; 1];
+            loop {
+                match reader.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(count) => return Err(format!("unexpected envd output: {count} bytes")),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(
+                                "the supervisor still holds an inherited descriptor".to_string()
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("read inherited pipe: {err}")),
+                }
+            }
+            Ok(())
+        });
     }
 
     #[test]

@@ -13,6 +13,7 @@ rootfs
 rootfses
 shimv2
 SPDK
+subreaper
 upcall
 virtcontainers
 runtimers
