@@ -1,0 +1,510 @@
+From 950330f1cc5612c5ac8e345a1511818929b76662 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Thu, 18 Jan 2024 19:51:16 +0800
+Subject: [PATCH 43/58] x86/pvm: Add event entry/exit and dispatch code
+
+In PVM, IDT-based event delivery is not used; instead, it employs a
+specific event delivery method similar to FRED.
+
+During event delivery, the old context is saved in the PVCS page by the
+hypervisor. The guest then constructs the IRET frame from the PVCS page
+on its own. For user mode events, the GS base switching is performed
+directly by the hypervisor, while the stack switching is handled by the
+guest during the entry.
+
+Although IRQs are disabled during the entry, non-maskable events (e.g.,
+NMI/MCE) can still occur, potentially causing event nesting problems. To
+address this, PVM follows the SNP restricted injection design. Before
+the IRET frame construction is completed, event injection is prohibited
+to ensure context atomicity. Once this is finished, the guest clears the
+pending bit and can handle both the original event and any pending
+non-maskable events on its own.
+
+Regarding returning from event delivery, only returning to user mode
+requires assistance from the hypervisor. The return state for user mode
+is also saved in the PVCS page, allowing the hypervisor to use this
+information to switch to user mode. In contrast, when returning to
+supervisor mode, the guest will directly use the IRET instruction.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Co-developed-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/Makefile          |   1 +
+ arch/x86/entry/entry_64_pvm.S    | 203 +++++++++++++++++++++++++++++++
+ arch/x86/include/asm/pvm_para.h  |   4 +
+ arch/x86/kernel/asm-offsets_64.c |  18 +++
+ arch/x86/kernel/pvm.c            | 182 +++++++++++++++++++++++++++
+ 5 files changed, 408 insertions(+)
+ create mode 100644 arch/x86/entry/entry_64_pvm.S
+
+diff --git a/arch/x86/entry/Makefile b/arch/x86/entry/Makefile
+index 72cae8e0ce85..4adabedf54e9 100644
+--- a/arch/x86/entry/Makefile
++++ b/arch/x86/entry/Makefile
+@@ -24,3 +24,4 @@ CFLAGS_REMOVE_entry_fred.o	+= -pg $(CC_FLAGS_FTRACE)
+ obj-$(CONFIG_X86_FRED)		+= entry_64_fred.o entry_fred.o
+ 
+ obj-$(CONFIG_IA32_EMULATION)	+= entry_64_compat.o syscall_32.o
++obj-$(CONFIG_PVM_GUEST) 	+= entry_64_pvm.o
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+new file mode 100644
+index 000000000000..6e706b24f86e
+--- /dev/null
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -0,0 +1,203 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/linkage.h>
++#include <asm/segment.h>
++#include <asm/asm-offsets.h>
++#include <asm/percpu.h>
++#include <asm/pvm_para.h>
++
++#include "calling.h"
++
++#define REDZONE_SIZE	16
++
++/* Construct struct pt_regs on stack */
++.macro PUSH_IRET_FRAME_FROM_PVCS user:req
++	movq	%rsp,	%r11
++	.if \user == 1
++		movq	PER_CPU_VAR(cpu_current_top_of_stack), %rsp
++
++		movl	PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_ss), %ecx
++		andl	$0xFFFF, %ecx
++		pushq	%rcx				/* pt_regs->ss */
++	.else
++		andq	$-16, %rsp
++
++		/*
++		 * Reserve a fixed-size area in the current stack during an
++		 * event from supervisor mode. This is for the int3 handler
++		 * to emulate a call instruction.
++		 */
++		subq	$REDZONE_SIZE, %rsp
++
++		/* TODO: check stack overflow */
++
++		pushq	$__KERNEL_DS
++	.endif
++
++	pushq	%r11					/* pt_regs->sp */
++	movl	PER_CPU_VAR(pvm_vcpu_struct + PVCS_eflags), %ecx
++	pushq	%rcx					/* pt_regs->flags */
++
++	.if \user == 1
++		movl	PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_cs), %ecx
++		andl	$0xFFFF, %ecx
++		pushq	%rcx				/* pt_regs->cs */
++	.else
++		pushq	$__KERNEL_CS
++	.endif
++
++	pushq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_rip) /* pt_regs->ip */
++
++	/* set %rcx, %r11 per PVM event handling specification */
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx), %rcx
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_r11), %r11
++.endm
++
++.macro PUSH_REGS_AND_HANDLE_EVENT handler:req
++	/* Invalidate orig_ax so that syscall_get_nr() works correctly */
++	pushq	$-1
++	PUSH_AND_CLEAR_REGS
++
++	movw	PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_errcode), %dx
++	xorl	%esi,  %esi
++	// get all async exceptions and put PVCS with non-contended xchg
++	xchgw	%si, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++	movq	%rsp, %rdi	/* %rdi -> pt_regs */
++	call	\handler
++.endm
++
++.macro POP_REGS_AND_LOAD_IRET_FRAME_INTO_PVCS
++	POP_REGS
++
++	// get PVCS before access to it
++	btsw	$PVM_PVCS_EVENT_VECTOR_STD_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++
++	// Copy %rcx, %r11 to the PVM CPU structure
++	movq	%rcx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx)
++	movq	%r11, PER_CPU_VAR(pvm_vcpu_struct + PVCS_r11)
++
++	// Copy the IRET frame to the PVM CPU structure
++	// PVCS_user_cs/ss are ignored for ERETS, load them anyway
++	movq	1*8(%rsp), %rcx		/* RIP */
++	movq	%rcx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_rip)
++	movq	2*8(%rsp), %rcx		/* CS */
++	movw	%cx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_cs)
++	movq	3*8(%rsp), %rcx		/* RFLAGS */
++	movl	%ecx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_eflags)
++	movq	5*8(%rsp), %rcx		/* SS */
++	movw	%cx, PER_CPU_VAR(pvm_vcpu_struct + PVCS_user_ss)
++
++	movq	4*8(%rsp), %rsp		/* RSP */
++.endm
++
++.code64
++.section .entry.text, "ax"
++
++SYM_CODE_START(entry_SYSCALL_64_pvm)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	PUSH_IRET_FRAME_FROM_PVCS user=1
++
++	btrw	$PVM_PVCS_EVENT_VECTOR_STD_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++	cmpw	$0, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_vector)
++	jz	entry_SYSCALL_64_after_hwframe
++
++.L_async_exception:
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_event
++	POP_REGS
++	addq	$8, %rsp
++	jmp	entry_SYSCALL_64_after_hwframe
++SYM_CODE_END(entry_SYSCALL_64_pvm)
++
++/*
++ * The new RIP value that PVM event delivery establishes is
++ * MSR_PVM_EVENT_ENTRY for vector events that occur in user mode.
++ */
++	.align 64
++SYM_CODE_START(pvm_user_event_entry)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	PUSH_IRET_FRAME_FROM_PVCS user=1
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_event
++
++SYM_INNER_LABEL(pvm_restore_regs_and_return_to_usermode, SYM_L_GLOBAL)
++	STACKLEAK_ERASE
++	POP_REGS_AND_LOAD_IRET_FRAME_INTO_PVCS
++SYM_INNER_LABEL(pvm_retu_rip, SYM_L_GLOBAL)
++	ANNOTATE_NOENDBR
++	syscall
++SYM_CODE_END(pvm_user_event_entry)
++
++/*
++ * The new RIP value that PVM event delivery establishes is
++ * MSR_PVM_EVENT_ENTRY + 512 for supervisor mode events.
++ */
++	.org pvm_user_event_entry+512, 0xcc
++SYM_CODE_START(pvm_kernel_event_entry)
++	UNWIND_HINT_ENTRY
++	ENDBR
++
++	PUSH_IRET_FRAME_FROM_PVCS user=0
++
++	// if RIP < .L_pvm_supervisor_iret_irq_enabled_start ==> skip fixup
++	leaq	.L_pvm_supervisor_iret_irq_enabled_start(%rip), %rcx
++	cmpq	RIP-RIP(%rsp), %rcx
++	ja	.L_pvm_supervisor_iret_irq_fixed
++
++	// if RIP >= .L_pvm_supervisor_iret_irq_enabled_end ==> skip fixup
++	leaq	.L_pvm_supervisor_iret_irq_enabled_end(%rip), %rcx
++	cmpq	RIP-RIP(%rsp), %rcx
++	jbe	.L_pvm_supervisor_iret_irq_fixed
++
++	// fixup to Previous IRET Frame
++	//	Previous IRET Frame
++	//	RAX
++	//	RCX
++	//	R11
++	//	HW_ring3 IRET Frame	<-- origin rsp
++	//	padding for alignment (8 bytes)
++	//	RED_ZONE (16 bytes)
++	//	Current IRET Frame
++	movq	RSP-RIP(%rsp), %rcx
++	movq	(16+40)(%rcx), %rax
++	movq	( 8+40)(%rcx), %r11
++	movq	%r11, PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx)
++	movq	( 0+40)(%rcx), %r11
++	leaq	(24+40)(%rcx), %rsp
++.L_pvm_supervisor_iret_irq_fixed:
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_rcx), %rcx
++
++	PUSH_REGS_AND_HANDLE_EVENT handler=pvm_event
++
++.L_pvm_supervisor_restore_regs_and_return:
++	POP_REGS
++	movq	%rax, (%rsp)
++	pushq	%rcx
++	pushq	%r11
++	mov	%ss, %rax
++	pushq	%rax		/* current hw SS for supervisor_iret */
++	pushq	8*7(%rsp)	/* RSP */
++	pushq	8*7(%rsp)	/* RFLAGS */
++	mov	%cs, %rax
++	pushq	%rax		/* current hw CS for supervisor_iret */
++	pushq	8*7(%rsp)	/* RIP */
++	testl	$X86_EFLAGS_IF, EFLAGS-RIP(%rsp)
++	jz	.L_pvm_supervisor_iret
++	orq	$X86_EFLAGS_IF, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++.L_pvm_supervisor_iret_irq_enabled_start:
++	btq	$PVM_EVENT_FLAGS_IP_BIT, PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags)
++	jc	.L_pvm_supervisor_iret_irq_pending
++.L_pvm_supervisor_iret:
++	movq	8*7(%rsp), %rax
++	iretq
++.L_pvm_supervisor_iret_irq_pending:
++	/* handle pending IRQ */
++	movq	$PVM_HC_IRQ_WIN, %rax
++	syscall
++	// normally don't reach here, but it can only happend when there is actually no IRQ pending
++	movq	8*5(%rsp), %r11
++	movq	8*6(%rsp), %rcx
++	jmp	.L_pvm_supervisor_iret
++.L_pvm_supervisor_iret_irq_enabled_end:
++SYM_CODE_END(pvm_kernel_event_entry)
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index f4d4a605d149..91c06dfcedfd 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -72,6 +72,10 @@ static inline bool pvm_kernel_layout_relocate(void)
+ }
+ #endif /* CONFIG_PVM_GUEST */
+ 
++void entry_SYSCALL_64_pvm(void);
++void pvm_user_event_entry(void);
++void pvm_retu_rip(void);
++__visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode);
+ #endif /* !__ASSEMBLER__ */
+ 
+ #endif /* _ASM_X86_PVM_PARA_H */
+diff --git a/arch/x86/kernel/asm-offsets_64.c b/arch/x86/kernel/asm-offsets_64.c
+index 590b6cd0eac0..a8450ce17983 100644
+--- a/arch/x86/kernel/asm-offsets_64.c
++++ b/arch/x86/kernel/asm-offsets_64.c
+@@ -4,6 +4,7 @@
+ #endif
+ 
+ #include <asm/ia32.h>
++#include <asm/pvm_para.h>
+ 
+ #if defined(CONFIG_KVM_GUEST)
+ #include <asm/kvm_para.h>
+@@ -54,5 +55,22 @@ int main(void)
+ 	BLANK();
+ #undef ENTRY
+ 
++#ifdef CONFIG_PVM_GUEST
++#define ENTRY(entry) OFFSET(PVCS_ ## entry, pvm_vcpu_struct, entry)
++	ENTRY(event_flags);
++	ENTRY(cr2);
++	ENTRY(event_errcode);
++	ENTRY(event_vector);
++	ENTRY(user_cs);
++	ENTRY(user_ss);
++	ENTRY(user_gsbase);
++	ENTRY(eflags);
++	ENTRY(rip);
++	ENTRY(rcx);
++	ENTRY(r11);
++	BLANK();
++#undef ENTRY
++#endif
++
+ 	return 0;
+ }
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 29dc39bfca7c..63b749c7a1b5 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -11,15 +11,197 @@
+ #define pr_fmt(fmt) "pvm-guest: " fmt
+ 
+ #include <linux/mm_types.h>
++#include <linux/nospec.h>
+ 
+ #include <asm/cpufeature.h>
+ #include <asm/cpu_entry_area.h>
++#include <asm/desc.h>
+ #include <asm/pvm_para.h>
+ #include <asm/setup.h>
++#include <asm/traps.h>
++
++DEFINE_PER_CPU_PAGE_ALIGNED(struct pvm_vcpu_struct, pvm_vcpu_struct);
+ 
+ unsigned long pvm_range_start __initdata;
+ unsigned long pvm_range_end __initdata;
+ 
++static noinstr void pvm_bad_event(struct pt_regs *regs, unsigned long vector,
++				  unsigned long error_code)
++{
++	irqentry_state_t irq_state = irqentry_nmi_enter(regs);
++
++	instrumentation_begin();
++
++	/* Panic on events from supervisor mode */
++	if (!user_mode(regs)) {
++		pr_emerg("PANIC: invalid or fatal PVM event;"
++			 "vector %lu error 0x%lx at %04x:%016lx\n",
++			 vector, error_code, regs->cs, regs->ip);
++		die("invalid or fatal PVM event", regs, error_code);
++		panic("invalid or fatal PVM event");
++	} else {
++		unsigned long flags = oops_begin();
++		int sig = SIGKILL;
++
++		pr_alert("BUG: invalid or fatal FRED event;"
++			 "vector %lu error 0x%lx at %04x:%016lx\n",
++			 vector, error_code, regs->cs, regs->ip);
++
++		if (__die("Invalid or fatal FRED event", regs, error_code))
++			sig = 0;
++
++		oops_end(flags, regs, sig);
++	}
++	instrumentation_end();
++	irqentry_nmi_exit(regs, irq_state);
++}
++
++void pvm_exc_debug(struct pt_regs *regs);
++
++DEFINE_IDTENTRY_RAW(pvm_exc_debug)
++{
++	/*
++	 * There's no IST on PVM. but we still need to dispatch
++	 * to the correct handler.
++	 */
++	if (user_mode(regs))
++		noist_exc_debug(regs);
++	else
++		exc_debug(regs);
++}
++
++#ifdef CONFIG_X86_MCE
++void pvm_exc_machine_check(struct pt_regs *regs);
++
++DEFINE_IDTENTRY_RAW(pvm_exc_machine_check)
++{
++	/*
++	 * There's no IST on PVM, but we still need to dispatch
++	 * to the correct handler.
++	 */
++	if (user_mode(regs))
++		noist_exc_machine_check(regs);
++	else
++		exc_machine_check(regs);
++}
++#endif
++
++static noinstr void pvm_exception(struct pt_regs *regs, unsigned long vector,
++				  unsigned long error_code)
++{
++	switch (vector) {
++	case X86_TRAP_DE: return exc_divide_error(regs);
++	case X86_TRAP_DB: return pvm_exc_debug(regs);
++	case X86_TRAP_NMI: return exc_nmi(regs);
++	case X86_TRAP_BP: return exc_int3(regs);
++	case X86_TRAP_OF: return exc_overflow(regs);
++	case X86_TRAP_BR: return exc_bounds(regs);
++	case X86_TRAP_UD: return exc_invalid_op(regs);
++	case X86_TRAP_NM: return exc_device_not_available(regs);
++	case X86_TRAP_DF: return exc_double_fault(regs, error_code);
++	case X86_TRAP_TS: return exc_invalid_tss(regs, error_code);
++	case X86_TRAP_NP: return exc_segment_not_present(regs, error_code);
++	case X86_TRAP_SS: return exc_stack_segment(regs, error_code);
++	case X86_TRAP_GP: return exc_general_protection(regs, error_code);
++	case X86_TRAP_PF: return exc_page_fault(regs, error_code);
++	case X86_TRAP_MF: return exc_coprocessor_error(regs);
++	case X86_TRAP_AC: return exc_alignment_check(regs, error_code);
++	case X86_TRAP_XF: return exc_simd_coprocessor_error(regs);
++#ifdef CONFIG_X86_MCE
++	case X86_TRAP_MC: return pvm_exc_machine_check(regs);
++#endif
++#ifdef CONFIG_X86_CET
++	case X86_TRAP_CP: return exc_control_protection(regs, error_code);
++#endif
++	default: return pvm_bad_event(regs, vector, error_code);
++	}
++}
++
++static noinstr void pvm_handle_INT80_compat(struct pt_regs *regs)
++{
++#ifdef CONFIG_IA32_EMULATION
++	if (ia32_enabled()) {
++		int80_emulation(regs);
++		return;
++	}
++#endif
++	exc_general_protection(regs, 0);
++}
++
++#define SYSVEC(_vector, _function) [_vector - FIRST_SYSTEM_VECTOR] = sysvec_##_function
++
++static idtentry_t pvm_sysvec_table[NR_SYSTEM_VECTORS] __ro_after_init = {
++	SYSVEC(ERROR_APIC_VECTOR,		error_interrupt),
++	SYSVEC(SPURIOUS_APIC_VECTOR,		spurious_apic_interrupt),
++	SYSVEC(LOCAL_TIMER_VECTOR,		apic_timer_interrupt),
++	SYSVEC(X86_PLATFORM_IPI_VECTOR,		x86_platform_ipi),
++
++#ifdef CONFIG_SMP
++	SYSVEC(RESCHEDULE_VECTOR,		reschedule_ipi),
++	SYSVEC(CALL_FUNCTION_SINGLE_VECTOR,	call_function_single),
++	SYSVEC(CALL_FUNCTION_VECTOR,		call_function),
++	SYSVEC(REBOOT_VECTOR,			reboot),
++#endif
++#ifdef CONFIG_X86_MCE_THRESHOLD
++	SYSVEC(THRESHOLD_APIC_VECTOR,		threshold),
++#endif
++#ifdef CONFIG_X86_MCE_AMD
++	SYSVEC(DEFERRED_ERROR_VECTOR,		deferred_error),
++#endif
++#ifdef CONFIG_X86_THERMAL_VECTOR
++	SYSVEC(THERMAL_APIC_VECTOR,		thermal),
++#endif
++#ifdef CONFIG_IRQ_WORK
++	SYSVEC(IRQ_WORK_VECTOR,			irq_work),
++#endif
++#ifdef CONFIG_HAVE_KVM
++	SYSVEC(POSTED_INTR_VECTOR,		kvm_posted_intr_ipi),
++	SYSVEC(POSTED_INTR_WAKEUP_VECTOR,	kvm_posted_intr_wakeup_ipi),
++	SYSVEC(POSTED_INTR_NESTED_VECTOR,	kvm_posted_intr_nested_ipi),
++#endif
++#ifdef CONFIG_X86_POSTED_MSI
++	SYSVEC(POSTED_MSI_NOTIFICATION_VECTOR,	posted_msi_notification),
++#endif
++};
++
++static __always_inline void pvm_handle_sysvec(struct pt_regs *regs, unsigned long vector)
++{
++	unsigned int index = array_index_nospec(vector - FIRST_SYSTEM_VECTOR,
++						NR_SYSTEM_VECTORS);
++	idtentry_t func = pvm_sysvec_table[index];
++
++	if (likely(func))
++		func(regs);
++	else
++		spurious_interrupt(regs, vector);
++}
++
++__visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode)
++{
++	/* Optimize for #PF. */
++	if (likely(vector == (PVM_PVCS_EVENT_VECTOR_STD | X86_TRAP_PF)))
++		return exc_page_fault(regs, errcode);
++
++	if (unlikely(vector & (PVM_PVCS_EVENT_VECTOR_NMI | PVM_PVCS_EVENT_VECTOR_MCE))) {
++		if (vector & PVM_PVCS_EVENT_VECTOR_MCE)
++			pvm_exception(regs, X86_TRAP_MC, 0);
++		if (vector & PVM_PVCS_EVENT_VECTOR_NMI)
++			pvm_exception(regs, X86_TRAP_NMI, 0);
++	}
++	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
++		return;
++
++	vector &= 0xFF;
++	if (vector >= FIRST_SYSTEM_VECTOR)
++		pvm_handle_sysvec(regs, vector);
++	else if (vector < NUM_EXCEPTION_VECTORS)
++		pvm_exception(regs, vector, errcode);
++	else if (unlikely(vector == IA32_SYSCALL_VECTOR))
++		pvm_handle_INT80_compat(regs);
++	else
++		common_interrupt(regs, vector);
++}
++
+ #define TB_SHIFT	40
+ #define PB_SHIFT	50
+ 

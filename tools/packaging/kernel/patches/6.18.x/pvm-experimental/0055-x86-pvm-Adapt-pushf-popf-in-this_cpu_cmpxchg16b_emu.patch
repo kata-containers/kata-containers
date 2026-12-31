@@ -1,0 +1,65 @@
+From 0885aff08a34610dfb234e3aa3f87088b50cbfb3 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 19 Jan 2024 17:34:49 +0800
+Subject: [PATCH 55/58] x86/pvm: Adapt pushf/popf in this_cpu_cmpxchg16b_emu()
+
+The pushf/popf instructions in this_cpu_cmpxchg16b_emu() are
+non-privilege instructions, so they cannot be trapped and emulated,
+which could cause a boot failure. However, since the cmpxchg16b
+instruction is supported for PVM guest. we can patch
+this_cpu_cmpxchg16b_emu() and use cmpxchg16b directly.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/pvm.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index c3290dd83e3f..0dd9f1a3c165 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -432,6 +432,34 @@ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ 		common_interrupt(regs, vector);
+ }
+ 
++asm (
++	".pushsection .rodata				\n"
++	".global pvm_cmpxchg16b_emu_template		\n"
++	"pvm_cmpxchg16b_emu_template:			\n"
++	"	cmpxchg16b %gs:(%rsi)			\n"
++	"	ret					\n"
++	".global pvm_cmpxchg16b_emu_tail		\n"
++	"pvm_cmpxchg16b_emu_tail:			\n"
++	".popsection					\n"
++);
++
++extern u8 this_cpu_cmpxchg16b_emu[];
++extern u8 pvm_cmpxchg16b_emu_template[];
++extern u8 pvm_cmpxchg16b_emu_tail[];
++
++static void __init pvm_early_patch(void)
++{
++	/*
++	 * The pushf/popf instructions in this_cpu_cmpxchg16b_emu() are
++	 * non-privilege instructions, so they cannot be trapped and emulated,
++	 * which could cause a boot failure. However, since the cmpxchg16b
++	 * instruction is supported for PVM guest. we can patch
++	 * this_cpu_cmpxchg16b_emu() and use cmpxchg16b directly.
++	 */
++	memcpy(this_cpu_cmpxchg16b_emu, pvm_cmpxchg16b_emu_template,
++	       (unsigned int)(pvm_cmpxchg16b_emu_tail - pvm_cmpxchg16b_emu_template));
++}
++
+ extern void pvm_early_kernel_event_entry(void);
+ 
+ void __init pvm_early_setup(void)
+@@ -468,6 +496,8 @@ void __init pvm_early_setup(void)
+ 
+ 	wrmsrl(MSR_PVM_VCPU_STRUCT, __pa(this_cpu_ptr(&pvm_vcpu_struct)));
+ 	wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_early_kernel_event_entry - 512);
++
++	pvm_early_patch();
+ }
+ 
+ void pvm_setup_event_handling(void)

@@ -1,0 +1,119 @@
+From ddab026cf7f7a8593297c5599115e4358ac1da4c Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 19 Jan 2024 19:08:25 +0800
+Subject: [PATCH 48/58] x86/pvm: Use new cpu feature to describe XENPV and PVM
+
+Some PVOPS are patched as the native version directly if the guest is
+not a XENPV guest. However, this approach will not work after
+introducing a PVM guest. To address this, use a new CPU feature to
+describe XENPV and PVM, and ensure that those PVOPS are patched only
+when it is not a paravirtual guest.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/entry_64.S          |  5 ++---
+ arch/x86/include/asm/cpufeatures.h |  1 +
+ arch/x86/include/asm/paravirt.h    | 16 +++++++++-------
+ arch/x86/xen/enlighten_pv.c        |  1 +
+ 4 files changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index aef3b8ba68a0..b81ef72d00cc 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -128,9 +128,8 @@ SYM_INNER_LABEL(entry_SYSCALL_64_after_hwframe, SYM_L_GLOBAL)
+ 	 * In the PVM guest case we must use eretu synthetic instruction.
+ 	 */
+ 
+-	ALTERNATIVE_2 "testb %al, %al; jz swapgs_restore_regs_and_return_to_usermode", \
+-		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_XENPV, \
+-		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_KVM_PVM_GUEST
++	ALTERNATIVE "testb %al, %al; jz swapgs_restore_regs_and_return_to_usermode", \
++		"jmp swapgs_restore_regs_and_return_to_usermode", X86_FEATURE_PV_GUEST
+ 
+ 	/*
+ 	 * We win! This label is here just for ease of understanding
+diff --git a/arch/x86/include/asm/cpufeatures.h b/arch/x86/include/asm/cpufeatures.h
+index 21a86c0874ab..fe5cf77d32e1 100644
+--- a/arch/x86/include/asm/cpufeatures.h
++++ b/arch/x86/include/asm/cpufeatures.h
+@@ -229,6 +229,7 @@
+ #define X86_FEATURE_VCPUPREEMPT		( 8*32+21) /* PV vcpu_is_preempted function */
+ #define X86_FEATURE_TDX_GUEST		( 8*32+22) /* "tdx_guest" Intel Trust Domain Extensions Guest */
+ #define X86_FEATURE_KVM_PVM_GUEST	( 8*32+23) /* KVM Pagetable-based Virtual Machine guest */
++#define X86_FEATURE_PV_GUEST		( 8*32+24) /* "" Paravirtual guest */
+ 
+ /* Intel-defined CPU features, CPUID level 0x00000007:0 (EBX), word 9 */
+ #define X86_FEATURE_FSGSBASE		( 9*32+ 0) /* "fsgsbase" RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE instructions*/
+diff --git a/arch/x86/include/asm/paravirt.h b/arch/x86/include/asm/paravirt.h
+index c1c79ebe9f9b..a90bd3fdf5d2 100644
+--- a/arch/x86/include/asm/paravirt.h
++++ b/arch/x86/include/asm/paravirt.h
+@@ -151,7 +151,8 @@ static inline void write_cr0(unsigned long x)
+ static __always_inline unsigned long read_cr2(void)
+ {
+ 	return PVOP_ALT_CALLEE0(unsigned long, mmu.read_cr2,
+-				"mov %%cr2, %%rax;", ALT_NOT_XEN);
++				"mov %%cr2, %%rax;",
++				ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline void write_cr2(unsigned long x)
+@@ -162,12 +163,13 @@ static __always_inline void write_cr2(unsigned long x)
+ static inline unsigned long __read_cr3(void)
+ {
+ 	return PVOP_ALT_CALL0(unsigned long, mmu.read_cr3,
+-			      "mov %%cr3, %%rax;", ALT_NOT_XEN);
++			      "mov %%cr3, %%rax;", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static inline void write_cr3(unsigned long x)
+ {
+-	PVOP_ALT_VCALL1(mmu.write_cr3, x, "mov %%rdi, %%cr3", ALT_NOT_XEN);
++	PVOP_ALT_VCALL1(mmu.write_cr3, x,
++			"mov %%rdi, %%cr3", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static inline void __write_cr4(unsigned long x)
+@@ -665,17 +667,17 @@ bool __raw_callee_save___native_vcpu_is_preempted(long cpu);
+ static __always_inline unsigned long arch_local_save_flags(void)
+ {
+ 	return PVOP_ALT_CALLEE0(unsigned long, irq.save_fl, "pushf; pop %%rax;",
+-				ALT_NOT_XEN);
++				ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline void arch_local_irq_disable(void)
+ {
+-	PVOP_ALT_VCALLEE0(irq.irq_disable, "cli;", ALT_NOT_XEN);
++	PVOP_ALT_VCALLEE0(irq.irq_disable, "cli;", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline void arch_local_irq_enable(void)
+ {
+-	PVOP_ALT_VCALLEE0(irq.irq_enable, "sti;", ALT_NOT_XEN);
++	PVOP_ALT_VCALLEE0(irq.irq_enable, "sti;", ALT_NOT(X86_FEATURE_PV_GUEST));
+ }
+ 
+ static __always_inline unsigned long arch_local_irq_save(void)
+@@ -722,7 +724,7 @@ void native_pv_lock_init(void) __init;
+ 
+ #define SAVE_FLAGS ALTERNATIVE_2 "PARA_IRQ_save_fl;",			\
+ 				 "ALT_CALL_INSTR;", ALT_CALL_ALWAYS,	\
+-				 "pushf; pop %rax;", ALT_NOT_XEN
++				 "pushf; pop %rax;", ALT_NOT(X86_FEATURE_PV_GUEST)
+ #endif
+ #endif /* CONFIG_PARAVIRT_XXL */
+ #endif	/* CONFIG_X86_64 */
+diff --git a/arch/x86/xen/enlighten_pv.c b/arch/x86/xen/enlighten_pv.c
+index b74ff8bc7f2a..3b17309cc99f 100644
+--- a/arch/x86/xen/enlighten_pv.c
++++ b/arch/x86/xen/enlighten_pv.c
+@@ -1402,6 +1402,7 @@ asmlinkage __visible void __init xen_start_kernel(struct start_info *si)
+ 
+ 	xen_domain_type = XEN_PV_DOMAIN;
+ 	setup_force_cpu_cap(X86_FEATURE_XENPV);
++	setup_force_cpu_cap(X86_FEATURE_PV_GUEST);
+ 	xen_start_flags = xen_start_info->flags;
+ 	/* Interrupts are guaranteed to be off initially. */
+ 	early_boot_irqs_disabled = true;

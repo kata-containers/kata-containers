@@ -1,0 +1,215 @@
+From 48dcb1be676b7495eed0124cf3a53fe4d779e810 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 5 Aug 2025 14:36:14 +0800
+Subject: [PATCH 38/58] x86/pvm: Relocate the kernel into the guest address
+ window
+
+Read the PVM address window in map_kernel() for four- and five-level
+paging. Set page_offset_base before the first direct-map access, and
+call the helper before applying relocations.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/boot/startup/exports.h    |  9 ++++++
+ arch/x86/boot/startup/map_kernel.c | 51 ++++++++++++++++++++++++++++++
+ arch/x86/include/asm/pvm_para.h    |  1 +
+ arch/x86/kernel/Makefile           |  1 +
+ arch/x86/kernel/head64.c           | 12 ++++++-
+ arch/x86/kernel/head_64.S          |  5 +++
+ arch/x86/kernel/pvm.c              | 17 ++++++++++
+ 7 files changed, 95 insertions(+), 1 deletion(-)
+ create mode 100644 arch/x86/kernel/pvm.c
+
+diff --git a/arch/x86/boot/startup/exports.h b/arch/x86/boot/startup/exports.h
+index 6f7e3fa19cae..3b842a75e503 100644
+--- a/arch/x86/boot/startup/exports.h
++++ b/arch/x86/boot/startup/exports.h
+@@ -16,3 +16,12 @@ PROVIDE(svsm_process_result_codes	= __pi_svsm_process_result_codes);
+ #ifdef CONFIG_X86_PIE
+ PROVIDE(__pi___FIXADDR_TOP		= __FIXADDR_TOP);
+ #endif
++
++#ifdef CONFIG_PVM_GUEST
++PROVIDE(pvm_relocate_kernel		= __pi_pvm_relocate_kernel);
++PROVIDE(__pi_pvm_range_start		= pvm_range_start);
++PROVIDE(__pi_pvm_range_end		= pvm_range_end);
++PROVIDE(__pi_page_offset_base		= page_offset_base);
++PROVIDE(__pi_vmalloc_base		= vmalloc_base);
++PROVIDE(__pi_vmemmap_base		= vmemmap_base);
++#endif
+diff --git a/arch/x86/boot/startup/map_kernel.c b/arch/x86/boot/startup/map_kernel.c
+index 3944f273dd60..f1f2ee8d694f 100644
+--- a/arch/x86/boot/startup/map_kernel.c
++++ b/arch/x86/boot/startup/map_kernel.c
+@@ -8,6 +8,7 @@
+ 
+ #include <asm/init.h>
+ #include <asm/fixmap.h>
++#include <asm/pvm_para.h>
+ #include <asm/sections.h>
+ #include <asm/setup.h>
+ #include <asm/sev.h>
+@@ -17,6 +18,9 @@ extern unsigned int next_early_pgt;
+ 
+ static inline bool check_la57_support(void)
+ {
++	if (__pgtable_l5_enabled)
++		return true;
++
+ 	/*
+ 	 * 5-level paging is detected and enabled at kernel decompression
+ 	 * stage. Only check if it has been enabled there.
+@@ -31,6 +35,53 @@ static inline bool check_la57_support(void)
+ 	return true;
+ }
+ 
++#ifdef CONFIG_PVM_GUEST
++extern unsigned long pvm_range_start;
++extern unsigned long pvm_range_end;
++
++static void __init detect_pvm_range(void)
++{
++	unsigned long msr_val;
++	unsigned long index_start, index_end;
++
++	msr_val = __rdmsr(MSR_PVM_LINEAR_ADDRESS_RANGE);
++
++	if (check_la57_support()) {
++		vmalloc_base = __VMALLOC_BASE_L5;
++		vmemmap_base = __VMEMMAP_BASE_L5;
++		index_start = (msr_val >> 32) & 0x1ff;
++		index_end = (msr_val >> 48) & 0x1ff;
++		pvm_range_start = (0xfe00 | index_start) * PGDIR_SIZE;
++		pvm_range_end = (0xfe00 | index_end) * PGDIR_SIZE;
++	} else {
++		index_start = msr_val & 0x1ff;
++		index_end = (msr_val >> 16) & 0x1ff;
++		pvm_range_start = (0x1fffe00 | index_start) * P4D_SIZE;
++		pvm_range_end = (0x1fffe00 | index_end) * P4D_SIZE;
++
++		/*
++		 * If the host is in 5-level paging mode and the guest is in
++		 * 4-level paging mode, clear the L5 range for migration.
++		 */
++		if (((msr_val >> 32) & 0x1ff) != 0x1ff)
++			msr_val |= (0x1ffUL << 32) | (0x1ffUL << 48);
++	}
++	native_wrmsrq(MSR_PVM_LINEAR_ADDRESS_RANGE, msr_val);
++
++	/* Early page faults map pages into the direct mapping area. */
++	page_offset_base = pvm_range_start;
++}
++
++void __init pvm_relocate_kernel(struct boot_params *bp)
++{
++	if (pvm_range_end || !pvm_detect())
++		return;
++
++	detect_pvm_range();
++	bp->kaslr_va_shift = pvm_range_end - (2UL << 30) - __START_KERNEL_map;
++}
++#endif
++
+ static unsigned long __init sme_postprocess_startup(struct boot_params *bp,
+ 						    pmdval_t *pmd,
+ 						    unsigned long p2v_offset)
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index 15acd894139a..8339fbb2ad38 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -13,6 +13,7 @@
+ #include <asm/irqflags.h>
+ #include <uapi/asm/kvm_para.h>
+ 
++void pvm_relocate_kernel(struct boot_params *bp);
+ 
+ static inline void pvm_cpuid(unsigned int *eax, unsigned int *ebx,
+ 			     unsigned int *ecx, unsigned int *edx)
+diff --git a/arch/x86/kernel/Makefile b/arch/x86/kernel/Makefile
+index 558b96d53e00..6194bc9e929c 100644
+--- a/arch/x86/kernel/Makefile
++++ b/arch/x86/kernel/Makefile
+@@ -139,6 +139,7 @@ obj-$(CONFIG_AMD_NODE)		+= amd_node.o
+ obj-$(CONFIG_DEBUG_NMI_SELFTEST) += nmi_selftest.o
+ 
+ obj-$(CONFIG_KVM_GUEST)		+= kvm.o kvmclock.o
++obj-$(CONFIG_PVM_GUEST)		+= pvm.o
+ obj-$(CONFIG_PARAVIRT)		+= paravirt.o
+ obj-$(CONFIG_PARAVIRT_SPINLOCKS)+= paravirt-spinlocks.o
+ obj-$(CONFIG_PARAVIRT_CLOCK)	+= pvclock.o
+diff --git a/arch/x86/kernel/head64.c b/arch/x86/kernel/head64.c
+index fbc98894bce0..81ed2e2383bd 100644
+--- a/arch/x86/kernel/head64.c
++++ b/arch/x86/kernel/head64.c
+@@ -43,6 +43,7 @@
+ #include <asm/sev.h>
+ #include <asm/tdx.h>
+ #include <asm/init.h>
++#include <asm/pvm_para.h>
+ 
+ /* Access early boot globals before their virtual relocations are applied. */
+ #define RIP_REL_REF(var) (*(__typeof__(var) *)rip_rel_ptr(&(var)))
+@@ -77,6 +78,10 @@ EXPORT_SYMBOL(kernel_map_base);
+ SYM_PIC_ALIAS(kernel_map_base);
+ #endif
+ 
++#ifdef CONFIG_PVM_GUEST
++extern unsigned long pvm_range_start;
++#endif
++
+ /* Wipe all early page tables except for the kernel symbol map */
+ static void __init reset_early_page_tables(void)
+ {
+@@ -256,7 +261,12 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
+ 	reset_early_page_tables();
+ 
+ 	if (pgtable_l5_enabled()) {
+-		page_offset_base	= __PAGE_OFFSET_BASE_L5;
++#ifdef CONFIG_PVM_GUEST
++		if (pvm_range_start)
++			page_offset_base = pvm_range_start;
++		else
++#endif
++			page_offset_base = __PAGE_OFFSET_BASE_L5;
+ 		vmalloc_base		= __VMALLOC_BASE_L5;
+ 		vmemmap_base		= __VMEMMAP_BASE_L5;
+ 	}
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 6fe19bc68e9b..d5e59037c32a 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -71,6 +71,11 @@ SYM_CODE_START_NOALIGN(startup_64)
+ 	xorl	%edx, %edx
+ 	wrmsr
+ 
++#ifdef CONFIG_PVM_GUEST
++	movq	%r15, %rdi
++	call	pvm_relocate_kernel
++#endif
++
+ #ifdef CONFIG_X86_PIE
+ 	movq	%r15, %rdi
+ 	call	startup_64_apply_relocations
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+new file mode 100644
+index 000000000000..2702c323ba8c
+--- /dev/null
++++ b/arch/x86/kernel/pvm.c
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * KVM PVM paravirt_ops implementation
++ *
++ * Copyright (C) 2020 Ant Group
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.  See
++ * the COPYING file in the top-level directory.
++ *
++ */
++#define pr_fmt(fmt) "pvm-guest: " fmt
++
++#include <asm/cpufeature.h>
++#include <asm/pvm_para.h>
++
++unsigned long pvm_range_start __initdata;
++unsigned long pvm_range_end __initdata;

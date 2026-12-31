@@ -1,0 +1,77 @@
+From 8f775029236ed0c5e690d8094155a8953ccd1639 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 8 Dec 2026 10:56:15 +0800
+Subject: [PATCH 10/58] objtool/x86: Resolve relative switch table targets
+
+GCC emits PC32 relocations for switch tables with entries relative to
+the start of the table. Each addend includes the distance from the
+table base to its slot because PC32 relocations are slot-relative.
+
+Subtract that distance when resolving PC32 targets so objtool follows
+the actual case branches. Leave absolute table entries unchanged.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ tools/objtool/arch/x86/decode.c | 11 +++++++++++
+ tools/objtool/check.c           | 10 +++++-----
+ 2 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/tools/objtool/arch/x86/decode.c b/tools/objtool/arch/x86/decode.c
+index fdaddc636e97..eae8539ce6be 100644
+--- a/tools/objtool/arch/x86/decode.c
++++ b/tools/objtool/arch/x86/decode.c
+@@ -865,6 +865,17 @@ unsigned int arch_reloc_size(struct reloc *reloc)
+ 	}
+ }
+ 
++unsigned long arch_jump_table_sym_offset(struct reloc *reloc, struct reloc *table)
++{
++	unsigned long offset = reloc->sym->offset + reloc_addend(reloc);
++
++	/* GCC's relative table entries are based at the start of the table. */
++	if (reloc_type(reloc) == R_X86_64_PC32)
++		offset -= reloc_offset(reloc) - reloc_offset(table);
++
++	return offset;
++}
++
+ bool arch_absolute_reloc(struct elf *elf, struct reloc *reloc)
+ {
+ 	switch (reloc_type(reloc)) {
+diff --git a/tools/objtool/check.c b/tools/objtool/check.c
+index c27f52d57abf..80f3b6cefa3f 100644
+--- a/tools/objtool/check.c
++++ b/tools/objtool/check.c
+@@ -1994,8 +1994,7 @@ static int add_jump_table(struct objtool_file *file, struct instruction *insn)
+ 	struct symbol *pfunc = insn_func(insn)->pfunc;
+ 	struct reloc *table = insn_jump_table(insn);
+ 	struct instruction *dest_insn;
+-	unsigned int prev_offset = 0;
+-	struct reloc *reloc = table;
++	struct reloc *reloc = table, *prev = NULL;
+ 	struct alternative *alt;
+ 	unsigned long sym_offset;
+ 
+@@ -2012,7 +2011,8 @@ static int add_jump_table(struct objtool_file *file, struct instruction *insn)
+ 			break;
+ 
+ 		/* Make sure the table entries are consecutive: */
+-		if (prev_offset && reloc_offset(reloc) != prev_offset + arch_reloc_size(reloc))
++		if (prev && reloc_offset(reloc) !=
++		    reloc_offset(prev) + arch_reloc_size(reloc))
+ 			break;
+ 
+ 		sym_offset = arch_jump_table_sym_offset(reloc, table);
+@@ -2047,10 +2047,10 @@ static int add_jump_table(struct objtool_file *file, struct instruction *insn)
+ 		alt->next = insn->alts;
+ 		insn->alts = alt;
+ next:
+-		prev_offset = reloc_offset(reloc);
++		prev = reloc;
+ 	}
+ 
+-	if (!prev_offset) {
++	if (!prev) {
+ 		ERROR_INSN(insn, "can't find switch jump table");
+ 		return -1;
+ 	}

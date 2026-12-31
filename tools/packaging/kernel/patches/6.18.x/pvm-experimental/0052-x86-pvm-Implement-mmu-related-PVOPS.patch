@@ -1,0 +1,119 @@
+From 20a266a1159e08bcfff3a99cb5923c0024706084 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Fri, 19 Jan 2024 17:56:02 +0800
+Subject: [PATCH 52/58] x86/pvm: Implement mmu related PVOPS
+
+CR2 is passed directly in the event entry, allowing it to be read
+directly in PVOPS. Additionally, write_cr3() for context switch needs to
+notify the hypervisor in its PVOPS. For performance reasons, TLB-related
+PVOPS utilize hypercalls.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/entry/entry_64_pvm.S   |  5 ++++
+ arch/x86/include/asm/pvm_para.h |  1 +
+ arch/x86/kernel/pvm.c           | 48 +++++++++++++++++++++++++++++++++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+index 3bec818acd20..0749fb9a89ea 100644
+--- a/arch/x86/entry/entry_64_pvm.S
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -125,6 +125,11 @@ SYM_FUNC_START(pvm_hypercall)
+ SYM_FUNC_END(pvm_hypercall)
+ EXPORT_SYMBOL_GPL(pvm_hypercall)
+ 
++SYM_FUNC_START(pvm_read_cr2)
++	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_cr2), %rax
++	RET
++SYM_FUNC_END(pvm_read_cr2)
++
+ SYM_FUNC_START(pvm_save_fl)
+ 	movq	PER_CPU_VAR(pvm_vcpu_struct + PVCS_event_flags), %rax
+ 	RET
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index 3341a8291450..0f43199953eb 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -93,6 +93,7 @@ void pvm_hypercall(void);
+ void pvm_retu_rip(void);
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode);
+ __visible noinstr void pvm_event(struct pt_regs *regs, u32 vector, u32 errcode);
++unsigned long pvm_read_cr2(void);
+ void pvm_save_fl(void);
+ void pvm_irq_disable(void);
+ void pvm_irq_enable(void);
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index d909f060e154..f753df1883c7 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -24,6 +24,7 @@
+ #include <asm/traps.h>
+ 
+ DEFINE_PER_CPU_PAGE_ALIGNED(struct pvm_vcpu_struct, pvm_vcpu_struct);
++static DEFINE_PER_CPU(unsigned long, pvm_guest_cr3);
+ 
+ unsigned long pvm_range_start __initdata;
+ unsigned long pvm_range_end __initdata;
+@@ -159,6 +160,44 @@ static noinstr void pvm_safe_halt(void)
+ 	pvm_hypercall0(PVM_HC_IRQ_HALT);
+ }
+ 
++static noinstr void pvm_write_cr2(unsigned long cr2)
++{
++	native_write_cr2(cr2);
++	this_cpu_write(pvm_vcpu_struct.cr2, cr2);
++}
++
++static unsigned long pvm_read_cr3(void)
++{
++	return this_cpu_read(pvm_guest_cr3);
++}
++
++static void pvm_write_cr3(unsigned long val)
++{
++	/* Convert CR3_NO_FLUSH bit to hypercall flags. */
++	unsigned long flags = ~val >> 63;
++	unsigned long pgd = val & ~X86_CR3_PCID_NOFLUSH;
++
++	if (pgtable_l5_enabled())
++		flags |= PVM_LOAD_PGTBL_FLAGS_LA57;
++	this_cpu_write(pvm_guest_cr3, pgd);
++	pvm_hypercall2(PVM_HC_LOAD_PGTBL, flags, pgd);
++}
++
++static void pvm_flush_tlb_user(void)
++{
++	pvm_hypercall0(PVM_HC_TLB_FLUSH_CURRENT);
++}
++
++static void pvm_flush_tlb_kernel(void)
++{
++	pvm_hypercall0(PVM_HC_TLB_FLUSH);
++}
++
++static void pvm_flush_tlb_one_user(unsigned long addr)
++{
++	pvm_hypercall1(PVM_HC_TLB_INVLPG, addr);
++}
++
+ void __init pvm_early_event(struct pt_regs *regs, u32 vector, u32 errcode)
+ {
+ 	if (!likely(vector & PVM_PVCS_EVENT_VECTOR_STD))
+@@ -401,6 +440,15 @@ void __init pvm_early_setup(void)
+ 	pv_ops.irq.irq_enable = __PV_IS_CALLEE_SAVE(pvm_irq_enable);
+ 	pv_ops.irq.safe_halt = pvm_safe_halt;
+ 
++	this_cpu_write(pvm_guest_cr3, __native_read_cr3());
++	pv_ops.mmu.read_cr2 = __PV_IS_CALLEE_SAVE(pvm_read_cr2);
++	pv_ops.mmu.write_cr2 = pvm_write_cr2;
++	pv_ops.mmu.read_cr3 = pvm_read_cr3;
++	pv_ops.mmu.write_cr3 = pvm_write_cr3;
++	pv_ops.mmu.flush_tlb_user = pvm_flush_tlb_user;
++	pv_ops.mmu.flush_tlb_kernel = pvm_flush_tlb_kernel;
++	pv_ops.mmu.flush_tlb_one_user = pvm_flush_tlb_one_user;
++
+ 	wrmsrl(MSR_PVM_VCPU_STRUCT, __pa(this_cpu_ptr(&pvm_vcpu_struct)));
+ 	wrmsrl(MSR_PVM_EVENT_ENTRY, (unsigned long)(void *)pvm_early_kernel_event_entry - 512);
+ }

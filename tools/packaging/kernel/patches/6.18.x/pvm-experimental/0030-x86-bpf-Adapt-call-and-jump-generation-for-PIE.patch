@@ -1,0 +1,49 @@
+From c3de6e2396fbe4872eb6ce32323d7fbe487f467e Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 20 Aug 2025 20:04:34 +0800
+Subject: [PATCH 30/58] x86/bpf: Adapt call and jump generation for PIE
+
+Emit a dummy displacement during the sizing pass for PIE kernels and
+compute the real displacement once the image is allocated. Preserve
+call-depth accounting on both passes.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/net/bpf_jit_comp.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/arch/x86/net/bpf_jit_comp.c b/arch/x86/net/bpf_jit_comp.c
+index 39cf6974e11e..d4882447f4c1 100644
+--- a/arch/x86/net/bpf_jit_comp.c
++++ b/arch/x86/net/bpf_jit_comp.c
+@@ -19,6 +19,7 @@
+ #include <asm/text-patching.h>
+ #include <asm/unwind.h>
+ #include <asm/cfi.h>
++#include <asm/vsyscall.h>
+ 
+ static bool all_callee_regs_used[4] = {true, true, true, true};
+ 
+@@ -561,6 +562,22 @@ static int emit_patch(u8 **pprog, void *func, void *ip, u8 opcode)
+ 	u8 *prog = *pprog;
+ 	s64 offset;
+ 
++#ifdef CONFIG_X86_PIE
++	/*
++	 * If image is NULL, ip is in bottom address and func
++	 * is in kernel image address (top 2G), so the offset
++	 * is valid. However, PIE kernel image could be below
++	 * top 2G, then the offset would be out of range. Since
++	 * the length of PC-relative call/jmp is fixed, so it's
++	 * pointless to calculate the offset until the last pass.
++	 * Use 1 as the dummy offset if image is NULL.
++	*/
++	if (valid_user_address(ip)) {
++		ip = NULL;
++		func = ip + X86_PATCH_SIZE + 1;
++	}
++#endif
++
+ 	offset = func - (ip + X86_PATCH_SIZE);
+ 	if (!is_simm32(offset)) {
+ 		pr_err("Target call %p is out of range\n", func);

@@ -1,0 +1,29 @@
+From 46b69e7fc3da0538d044ef7d94beadb17b5d4ee3 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 29 Nov 2022 20:53:29 +0800
+Subject: [PATCH 04/58] x86/rethook: Adapt assembly for PIE support
+
+Change the assembly code to use only relative references of symbols for
+the kernel to be PIE compatible.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/kernel/rethook.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/x86/kernel/rethook.c b/arch/x86/kernel/rethook.c
+index 8a1c0111ae79..407a95fd6308 100644
+--- a/arch/x86/kernel/rethook.c
++++ b/arch/x86/kernel/rethook.c
+@@ -27,7 +27,11 @@ asm(
+ #ifdef CONFIG_X86_64
+ 	ANNOTATE_NOENDBR	/* This is only jumped from ret instruction */
+ 	/* Push a fake return address to tell the unwinder it's a rethook. */
++#ifdef CONFIG_X86_PIE
++	"	pushq arch_rethook_trampoline@GOTPCREL(%rip)\n"
++#else
+ 	"	pushq $arch_rethook_trampoline\n"
++#endif
+ 	UNWIND_HINT_FUNC
+ 	"       pushq $" __stringify(__KERNEL_DS) "\n"
+ 	/* Save the 'sp - 16', this will be fixed later. */

@@ -1,0 +1,39 @@
+From c5a1e6407fc40861b39220b62c5c4c0d845bc4b1 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Wed, 16 Jul 2025 12:03:44 +0800
+Subject: [PATCH 11/58] tools/objtool: Mark generated sections as writable
+
+objtool generates ELF sections such as __mcount_loc, which carry
+absolute symbol references that need to be fixed up at boot time, based
+on the actual virtual placement of the kernel binary.
+
+This involves writing to the section at boot time, and in some cases
+(e.g., when using --pie and -z text), the lld linker is more pedantic
+about this, and complains about absolute relocations operating on
+read-only sections.
+
+None of this actually matters for vmlinux, which manages its own mapping
+permissions, and so we can just set the SHF_WRITE flag on those sections
+to make the linker happy.
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ tools/objtool/check.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tools/objtool/check.c b/tools/objtool/check.c
+index 80f3b6cefa3f..50d39778a9cb 100644
+--- a/tools/objtool/check.c
++++ b/tools/objtool/check.c
+@@ -926,6 +926,10 @@ static int create_mcount_loc_sections(struct objtool_file *file)
+ 	if (!sec)
+ 		return -1;
+ 
++	/* Absolute addresses need dynamic relocations in a PIE vmlinux. */
++	if (!opts.module)
++		sec->sh.sh_flags |= SHF_WRITE;
++
+ 	sec->sh.sh_addralign = addr_size;
+ 
+ 	idx = 0;

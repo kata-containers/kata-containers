@@ -1,0 +1,140 @@
+From 8e87d9c879e1edf7e8735ebc424fc24919df5ab2 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Tue, 22 Jul 2025 11:49:38 +0800
+Subject: [PATCH 22/58] x86/kernel: Switch to PIE linking for the core kernel
+
+Build the kernel as a Position Independent Executable (PIE). This
+results in more efficient relocation processing for the virtual
+displacement of the kernel (for KASLR). More importantly, it instructs
+the linker to generate what is actually needed (a program that can be
+moved around in memory before execution), which is better than having to
+rely on the linker to create a position dependent binary that happens to
+tolerate being moved around after poking it in exactly the right manner.
+
+Note that this means that all codegen should be compatible with PIE,
+including Rust objects, so this needs to switch to the small code model
+with the PIE relocation model as well.
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+---
+ arch/x86/Kconfig                        | 12 ++++++++++--
+ arch/x86/Makefile                       |  6 ++++++
+ arch/x86/boot/compressed/misc.c         |  2 ++
+ arch/x86/kernel/vmlinux.lds.S           |  7 +++++++
+ drivers/firmware/efi/libstub/x86-stub.c |  2 ++
+ include/asm-generic/vmlinux.lds.h       |  1 +
+ 6 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index e68272f4e160..d26f1e278efd 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -309,7 +309,7 @@ config X86
+ 	select HAVE_STATIC_CALL_INLINE		if HAVE_OBJTOOL
+ 	select HAVE_PREEMPT_DYNAMIC_CALL
+ 	select HAVE_RSEQ
+-	select HAVE_RUST			if X86_64
++	select HAVE_RUST			if X86_64 && !X86_PIE
+ 	select HAVE_SYSCALL_TRACEPOINTS
+ 	select HAVE_UACCESS_VALIDATION		if HAVE_OBJTOOL
+ 	select HAVE_UNSTABLE_SCHED_CLOCK
+@@ -2095,9 +2095,16 @@ config RELOCATABLE
+ 	  (CONFIG_PHYSICAL_START) is used as the minimum location.
+ 
+ config X86_PIE
+-	def_bool n
++	bool "Build a PIE kernel"
++	default n
+ 	depends on X86_64
+ 	select ARCH_HAS_RELR
++	select RELOCATABLE
++	help
++	  This builds a PIE kernel image that could be put at any
++	  virtual address.
++
++	  Rust support is currently incompatible with PIE kernel builds.
+ 
+ config RANDOMIZE_BASE
+ 	bool "Randomize the address of the kernel image (KASLR)"
+@@ -2138,6 +2145,7 @@ config RANDOMIZE_BASE
+ config X86_NEED_RELOCS
+ 	def_bool y
+ 	depends on RANDOMIZE_BASE || (X86_32 && RELOCATABLE)
++	depends on !X86_PIE
+ 	select ARCH_VMLINUX_NEEDS_RELOCS
+ 
+ config PHYSICAL_ALIGN
+diff --git a/arch/x86/Makefile b/arch/x86/Makefile
+index aaa67529723f..067a008ed595 100644
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -259,6 +259,12 @@ endif
+ 
+ KBUILD_LDFLAGS += -m elf_$(UTS_MACHINE)
+ 
++ifdef CONFIG_X86_PIE
++ldflags-pie-$(CONFIG_LD_IS_LLD)	:= --apply-dynamic-relocs
++ldflags-pie-$(CONFIG_LD_IS_BFD)	:= -z call-nop=suffix-nop
++LDFLAGS_vmlinux			+= --pie -z text $(ldflags-pie-y)
++endif
++
+ #
+ # The 64-bit kernel must be aligned to 2MB.  Pass -z max-page-size=0x200000 to
+ # the linker to force 2MB page size regardless of the default page size used
+diff --git a/arch/x86/boot/compressed/misc.c b/arch/x86/boot/compressed/misc.c
+index 0f41ca0e52c0..d1b636668e61 100644
+--- a/arch/x86/boot/compressed/misc.c
++++ b/arch/x86/boot/compressed/misc.c
+@@ -511,6 +511,8 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
+ 		error("Destination virtual address changed when not relocatable");
+ #endif
+ 
++	boot_params_ptr->kaslr_va_shift = virt_addr - LOAD_PHYSICAL_ADDR;
++
+ 	debug_putstr("\nDecompressing Linux... ");
+ 
+ 	if (init_unaccepted_memory()) {
+diff --git a/arch/x86/kernel/vmlinux.lds.S b/arch/x86/kernel/vmlinux.lds.S
+index 9e86fe647c6a..5a66878bcef5 100644
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -450,6 +450,13 @@ SECTIONS
+ 
+ 	DISCARDS
+ 
++#ifdef CONFIG_X86_PIE
++	/DISCARD/ : {
++		*(.dynsym .gnu.hash .hash .dynamic .dynstr)
++		*(.interp .dynbss .eh_frame .sframe)
++	}
++#endif
++
+ 	/*
+ 	 * Make sure that the .got.plt is either completely empty or it
+ 	 * contains only the lazy dispatch entries.
+diff --git a/drivers/firmware/efi/libstub/x86-stub.c b/drivers/firmware/efi/libstub/x86-stub.c
+index 761121a77f9e..2fac7f257b10 100644
+--- a/drivers/firmware/efi/libstub/x86-stub.c
++++ b/drivers/firmware/efi/libstub/x86-stub.c
+@@ -782,6 +782,8 @@ static efi_status_t efi_decompress_kernel(unsigned long *kernel_entry,
+ 	if (status != EFI_SUCCESS)
+ 		return status;
+ 
++	boot_params_ptr->kaslr_va_shift = virt_addr - LOAD_PHYSICAL_ADDR;
++
+ 	entry = decompress_kernel((void *)addr, virt_addr, error);
+ 	if (entry == ULONG_MAX) {
+ 		efi_free(alloc_size, addr);
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 4200c366453b..4225d74b4f03 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -356,6 +356,7 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ 	*(DATA_MAIN)							\
+ 	*(.data..decrypted)						\
+ 	*(.ref.data)							\
++	*(.data.rel*)							\
+ 	*(.data..shared_aligned) /* percpu related */			\
+ 	*(.data..unlikely)						\
+ 	__start_once = .;						\
