@@ -300,13 +300,7 @@ fn get_guest_empty_dir_mount_and_storage(
         });
     }
 
-    let guest_directory =
-        block_emptydir && yaml_mount.subPathExpr.is_some() && settings.guest_directories;
-
-    let source = if guest_directory {
-        // The agent creates an empty directory as the source of the mount.
-        "^$".to_string()
-    } else if yaml_mount.subPathExpr.is_some() {
+    let source = if yaml_mount.subPathExpr.is_some() {
         let file_name = Path::new(&yaml_mount.mountPath).file_name().unwrap();
         let name = OsString::from(file_name).into_string().unwrap();
         format!("{}{name}$", settings.volumes.configMap.mount_source)
@@ -330,20 +324,15 @@ fn get_guest_empty_dir_mount_and_storage(
         _ => "rw",
     };
 
-    let mut options = vec![
-        "rbind".to_string(),
-        "rprivate".to_string(),
-        access.to_string(),
-    ];
-    if guest_directory {
-        options.push(settings::GUEST_DIRECTORY_OPTION.to_string());
-    }
-
     p_mounts.push(policy::KataMount {
         destination: yaml_mount.mountPath.to_string(),
         type_: mount_type.to_string(),
         source,
-        options,
+        options: vec![
+            "rbind".to_string(),
+            "rprivate".to_string(),
+            access.to_string(),
+        ],
     });
 }
 

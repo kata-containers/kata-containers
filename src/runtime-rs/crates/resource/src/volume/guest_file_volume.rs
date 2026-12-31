@@ -12,12 +12,11 @@ use agent::{Agent, SetSandboxHostsRequest};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
-use kata_sys_util::mount::{get_mount_path, get_mount_root, get_mount_type};
+use kata_sys_util::mount::{get_mount_path, get_mount_type};
 use kata_types::annotations::cri_containerd::{
     CONTAINER_NAME_LABEL_KEY, SANDBOX_NAMESPACE_LABEL_KEY, SANDBOX_NAME_LABEL_KEY,
 };
 use oci_spec::runtime as oci;
-use slog::warn;
 use tokio::sync::RwLock;
 
 use super::Volume;
@@ -81,12 +80,7 @@ impl GuestFileVolume {
     }
 }
 
-pub(crate) fn is_guest_directory(
-    m: &oci::Mount,
-    spec: &oci::Spec,
-    cid: &str,
-    block_emptydir: bool,
-) -> bool {
+pub(crate) fn is_guest_image_directory(m: &oci::Mount, cid: &str) -> bool {
     let Some(source) = m.source().as_deref() else {
         return false;
     };
@@ -104,65 +98,11 @@ pub(crate) fn is_guest_directory(
                 .join("volumes"),
         )
     });
-    let kubelet_subpath = || {
-        let Some(annotations) = spec.annotations().as_ref() else {
-            return false;
-        };
-        let Some(uid) = annotations.get(SANDBOX_UID_ANNOTATION) else {
-            return false;
-        };
-        let Some(container) = annotations.get(CONTAINER_NAME_LABEL_KEY) else {
-            return false;
-        };
-        if [uid, container]
-            .iter()
-            .any(|value| Path::new(value).file_name() != Some(OsStr::new(value.as_str())))
-        {
-            return false;
-        }
-        let Some(volume) = kubelet_subpath_volume(source, uid, container) else {
-            return false;
-        };
-        match get_mount_root(source) {
-            Ok(Some(root)) => is_emptydir_mount_root(&root, uid, volume),
-            Ok(None) => false,
-            Err(err) => {
-                warn!(sl!(), "Could not identify kubelet bind mount"; "source" => ?source, "error" => %err);
-                false
-            }
-        }
-    };
-
-    (image_volume || (block_emptydir && kubelet_subpath()))
+    image_volume
         && source
             .symlink_metadata()
             .is_ok_and(|metadata| metadata.is_dir())
         && std::fs::read_dir(source).is_ok_and(|mut entries| entries.next().is_none())
-}
-
-fn kubelet_subpath_volume<'a>(source: &'a Path, uid: &str, container: &str) -> Option<&'a OsStr> {
-    let mut components = source.components();
-    if !matches!(components.next_back(), Some(Component::Normal(index))
-        if index.as_encoded_bytes().iter().all(u8::is_ascii_digit))
-        || components.next_back() != Some(Component::Normal(OsStr::new(container)))
-    {
-        return None;
-    }
-    let Some(Component::Normal(volume)) = components.next_back() else {
-        return None;
-    };
-    components
-        .as_path()
-        .ends_with(Path::new("pods").join(uid).join("volume-subpaths"))
-        .then_some(volume)
-}
-
-fn is_emptydir_mount_root(root: &Path, uid: &str, volume: &OsStr) -> bool {
-    let emptydir = Path::new("pods")
-        .join(uid)
-        .join("volumes/kubernetes.io~empty-dir")
-        .join(volume);
-    root.ancestors().any(|dir| dir.ends_with(&emptydir))
 }
 
 #[async_trait]
@@ -401,28 +341,17 @@ mod tests {
         for path in [&image_volume, &subpath, &arbitrary] {
             std::fs::create_dir_all(path).unwrap();
         }
-        let mut spec = oci::Spec::default();
-        spec.set_annotations(Some(
-            [
-                (SANDBOX_UID_ANNOTATION.into(), "pod-uid".into()),
-                (CONTAINER_NAME_LABEL_KEY.into(), "app".into()),
-            ]
-            .into(),
-        ));
+        let spec = oci::Spec::default();
         let image_mount = mount("/data", "bind", &image_volume);
-        assert!(is_guest_directory(&image_mount, &spec, "cid", false));
-        assert!(!is_guest_directory(&image_mount, &spec, "other-cid", false));
-        assert!(!is_guest_directory(
+        assert!(is_guest_image_directory(&image_mount, "cid"));
+        assert!(!is_guest_image_directory(&image_mount, "other-cid"));
+        assert!(!is_guest_image_directory(
             &mount("/cache", "bind", &subpath),
-            &spec,
             "cid",
-            true,
         ));
-        assert!(!is_guest_directory(
+        assert!(!is_guest_image_directory(
             &mount("/data", "bind", &arbitrary),
-            &spec,
             "cid",
-            true,
         ));
 
         let agent = Arc::new(agent::kata::KataAgent::new(Default::default()));
@@ -435,27 +364,6 @@ mod tests {
             Some([GUEST_DIRECTORY_OPTION.to_string()].as_slice())
         );
         std::fs::write(image_volume.join("data"), "keep me").unwrap();
-        assert!(!is_guest_directory(&image_mount, &spec, "cid", false));
-    }
-
-    #[test]
-    fn test_kubelet_subpath_requires_emptydir_origin() {
-        let source = Path::new("/var/lib/kubelet/pods/pod-uid/volume-subpaths/cache/app/0");
-        let volume = kubelet_subpath_volume(source, "pod-uid", "app").unwrap();
-        assert!(kubelet_subpath_volume(source, "other-uid", "app").is_none());
-        assert!(is_emptydir_mount_root(
-            Path::new(
-                "/var/lib/kubelet/pods/pod-uid/volumes/kubernetes.io~empty-dir/cache/one/two"
-            ),
-            "pod-uid",
-            volume,
-        ));
-        for root in [
-            "/var/lib/kubelet/pods/pod-uid/volumes/kubernetes.io~configmap/cache/one",
-            "/var/lib/kubelet/pods/pod-uid/volumes/kubernetes.io~empty-dir/other/one",
-            "/var/lib/kubelet/pods/other-uid/volumes/kubernetes.io~empty-dir/cache/one",
-        ] {
-            assert!(!is_emptydir_mount_root(Path::new(root), "pod-uid", volume));
-        }
+        assert!(!is_guest_image_directory(&image_mount, "cid"));
     }
 }

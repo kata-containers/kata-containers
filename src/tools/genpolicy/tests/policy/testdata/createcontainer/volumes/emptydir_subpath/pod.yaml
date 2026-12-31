@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Microsoft Corporation
+# Copyright (c) 2026 NVIDIA Corporation
+# SPDX-License-Identifier: Apache-2.0
 ---
 apiVersion: v1
 kind: Pod

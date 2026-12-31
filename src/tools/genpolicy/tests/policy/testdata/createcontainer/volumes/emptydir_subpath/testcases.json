@@ -1,4 +1,6 @@
 {
+  "_copyright": "Copyright (c) 2026 Microsoft Corporation; Copyright (c) 2026 NVIDIA Corporation",
+  "_license": "SPDX-License-Identifier: Apache-2.0",
   "bases": {
     "create-container": {
       "kind": "CreateContainerRequest",
@@ -88,10 +90,9 @@
               "options": [
                 "rbind",
                 "rprivate",
-                "rw",
-                "X-kata.guest-directory"
+                "rw"
               ],
-              "source": "",
+              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-a1b2c3d4e5f6a7b8-scratch",
               "type_": "bind"
             }
           ],
@@ -152,30 +153,24 @@
   },
   "cases": [
     {
-      "description": "emptyDir subpath created by the guest",
+      "description": "emptyDir subpath keeps its legacy mount with guest image directories enabled",
       "allowed": true,
       "base": "create-container"
     },
     {
-      "description": "reject an emptyDir subpath chosen by the host",
+      "description": "reject a guest-created directory for an emptyDir subpath",
       "allowed": false,
       "base": "create-container",
       "patch": [
         {
           "op": "replace",
           "path": "/OCI/Mounts/2/source",
-          "value": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-a1b2c3d4e5f6a7b8-scratch"
-        }
-      ]
-    },
-    {
-      "description": "reject an emptyDir subpath without a guest directory",
-      "allowed": false,
-      "base": "create-container",
-      "patch": [
+          "value": ""
+        },
         {
-          "op": "remove",
-          "path": "/OCI/Mounts/2/options/3"
+          "op": "add",
+          "path": "/OCI/Mounts/2/options/-",
+          "value": "X-kata.guest-directory"
         }
       ]
     }

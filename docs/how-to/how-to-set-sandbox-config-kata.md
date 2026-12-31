@@ -165,9 +165,8 @@ The `cpu_model` annotation is not in the default `enable_annotations` list and h
 
 The Rust runtime can create recognized network files, termination logs, and
 empty containerd image-volume directories in the guest instead of copying
-them from the host. In block-backed `emptyDir` configurations it can also
-create empty kubelet subpath directories when the host bind mount identifies
-their source as an `emptyDir` volume.
+them from the host. Kubernetes `emptyDir` subpath mounts keep their existing
+handling so that the guest retains kubelet's directory ownership and permissions.
 This is disabled by default.
 To opt in on a runtime configured with `shared_fs = "none"`, add a Kata TOML
 configuration drop-in:
@@ -180,10 +179,9 @@ enable_guest_file_mounts = true
 For workloads that use an agent policy, also enable the
 `30-guest-file-mounts-drop-in.json` genpolicy overlay before generating that
 policy. The runtime and policy settings must agree. The overlay expects
-guest-created directories for image-defined volumes and for `subPathExpr`
-mounts in block-backed `emptyDir` configurations. If these mounts are populated
-on the host or their origin cannot be identified, the runtime keeps the legacy
-handling and the overlay rejects the resulting mount.
+guest-created directories for image-defined volumes. If such a volume is
+populated on the host or its origin cannot be identified, the runtime keeps
+the legacy handling and the overlay rejects the resulting mount.
 
 ## Watchable volume images
 

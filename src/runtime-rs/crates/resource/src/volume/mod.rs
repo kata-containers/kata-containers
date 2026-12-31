@@ -126,12 +126,7 @@ impl VolumeResource {
             let read_only = get_mount_options(m.options()).iter().any(|opt| opt == "ro");
             let guest_directory = ctx.enable_guest_file_mounts
                 && share_fs.is_none()
-                && guest_file_volume::is_guest_directory(
-                    m,
-                    spec,
-                    cid,
-                    block_emptydir_volume::is_block_emptydir_mode(emptydir_mode),
-                );
+                && guest_file_volume::is_guest_image_directory(m, cid);
             let volume: Arc<dyn Volume> = if shm_volume::is_shm_volume(m) {
                 Arc::new(
                     shm_volume::ShmVolume::new(m)

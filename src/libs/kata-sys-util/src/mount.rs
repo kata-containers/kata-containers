@@ -62,7 +62,6 @@ const MOUNT_DIR_PERM: u32 = 0o755;
 const MOUNT_FILE_PERM: u32 = 0o644;
 
 pub const PROC_MOUNTS_FILE: &str = "/proc/mounts";
-const PROC_MOUNTINFO_FILE: &str = "/proc/self/mountinfo";
 const PROC_FIELDS_PER_LINE: usize = 6;
 const PROC_DEVICE_INDEX: usize = 0;
 const PROC_PATH_INDEX: usize = 1;
@@ -172,37 +171,6 @@ pub struct LinuxMountInfo {
 pub fn get_linux_mount_info(mount_point: &str) -> Result<LinuxMountInfo> {
     let mount_file = fs::File::open(PROC_MOUNTS_FILE)?;
     get_linux_mount_info_from_reader(mount_point, io::BufReader::new(mount_file))
-}
-
-/// Return the filesystem-relative root of an exact, unstacked mount point.
-pub fn get_mount_root(mount_point: &Path) -> io::Result<Option<PathBuf>> {
-    let resolved = fs::canonicalize(mount_point)?;
-    let file = fs::File::open(PROC_MOUNTINFO_FILE)?;
-    get_mount_root_from_reader(&resolved, io::BufReader::new(file))
-}
-
-fn get_mount_root_from_reader(
-    mount_point: &Path,
-    reader: impl io::BufRead,
-) -> io::Result<Option<PathBuf>> {
-    let mut root = None;
-    for line in reader.lines() {
-        let line = line?;
-        let mut fields = line.split(' ').skip(3);
-        let (Some(mount_root), Some(target)) = (fields.next(), fields.next()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid mountinfo entry",
-            ));
-        };
-        if mount_point == Path::new(&unescape_mount_field(target)) {
-            if root.is_some() {
-                return Ok(None);
-            }
-            root = Some(PathBuf::from(unescape_mount_field(mount_root)));
-        }
-    }
-    Ok(root)
 }
 
 fn get_linux_mount_info_from_reader<R: io::BufRead>(
@@ -984,26 +952,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
-
-    #[test]
-    fn test_get_exact_mount_root() {
-        let mountinfo = "22 1 0:21 / / rw - ext4 /dev/vda1 rw\n\
-                         23 22 0:21 /volume/sub\\040dir /bind\\040mount rw - ext4 /dev/vda1 rw\n";
-        let target = Path::new("/bind mount");
-        assert_eq!(
-            get_mount_root_from_reader(target, mountinfo.as_bytes()).unwrap(),
-            Some(PathBuf::from("/volume/sub dir"))
-        );
-        assert!(
-            get_mount_root_from_reader(&target.join("child"), mountinfo.as_bytes())
-                .unwrap()
-                .is_none()
-        );
-        let stacked = format!("{mountinfo}24 23 0:22 / /bind\\040mount rw - tmpfs tmpfs rw\n");
-        assert!(get_mount_root_from_reader(target, stacked.as_bytes())
-            .unwrap()
-            .is_none());
-    }
 
     #[test]
     fn test_get_linux_mount_info() {
