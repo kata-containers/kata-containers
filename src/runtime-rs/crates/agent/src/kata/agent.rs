@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::sync::atomic::Ordering;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tracing::instrument;
@@ -26,15 +28,15 @@ impl AgentManager for KataAgent {
     #[instrument(name = "agent.start", skip_all)]
     async fn start(&self, address: &str) -> Result<()> {
         info!(sl!(), "begin to connect agent {:?}", address);
-        self.set_socket_address(address)
-            .await
-            .context("set socket")?;
-        self.connect_agent_server()
+        let connected = self
+            .connect_agent_server(address)
             .await
             .context("connect agent server")?;
-        self.start_log_forwarder()
-            .await
-            .context("connect log forwarder")?;
+        if connected {
+            self.start_log_forwarder()
+                .await
+                .context("connect log forwarder")?;
+        }
         Ok(())
     }
 
@@ -76,7 +78,21 @@ impl_health_service!(
 );
 
 macro_rules! impl_agent {
-    ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*) => {
+    (@trace $name:expr, $result:ident) => {{
+        // Background callers such as shim-mgmt have no trace to join.
+        if tracing::Span::current().is_none() {
+            $result.await
+        } else {
+            tracing::Instrument::instrument($result, tracing::info_span!($name)).await
+        }
+    }};
+    (@can_retry init_wait, $req:ident, $connection:ident) => {
+        $req.exec_id.is_empty()
+    };
+    (@can_retry output_read, $req:ident, $connection:ident) => {
+        $connection.2 && $req.read_session_id != 0
+    };
+    ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*; $($retry:ident | $retry_req:ty | $retry_resp:ty | $kind:ident),*) => {
         #[async_trait]
         impl Agent for KataAgent {
             $(async fn $name(&self, req: $req) -> Result<$resp> {
@@ -92,12 +108,59 @@ macro_rules! impl_agent {
                     let resp = client.$name(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &r).await?;
                     Ok(resp.into())
                 };
-                // Background callers such as shim-mgmt have no trace to join.
-                if tracing::Span::current().is_none() {
-                    return result.await;
-                }
-                let span = tracing::info_span!(concat!("agent.", stringify!($name)));
-                tracing::Instrument::instrument(result, span).await
+                impl_agent!(@trace concat!("agent.", stringify!($name)), result)
+            })*
+
+            async fn write_stdin(&self, req: crate::WriteStreamRequest) -> Result<crate::WriteStreamResponse> {
+                let result = async {
+                    // Wait for a planned reconnect before sending, never replay a write.
+                    let _write = self.stdin_writes.read().await;
+                    let client = self.reconnecting_client().await?.0;
+                    let resp = client.write_stdin(new_ttrpc_ctx(0), &req.into()).await?;
+                    Ok(resp.into())
+                };
+                impl_agent!(@trace "agent.write_stdin", result)
+            }
+
+            async fn get_guest_details(&self, req: crate::GetGuestDetailsRequest) -> Result<crate::GuestDetailsResponse> {
+                let result = async {
+                    let generation = self.reconnect_generation.load(Ordering::Acquire);
+                    let (client, timeout, _) = self.get_agent_client().await.context("get client")?;
+                    let request = req.into();
+                    let resp = client.get_guest_details(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &request).await?;
+                    let mut inner = self.inner.write().await;
+                    if self.reconnect_generation.load(Ordering::Acquire) == generation {
+                        inner.supports_output_replay = resp.agent_details.as_ref()
+                            .is_some_and(|d| d.extra_features.iter().any(|f| f == "output-replay"));
+                    }
+                    Ok(resp.into())
+                };
+                impl_agent!(@trace "agent.get_guest_details", result)
+            }
+
+            $(async fn $retry(&self, req: $retry_req) -> Result<$retry_resp> {
+                let result = async {
+                    let req = req.into();
+                    let mut connection = self.reconnecting_client().await?;
+                    loop {
+                        let (client, generation, _) = &connection;
+                        let err = match client.$retry(new_ttrpc_ctx(0), &req).await {
+                            Ok(resp) => return Ok(resp.into()),
+                            Err(err) => err,
+                        };
+                        // Retry only across a planned reset, with replay support on both sides.
+                        if !impl_agent!(@can_retry $kind, req, connection)
+                            || self.reconnect_generation.load(Ordering::Acquire) == *generation
+                        {
+                            return Err(err.into());
+                        }
+                        connection = self.reconnecting_client().await?;
+                        if !impl_agent!(@can_retry $kind, req, connection) {
+                            return Err(err.into());
+                        }
+                    }
+                };
+                impl_agent!(@trace concat!("agent.", stringify!($retry)), result)
             })*
         }
     };
@@ -109,14 +172,10 @@ impl_agent!(
     remove_container | crate::RemoveContainerRequest | crate::Empty | None,
     exec_process | crate::ExecProcessRequest | crate::Empty | None,
     signal_process | crate::SignalProcessRequest | crate::Empty | None,
-    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | Some(0),
     update_container | crate::UpdateContainerRequest | crate::Empty | None,
     stats_container | crate::ContainerID | crate::StatsContainerResponse | None,
     pause_container | crate::ContainerID | crate::Empty | None,
     resume_container | crate::ContainerID | crate::Empty | None,
-    write_stdin | crate::WriteStreamRequest | crate::WriteStreamResponse | Some(0),
-    read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | Some(0),
-    read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | Some(0),
     close_stdin | crate::CloseStdinRequest | crate::Empty | None,
     tty_win_resize | crate::TtyWinResizeRequest | crate::Empty | None,
     update_interface | crate::UpdateInterfaceRequest | crate::Interface | None,
@@ -136,11 +195,14 @@ impl_agent!(
     resize_volume | crate::ResizeVolumeRequest | crate::Empty | None,
     online_cpu_mem | crate::OnlineCPUMemRequest | crate::Empty | None,
     get_metrics | crate::Empty | crate::MetricsResponse | None,
-    get_guest_details | crate::GetGuestDetailsRequest | crate::GuestDetailsResponse | None,
     add_swap | crate::AddSwapRequest | crate::Empty | None,
     add_swap_path | crate::AddSwapPathRequest | crate::Empty | None,
     set_policy | crate::SetPolicyRequest | crate::Empty | None,
-    get_diagnostic_data | crate::GetDiagnosticDataRequest | crate::GetDiagnosticDataResponse | None
+    get_diagnostic_data | crate::GetDiagnosticDataRequest | crate::GetDiagnosticDataResponse | None;
+    // Exec IDs can be reused. Only the init exit status survives cleanup.
+    wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | init_wait,
+    read_stdout | crate::ReadStreamRequest | crate::ReadStreamResponse | output_read,
+    read_stderr | crate::ReadStreamRequest | crate::ReadStreamResponse | output_read
 );
 
 #[cfg(test)]
@@ -181,15 +243,26 @@ mod tests {
         // Without a guest every call fails at once, after its span is made.
         let agent = KataAgent::new(AgentConfig::default());
 
+        let process_rpcs = || async {
+            let _ = agent.write_stdin(Default::default()).await;
+            let _ = agent.wait_process(Default::default()).await;
+            let _ = agent.read_stdout(Default::default()).await;
+            let _ = agent.read_stderr(Default::default()).await;
+        };
+
         tracing::dispatcher::with_default(&dispatch, || {
             runtime.block_on(async {
                 let _ = agent.get_metrics(Default::default()).await;
+                let _ = agent.get_guest_details(Default::default()).await;
+                process_rpcs().await;
                 assert!(spans.0.lock().unwrap().is_empty());
 
                 async {
                     let _ = agent.start("").await;
                     let _ = agent.create_container(Default::default()).await;
                     let _ = agent.get_diagnostic_data(Default::default()).await;
+                    let _ = agent.get_guest_details(Default::default()).await;
+                    process_rpcs().await;
                 }
                 .instrument(tracing::info_span!("request"))
                 .await;
@@ -203,6 +276,11 @@ mod tests {
                 ("agent.start", 0, Some("request")),
                 ("agent.create_container", 0, Some("request")),
                 ("agent.get_diagnostic_data", 0, Some("request")),
+                ("agent.get_guest_details", 0, Some("request")),
+                ("agent.write_stdin", 0, Some("request")),
+                ("agent.wait_process", 0, Some("request")),
+                ("agent.read_stdout", 0, Some("request")),
+                ("agent.read_stderr", 0, Some("request")),
             ]
         );
     }

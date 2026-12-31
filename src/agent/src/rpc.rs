@@ -7,8 +7,8 @@ use async_trait::async_trait;
 #[cfg(feature = "agent-policy")]
 use kata_agent_policy::policy::PolicyCopyFileRequest;
 use pathrs::flags::OpenFlags;
-use rustjail::{pipestream::PipeStream, process::StreamType};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf};
+use rustjail::process::StreamType;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 
@@ -671,11 +671,22 @@ impl AgentService {
         let (exit_send, mut exit_recv) = tokio::sync::mpsc::channel(100);
         let exit_rx = {
             let mut sandbox = self.sandbox.lock().await;
+            if eid.is_empty() {
+                if let Some(status) = sandbox
+                    .containers
+                    .get(&cid)
+                    .and_then(|c| c.init_exit_status)
+                {
+                    resp.status = status;
+                    return Ok(resp);
+                }
+            }
+
             let p = sandbox
                 .find_container_process(cid.as_str(), eid.as_str())
                 .map_err(sandbox_err_to_ttrpc)?;
 
-            p.exit_watchers.push(exit_send);
+            p.add_exit_watcher(exit_send);
             pid = p.pid;
 
             p.exit_rx.clone()
@@ -718,6 +729,9 @@ impl AgentService {
             let _ = s.send(p.exit_code).await;
         }
 
+        if p.init {
+            ctr.init_exit_status = Some(resp.status);
+        }
         ctr.processes.remove(&eid);
 
         Ok(resp)
@@ -854,59 +868,37 @@ impl AgentService {
 
         let reader = reader.ok_or_else(|| anyhow!("cannot get stream reader"))?;
 
-        // Create one in-flight read future and reuse it in both branches.
-        let read_fut = read_stream(&reader, req.len as usize);
-        tokio::pin!(read_fut);
-
-        // Cancellation and polling model: Rust async is polled, not preempted.
-        // `Future::poll()` is a synchronous function call that runs to completion and
-        // returns Ready or Pending (`std::future::Future`).
-        // Readiness notifications (Waker::wake / Tokio Notify) only schedule the task
-        // to be polled again later; they do not interrupt an in-progress poll.
-        // Therefore, a Notify becoming ready while `poll_read()` is executing cannot cause
-        // the read future to be dropped mid-way; cancellation can only happen when the branch
-        // is still pending between polls (Tokio `select!` cancels by dropping non-selected futures).
-        // Detailed information, please refer to Tokio doc for more information:
-        // - Future::poll: https://doc.rust-lang.org/std/future/trait.Future.html
-        // - Waker: https://doc.rust-lang.org/std/task/struct.Waker.html
-        // - Tokio select!: https://docs.rs/tokio/latest/tokio/macro.select.html
-        let data = tokio::select! {
-            // Use `biased` to make the polling order deterministic (top-to-bottom).
-            // This ensures that *when multiple branches are ready at the same time*,
-            // we prefer reading pending output over reacting to the exit notification.
-            //
-            // Note: `biased` does NOT guarantee that we won't lose output. If the exit
-            // notification becomes ready while `read_stream` is still pending, the
-            // exit branch may be selected and we may stop reading before draining the
-            // remaining buffered data.
-            //
-            // Detailed information, please refer to Tokio doc for more information:
-            // https://docs.rs/tokio/latest/src/tokio/macros/select.rs.html#67
-            biased;
-
-            v = &mut read_fut => v?,
-            _ = term_exit_notifier.notified() => {
-                // Drain-after-exit rationale:
-                // The process has exited, but the data may still be buffered in the pipe/pty.
-                // We should keep waiting for the same in-flight read for a bounded window to drain the data.
-                //
-                // It enters this branch only if `term_exit_notifier.notified()` fires. It then try to "drain"
-                // any remaining buffered output for a short, bounded time window:
-                // - If non-empty data is read: return immediately.
-                // - else then return empty data as EOF.
-
-                const DRAIN_DEADLINE_MS: u64 = 500; // 500ms
-                let deadline = Duration::from_millis(DRAIN_DEADLINE_MS);
-
-                // Attempt to drain remaining buffered output after process exit
-                // Try reading with timeout
-                match timeout(deadline, &mut read_fut).await {
-                    Ok(v) => v?, // got data or EOF (empty)
-                    _ => {
-                        warn!(sl(), "exit-drain timeout, return EOF"; "container-id" => cid, "exec-id" => eid);
-                        Vec::new() // Return empty as EOF
-                    }
+        // Hold the reader lock through the reply or an exit-drain timeout.
+        // This keeps the cached reply ordered with bytes consumed from the pipe.
+        let mut locked = None;
+        let result = {
+            let read = async {
+                let stream = locked.insert(reader.lock().await);
+                stream
+                    .read_replayable(req.len as usize, req.read_session_id, req.read_request_id)
+                    .await
+            };
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                data = &mut read => Ok(data),
+                _ = term_exit_notifier.notified() => {
+                    timeout(Duration::from_millis(500), &mut read).await
                 }
+            }
+        };
+
+        let data = match result {
+            Ok(data) => data?,
+            Err(_) => {
+                if req.read_session_id != 0 {
+                    locked
+                        .as_mut()
+                        .context("exit-drain timed out waiting for the reader")?
+                        .record_output(req.read_session_id, req.read_request_id, &[]);
+                }
+                warn!(sl(), "exit-drain timeout, return EOF"; "container-id" => cid, "exec-id" => eid);
+                Vec::new()
             }
         };
 
@@ -2085,18 +2077,9 @@ fn get_agent_details() -> AgentDetails {
     detail.device_handlers = Vec::new();
     detail.storage_handlers = STORAGE_HANDLERS.get_handlers();
     detail.extra_features = get_build_features();
+    detail.extra_features.push("output-replay".into());
 
     detail
-}
-
-async fn read_stream(reader: &Mutex<ReadHalf<PipeStream>>, l: usize) -> Result<Vec<u8>> {
-    let mut content = vec![0u8; l];
-
-    let mut reader = reader.lock().await;
-    let len = reader.read(&mut content).await?;
-    content.resize(len, 0);
-
-    Ok(content)
 }
 
 pub async fn start(
@@ -2901,6 +2884,161 @@ mod tests {
             .unwrap(),
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn replay_completed_output_without_consuming_the_next_chunk() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (mut ctr, _dir) = create_linuxcontainer();
+        let cid = ctr.id.clone();
+        let mut init =
+            Process::new(&logger, &oci::Process::default(), &cid, true, 4096, None).unwrap();
+        let stdout = init.get_writer(StreamType::Stdout).unwrap();
+        let stderr = init.get_writer(StreamType::Stderr).unwrap();
+        let reader = init.get_reader(StreamType::ParentStdout).unwrap();
+        ctr.init_process_pid = init.pid;
+        ctr.processes.insert(cid.clone(), init);
+        sandbox.add_container(ctr);
+        let service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+
+        stdout
+            .lock()
+            .await
+            .write_all(b"AAAABBBBCCCCDDDDEEEE")
+            .await
+            .unwrap();
+        stderr.lock().await.write_all(b"11112222").await.unwrap();
+        let read = |stdout, read_session_id, read_request_id| {
+            let req = protocols::agent::ReadStreamRequest {
+                container_id: cid.clone(),
+                len: 4,
+                read_session_id,
+                read_request_id,
+                ..Default::default()
+            };
+            let service = &service;
+            async move {
+                timeout(Duration::from_secs(2), service.do_read_stream(&req, stdout))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .data
+            }
+        };
+
+        // Simulate lost replies by repeating the completed reads.
+        assert_eq!(read(true, 1, 1).await, b"AAAA");
+        assert_eq!(read(false, 1, 1).await, b"1111");
+        assert_eq!(read(true, 1, 1).await, b"AAAA");
+        assert_eq!(read(false, 1, 1).await, b"1111");
+        // A second disconnect must not consume the cached reply either.
+        assert_eq!(read(true, 1, 1).await, b"AAAA");
+        assert_eq!(read(true, 1, 2).await, b"BBBB");
+        assert_eq!(read(false, 1, 2).await, b"2222");
+
+        // A new session must not inherit a previous reader's cached reply.
+        assert_eq!(read(true, 2, 2).await, b"CCCC");
+        assert_eq!(read(true, 0, 0).await, b"DDDD");
+        assert_eq!(read(true, 0, 0).await, b"EEEE");
+
+        // The writers stay open past exit. A lost timeout EOF must replay
+        // without consuming bytes written afterwards.
+        let (out, err, ()) = tokio::join!(
+            biased;
+            read(true, 3, 1),
+            read(false, 3, 1),
+            async {
+                service.sandbox.lock().await.find_container_process(&cid, "").unwrap().notify_term_close();
+            }
+        );
+        assert!(out.is_empty() && err.is_empty());
+        stdout.lock().await.write_all(b"late").await.unwrap();
+        stderr.lock().await.write_all(b"more").await.unwrap();
+        assert!(read(true, 3, 1).await.is_empty());
+        assert!(read(false, 3, 1).await.is_empty());
+        assert_eq!(read(true, 3, 2).await, b"late");
+        assert_eq!(read(false, 3, 2).await, b"more");
+
+        // A queued read cannot cache EOF while another reader owns the lock.
+        let guard = reader.lock().await;
+        let queued = protocols::agent::ReadStreamRequest {
+            container_id: cid.clone(),
+            len: 4,
+            read_session_id: 3,
+            read_request_id: 3,
+            ..Default::default()
+        };
+        let (result, legacy, ()) = tokio::join!(
+            biased;
+            timeout(Duration::from_secs(2), service.do_read_stream(&queued, true)),
+            read(true, 0, 0),
+            async {
+                service.sandbox.lock().await.find_container_process(&cid, "").unwrap().notify_term_close();
+            }
+        );
+        let err = result.unwrap().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("exit-drain timed out waiting for the reader"));
+        assert!(legacy.is_empty());
+        drop(guard);
+        assert_eq!(read(true, 3, 2).await, b"late");
+    }
+
+    #[tokio::test]
+    async fn wait_process_replays_only_the_current_containers_init_status() {
+        skip_if_not_root!();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let (mut ctr, _dir) = create_linuxcontainer();
+        let cid = ctr.id.clone();
+        let mut init =
+            Process::new(&logger, &oci::Process::default(), &cid, true, 4096, None).unwrap();
+        init.exit_code = 17;
+        ctr.init_process_pid = init.pid;
+        let exit = init.exit_tx.take();
+        ctr.processes.insert(cid.clone(), init);
+        sandbox.add_container(ctr);
+        let service = AgentService {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            init_mode: true,
+            oma: None,
+        };
+        let req = protocols::agent::WaitProcessRequest {
+            container_id: cid.clone(),
+            ..Default::default()
+        };
+        let (first, second, _) = tokio::join!(
+            biased;
+            service.do_wait_process(req.clone()),
+            service.do_wait_process(req.clone()),
+            async { drop(exit) },
+        );
+        assert_eq!(first.unwrap().status, 17);
+        assert_eq!(second.unwrap().status, 17);
+        assert!(service.sandbox.lock().await.containers[&cid]
+            .processes
+            .is_empty());
+        assert_eq!(
+            service.do_wait_process(req.clone()).await.unwrap().status,
+            17
+        );
+        let exec = protocols::agent::WaitProcessRequest {
+            exec_id: "other".into(),
+            ..req.clone()
+        };
+        assert!(service.do_wait_process(exec).await.is_err());
+        service.sandbox.lock().await.containers.remove(&cid);
+        assert!(service.do_wait_process(req.clone()).await.is_err());
+        let (replacement, _dir2) = create_linuxcontainer();
+        service.sandbox.lock().await.add_container(replacement);
+        assert!(service.do_wait_process(req).await.is_err());
     }
 
     #[tokio::test]
