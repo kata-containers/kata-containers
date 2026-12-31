@@ -261,6 +261,9 @@ type Sandbox struct {
 	shmSize       uint64
 	swapDeviceNum uint
 
+	// nextBlockIndex is the index after the one that was allocated last.
+	nextBlockIndex int
+
 	sharePidNs        bool
 	seccompSupported  bool
 	disableVMShutdown bool
@@ -2318,19 +2321,43 @@ func allocateSandboxBlockIndex(s *Sandbox, readOnly bool) (int, error) {
 			return -1, err
 		}
 	}
-	currentIndex := -1
-	for i := first; i < last; i++ {
-		if _, ok := s.state.BlockIndexMap[i]; !ok {
-			currentIndex = i
-			break
-		}
+	// A virtio-scsi block index is the address of the disk in the guest, and
+	// the guest forgets an unplugged disk in its own time. Carry on from the
+	// index that was allocated last instead of taking the lowest free one, so
+	// that the address of a disk which has just been unplugged is not handed
+	// out again straight away.
+	start := first
+	if s.rotatesBlockIndex() && s.nextBlockIndex > first && s.nextBlockIndex < last {
+		start = s.nextBlockIndex
+	}
+	currentIndex := s.freeBlockIndex(start, last)
+	if currentIndex == -1 {
+		currentIndex = s.freeBlockIndex(first, start)
 	}
 	if currentIndex == -1 {
 		return -1, errors.New("no available block index")
 	}
 	s.state.BlockIndexMap[currentIndex] = struct{}{}
+	s.nextBlockIndex = currentIndex + 1
 
 	return currentIndex, nil
+}
+
+// rotatesBlockIndex tells whether block indexes are handed out in rotation.
+// With the other block drivers the index also predicts the name of the disk
+// in the guest, which is the lowest free one.
+func (s *Sandbox) rotatesBlockIndex() bool {
+	return s.config != nil && s.config.HypervisorConfig.BlockDeviceDriver == config.VirtioSCSI
+}
+
+// freeBlockIndex returns the lowest unused block index in [from, to), or -1.
+func (s *Sandbox) freeBlockIndex(from, to int) int {
+	for i := from; i < to; i++ {
+		if _, ok := s.state.BlockIndexMap[i]; !ok {
+			return i
+		}
+	}
+	return -1
 }
 
 // unsetSandboxBlockIndex deletes the current sandbox block index from BlockIndexMap.
