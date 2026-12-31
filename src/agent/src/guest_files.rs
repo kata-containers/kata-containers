@@ -10,23 +10,31 @@
 //!
 //! - /etc/hosts, /etc/hostname and /etc/resolv.conf use private copies of
 //!   sandbox templates written from SetSandboxHostsRequest and CreateSandboxRequest.
+//! - A mount with the X-kata.guest-directory option gets a new, empty
+//!   directory with the mode and ownership of the corresponding image directory,
+//!   if present, like the volumes containerd creates for image VOLUME paths.
 //! - Any other such mount gets a new, empty file, owned by the container.
 //!
 //! The final mount sources have random names chosen by the agent.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::ErrorKind;
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use oci_spec::runtime::Spec;
 use rand::{rngs::SysRng, TryRng};
+use safe_path::scoped_join;
 
 use crate::network::{KATA_GUEST_SANDBOX_DIR, KATA_GUEST_SANDBOX_DNS_FILE};
 
 const HOSTS_FILE: &str = "hosts";
 const HOSTNAME_FILE: &str = "hostname";
 const EMPTY_FILES_DIR: &str = "empty-files";
+const EMPTY_DIRS_DIR: &str = "empty-dirs";
+const GUEST_DIRECTORY_OPTION: &str = "X-kata.guest-directory";
+const EMPTY_DIR_MODE: u32 = 0o755;
 
 // Matches the mode kubelet gives the termination log, so that containers
 // running as any user can write their termination message.
@@ -78,8 +86,8 @@ fn write_sandbox_file(path: &Path, content: &str) -> Result<()> {
 
 /// Resolves source-less bind mounts before the sandbox templates are copied.
 ///
-/// `bundle_dir` is the directory of the container, where the new empty files
-/// get created. The caller tracks them in `created` for cleanup on failure.
+/// New files and directories are created under `bundle_dir` and tracked in
+/// `created` for cleanup on failure.
 pub fn setup_guest_file_mounts(
     bundle_dir: &Path,
     spec: &mut Spec,
@@ -101,6 +109,7 @@ fn do_setup_guest_file_mounts(
     spec: &mut Spec,
     created: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    let rootfs = spec.root().as_ref().map(|root| root.path().clone());
     let Some(mounts) = spec.mounts_mut().as_mut() else {
         return Ok(());
     };
@@ -118,6 +127,25 @@ fn do_setup_guest_file_mounts(
         }
 
         let destination = m.destination();
+        if let Some(options) = m
+            .options()
+            .as_ref()
+            .filter(|options| options.iter().any(|o| o == GUEST_DIRECTORY_OPTION))
+        {
+            let source = create_empty_dir(
+                &bundle_dir.join(EMPTY_DIRS_DIR),
+                rootfs.as_deref(),
+                destination,
+                created,
+            )
+            .with_context(|| format!("create empty directory for {destination:?}"))?;
+            let mut options = options.clone();
+            options.retain(|o| o != GUEST_DIRECTORY_OPTION);
+            m.set_options(Some(options));
+            m.set_source(Some(source));
+            continue;
+        }
+
         let sandbox_file = if destination == Path::new("/etc/hosts") {
             Some(sandbox_dir.join(HOSTS_FILE))
         } else if destination == Path::new("/etc/hostname") {
@@ -155,6 +183,40 @@ pub(crate) fn random_mount_source(dir: &Path) -> Result<PathBuf> {
     Ok(dir.join(format!("{:032x}", u128::from_be_bytes(bytes))))
 }
 
+fn create_empty_dir(
+    dir: &Path,
+    rootfs: Option<&Path>,
+    destination: &Path,
+    created: &mut Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let mut mode = EMPTY_DIR_MODE;
+    let mut owner = None;
+    if let Some(rootfs) = rootfs {
+        let image_path = scoped_join(rootfs, destination).context("resolve image destination")?;
+        match fs::symlink_metadata(&image_path) {
+            Ok(metadata) if metadata.is_dir() => {
+                mode = metadata.mode() & 0o7777;
+                owner = Some((metadata.uid(), metadata.gid()));
+            }
+            Ok(_) => {}
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(err) => return Err(err).context("read image destination metadata"),
+        }
+    }
+
+    fs::create_dir_all(dir)?;
+    let path = random_mount_source(dir)?;
+    fs::create_dir(&path)?;
+    created.push(path.clone());
+
+    if let Some((uid, gid)) = owner {
+        chown(&path, Some(uid), Some(gid))?;
+    }
+    // Apply the mode after chown, which can clear set-ID bits.
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    Ok(path)
+}
+
 fn create_empty_file(dir: &Path, created: &mut Vec<PathBuf>) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
 
@@ -168,7 +230,6 @@ fn create_empty_file(dir: &Path, created: &mut Vec<PathBuf>) -> Result<PathBuf> 
     // Explicitly, because the mode used when creating the file is subject to
     // the umask.
     file.set_permissions(fs::Permissions::from_mode(EMPTY_FILE_MODE))?;
-
     Ok(path)
 }
 
@@ -318,9 +379,10 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(created.len(), 2);
         assert_eq!(
             sources(&spec),
-            vec![
+            [
                 Some(PathBuf::from("proc")),
                 Some(created[0].clone()),
                 Some(created[1].clone()),
@@ -333,8 +395,6 @@ mod tests {
             assert_eq!(metadata.len(), 0);
             assert_eq!(metadata.permissions().mode() & 0o777, EMPTY_FILE_MODE);
         }
-        assert_ne!(created[0], created[1]);
-
         fs::write(&created[0], "preserve existing data").unwrap();
         let mut retry_files = Vec::new();
         do_setup_guest_file_mounts(
@@ -351,6 +411,89 @@ mod tests {
             fs::read_to_string(&created[0]).unwrap(),
             "preserve existing data"
         );
+        crate::network::remove_sandbox_files(&created);
+        assert!(created.iter().all(|path| !path.exists()));
+        assert!(retry_files.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn test_setup_guest_file_mounts_creates_empty_dirs() {
+        let dir = tempdir().unwrap();
+        let sandbox_dir = dir.path().join("sandbox");
+        let bundle_dir = dir.path().join("bundle");
+        let empty_dirs = bundle_dir.join(EMPTY_DIRS_DIR);
+        let rootfs = dir.path().join("rootfs");
+        let image_data = rootfs.join("data");
+        fs::create_dir_all(&image_data).unwrap();
+        fs::write(image_data.join("image-file"), "").unwrap();
+        fs::set_permissions(&image_data, fs::Permissions::from_mode(0o1770)).unwrap();
+
+        let mut spec = spec_with(
+            [("/data", "rw"), ("/cache", "ro")]
+                .iter()
+                .map(|&(destination, mode)| {
+                    let mut mount = mount(destination, "bind", None);
+                    mount.set_options(Some(
+                        ["rbind", GUEST_DIRECTORY_OPTION, mode]
+                            .map(String::from)
+                            .to_vec(),
+                    ));
+                    mount
+                })
+                .collect(),
+        );
+        let mut root = oci_spec::runtime::Root::default();
+        root.set_path(rootfs);
+        spec.set_root(Some(root));
+        let mut retry = spec.clone();
+        let mut created = Vec::new();
+        do_setup_guest_file_mounts(
+            &sandbox_dir,
+            &sandbox_dir.join("resolv.conf"),
+            &bundle_dir,
+            &mut spec,
+            &mut created,
+        )
+        .unwrap();
+
+        assert_eq!(created.len(), 2);
+        assert!(created
+            .iter()
+            .all(|path| path.parent() == Some(&empty_dirs)));
+        assert_eq!(
+            sources(&spec),
+            [Some(created[0].clone()), Some(created[1].clone())]
+        );
+        for ((mount, path), (option, mode)) in spec
+            .mounts()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(&created)
+            .zip([("rw", 0o1770), ("ro", EMPTY_DIR_MODE)])
+        {
+            assert_eq!(mount.options().as_deref().unwrap(), ["rbind", option]);
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, mode);
+            assert!(fs::read_dir(path).unwrap().next().is_none());
+        }
+        let image_metadata = fs::metadata(image_data).unwrap();
+        let source_metadata = fs::metadata(&created[0]).unwrap();
+        assert_eq!(source_metadata.uid(), image_metadata.uid());
+        assert_eq!(source_metadata.gid(), image_metadata.gid());
+
+        crate::network::remove_sandbox_files(&created);
+        assert!(created.iter().all(|path| !path.exists()));
+        let mut retry_dirs = Vec::new();
+        do_setup_guest_file_mounts(
+            &sandbox_dir,
+            &sandbox_dir.join("resolv.conf"),
+            &bundle_dir,
+            &mut retry,
+            &mut retry_dirs,
+        )
+        .unwrap();
+        assert_eq!(retry_dirs.len(), 2);
+        assert!(retry_dirs.iter().all(|path| !created.contains(path)));
     }
 
     #[test]

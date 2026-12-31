@@ -601,14 +601,24 @@ pub fn get_image_mount_and_storage(
         settings_image
     );
 
-    let file_name = Path::new(&destination_string).file_name().unwrap();
-    let name = OsString::from(file_name).into_string().unwrap();
-    let source = format!("{}{name}$", settings_image.mount_source);
+    let (source, options) = if settings.guest_directories {
+        // The agent creates an empty directory as the source of the mount.
+        let mut options = settings_image.options.clone();
+        options.push(settings::GUEST_DIRECTORY_OPTION.to_string());
+        ("^$".to_string(), options)
+    } else {
+        let file_name = Path::new(&destination_string).file_name().unwrap();
+        let name = OsString::from(file_name).into_string().unwrap();
+        (
+            format!("{}{name}$", settings_image.mount_source),
+            settings_image.options.clone(),
+        )
+    };
 
     p_mounts.push(policy::KataMount {
         destination: destination_string,
         type_: settings_image.fstype.clone(),
         source,
-        options: settings_image.options.clone(),
+        options,
     });
 }

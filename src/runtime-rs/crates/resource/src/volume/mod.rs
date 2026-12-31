@@ -124,6 +124,9 @@ impl VolumeResource {
         for m in oci_mounts {
             let mut direct_volume_ref = None;
             let read_only = get_mount_options(m.options()).iter().any(|opt| opt == "ro");
+            let guest_directory = ctx.enable_guest_file_mounts
+                && share_fs.is_none()
+                && guest_file_volume::is_guest_image_directory(m, cid);
             let volume: Arc<dyn Volume> = if shm_volume::is_shm_volume(m) {
                 Arc::new(
                     shm_volume::ShmVolume::new(m)
@@ -196,14 +199,20 @@ impl VolumeResource {
             } else if ctx.enable_guest_file_mounts
                 && share_fs.is_none()
                 && share_fs_volume::is_share_fs_volume(m)
-                && guest_file_volume::is_guest_file_volume(m, spec, sid, ctx.sandbox_files)
+                && (guest_directory
+                    || guest_file_volume::is_guest_file_volume(m, spec, sid, ctx.sandbox_files))
             {
-                // Without a shared filesystem, the agent creates these files
+                // Without a shared filesystem, the agent creates these mounts
                 // instead of receiving them through CopyFile.
                 Arc::new(
-                    guest_file_volume::GuestFileVolume::new(m, spec, ctx.agent.clone())
-                        .await
-                        .with_context(|| format!("new guest file volume {m:?}"))?,
+                    guest_file_volume::GuestFileVolume::new(
+                        m,
+                        spec,
+                        ctx.agent.clone(),
+                        guest_directory,
+                    )
+                    .await
+                    .with_context(|| format!("new guest file volume {m:?}"))?,
                 )
             } else if ctx.enable_watchable_volume_images
                 && share_fs.is_none()

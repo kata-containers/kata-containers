@@ -33,6 +33,12 @@ pub struct Settings {
     /// to runtime-rs without a shared filesystem.
     #[serde(default)]
     pub guest_file_mounts: Vec<String>,
+    /// Whether the agent creates the empty directories that the host would
+    /// otherwise copy into the guest - the volumes of the container image, and
+    /// emptyDir subpaths. This applies to runtime-rs without a shared
+    /// filesystem.
+    #[serde(default)]
+    pub guest_directories: bool,
     #[serde(default)]
     pub guest_volumes: policy::GuestVolumes,
     pub sandbox: policy::SandboxData,
@@ -97,6 +103,9 @@ pub struct ImageVolume {
     pub fstype: String,
     pub options: Vec<String>,
 }
+
+/// Option asking the agent for an empty directory as the mount source.
+pub const GUEST_DIRECTORY_OPTION: &str = "X-kata.guest-directory";
 
 /// Data corresponding to the kata runtime config file data, loaded from
 /// genpolicy-settings.json.

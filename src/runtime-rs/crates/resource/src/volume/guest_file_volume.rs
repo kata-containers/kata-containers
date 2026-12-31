@@ -22,15 +22,16 @@ use tokio::sync::RwLock;
 use super::Volume;
 
 const ETC_HOSTS: &str = "/etc/hosts";
+const GUEST_DIRECTORY_OPTION: &str = "X-kata.guest-directory";
 
 const SANDBOX_UID_ANNOTATION: &str = "io.kubernetes.cri.sandbox-uid";
 const TERMINATION_PATH_ANNOTATION: &str = "io.kubernetes.container.terminationMessagePath";
 
-/// A bind mount whose source file gets created by the agent, instead of being
+/// A bind mount whose source gets created by the agent, instead of being
 /// copied from the host when there is no shared filesystem.
 ///
 /// The mount reaches the agent without a source, so that the agent picks a
-/// guest file for it. The host does not send any file contents, except for
+/// guest file or directory for it. The host does not send any file contents, except for
 /// the lines of the pod's hosts file.
 pub(crate) struct GuestFileVolume {
     mount: oci::Mount,
@@ -41,8 +42,9 @@ impl GuestFileVolume {
         m: &oci::Mount,
         spec: &oci::Spec,
         agent: Arc<dyn Agent>,
+        directory: bool,
     ) -> Result<Self> {
-        if m.destination() == Path::new(ETC_HOSTS) {
+        if !directory && m.destination() == Path::new(ETC_HOSTS) {
             let source = get_mount_path(m.source());
             let content = tokio::fs::read_to_string(&source)
                 .await
@@ -68,9 +70,39 @@ impl GuestFileVolume {
         let mut mount = m.clone();
         mount.set_typ(Some("bind".to_string()));
         mount.set_source(None);
+        if directory {
+            let mut options = mount.options().clone().unwrap_or_default();
+            options.push(GUEST_DIRECTORY_OPTION.to_string());
+            mount.set_options(Some(options));
+        }
 
         Ok(Self { mount })
     }
+}
+
+pub(crate) fn is_guest_image_directory(m: &oci::Mount, cid: &str) -> bool {
+    let Some(source) = m.source().as_deref() else {
+        return false;
+    };
+    if get_mount_type(m) != "bind"
+        || !source.is_absolute()
+        || source.components().any(|c| c == Component::ParentDir)
+    {
+        return false;
+    }
+
+    let image_volume = source.parent().is_some_and(|parent| {
+        parent.ends_with(
+            Path::new("io.containerd.grpc.v1.cri/containers")
+                .join(cid)
+                .join("volumes"),
+        )
+    });
+    image_volume
+        && source
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::read_dir(source).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 #[async_trait]
@@ -267,7 +299,7 @@ mod tests {
             mount.set_typ(typ);
             mount.set_options(Some(vec!["rbind".to_string()]));
             assert!(is_guest_file_volume(&mount, &spec, "sid", &["hostname"]));
-            let volume = GuestFileVolume::new(&mount, &spec, agent.clone())
+            let volume = GuestFileVolume::new(&mount, &spec, agent.clone(), false)
                 .await
                 .unwrap();
             assert_eq!(volume.mount.typ().as_deref(), Some("bind"));
@@ -296,5 +328,42 @@ mod tests {
                 "1.2.3.4\tfoo\tbar",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_guest_directory_selection_and_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let image_volume = root
+            .path()
+            .join("io.containerd.grpc.v1.cri/containers/cid/volumes/volume-id");
+        let subpath = root.path().join("pods/pod-uid/volume-subpaths/cache/app/0");
+        let arbitrary = root.path().join("arbitrary");
+        for path in [&image_volume, &subpath, &arbitrary] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let spec = oci::Spec::default();
+        let image_mount = mount("/data", "bind", &image_volume);
+        assert!(is_guest_image_directory(&image_mount, "cid"));
+        assert!(!is_guest_image_directory(&image_mount, "other-cid"));
+        assert!(!is_guest_image_directory(
+            &mount("/cache", "bind", &subpath),
+            "cid",
+        ));
+        assert!(!is_guest_image_directory(
+            &mount("/data", "bind", &arbitrary),
+            "cid",
+        ));
+
+        let agent = Arc::new(agent::kata::KataAgent::new(Default::default()));
+        let volume = GuestFileVolume::new(&image_mount, &spec, agent, true)
+            .await
+            .unwrap();
+        assert_eq!(volume.mount.source(), &None);
+        assert_eq!(
+            volume.mount.options().as_deref(),
+            Some([GUEST_DIRECTORY_OPTION.to_string()].as_slice())
+        );
+        std::fs::write(image_volume.join("data"), "keep me").unwrap();
+        assert!(!is_guest_image_directory(&image_mount, "cid"));
     }
 }
