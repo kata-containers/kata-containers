@@ -52,18 +52,19 @@ class ValidateConfigTests(unittest.TestCase):
             config[key] = []
             self.assert_rejected(config, f"'{key}' is missing or empty")
 
-    def test_rule_must_be_a_mapping_with_exactly_the_known_keys(self):
+    def test_rule_must_be_a_mapping_with_the_known_keys(self):
         for rule in ("docs/*", ["docs/*"], {"paths": ["docs/*"]},
                      {"features": ["docs"]},
+                     {"paths": ["docs/*"], "runtimes": []},
                      {"paths": ["docs/*"], "features": [], "extra": 1},
                      # The old schema, a regexp mapped to features
                      {"^docs/": ["docs"]}):
             config = make_config()
             config["paths"].append(rule)
-            self.assert_rejected(config, "paths rule 5 must have exactly")
+            self.assert_rejected(config, "paths rule 5 must have the keys")
 
     def test_rule_values_must_be_lists_of_strings(self):
-        for key in ("paths", "features"):
+        for key in ("paths", "features", "runtimes"):
             for value in ("docs", None, [1], [["docs"]]):
                 config = make_config()
                 config["paths"].append({
@@ -82,7 +83,8 @@ class ValidateConfigTests(unittest.TestCase):
         self.assert_rejected(config, r"unknown features \['missing'\]")
 
     def test_required_sections_must_be_lists_of_strings(self):
-        for key in ("required_tests", "required_regexps"):
+        for key in ("required_tests", "required_regexps",
+                    "runtime_filtered_jobs"):
             for value in ("Commit Message Check / Commit Message Check",
                           [1], [["x"]], ["a;b"]):
                 config = make_config()
@@ -111,6 +113,21 @@ class ValidateConfigTests(unittest.TestCase):
             config = make_config()
             config["mapping"]["build"] = {"regexps": value}
             self.assert_rejected(config, "mapping 'build': 'regexps'")
+
+    def test_unknown_runtime_is_rejected(self):
+        config = make_config()
+        # A misspelt runtime would silently drop that runtime's tests
+        config["paths"].append({"paths": ["x/*"], "features": [],
+                                "runtimes": ["rust", "rs"]})
+        self.assert_rejected(config, r"unknown runtimes \['rs'\]")
+
+    def test_runtimes_are_optional_and_may_be_empty(self):
+        config = make_config()
+        config["paths"].append({"paths": ["x/*"], "features": [],
+                                "runtimes": []})
+        config["paths"].append({"paths": ["y/*"], "features": [],
+                                "runtimes": ["go", "rust"]})
+        selection.validate_config(config)
 
     def test_load_config_validates(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -142,7 +159,8 @@ class GetFeaturesTests(unittest.TestCase):
         self.config = make_config()
 
     def features(self, *changed):
-        return selection.get_features(list(changed), self.config)
+        return selection.get_selection(list(changed),
+                                       self.config).features
 
     def test_no_changes_select_nothing(self):
         self.assertEqual(self.features(), set())
@@ -196,38 +214,236 @@ class GetFeaturesTests(unittest.TestCase):
         self.assertNotIn("another", self.config["mapping"])
 
 
+class GetRuntimesTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {
+            "paths": [
+                {"paths": ["go/*"], "features": ["build"],
+                 "runtimes": ["go"]},
+                {"paths": ["rs/*"], "features": ["build"],
+                 "runtimes": ["rust"]},
+                {"paths": ["both/*"], "features": ["build"],
+                 "runtimes": ["go", "rust"]},
+                {"paths": ["unspecified/*"], "features": ["build"]},
+                {"paths": ["none/*"], "features": [], "runtimes": []},
+            ],
+            "mapping": {"build": {}},
+        }
+
+    def runtimes(self, *changed):
+        return selection.get_selection(list(changed),
+                                       self.config).runtimes
+
+    def test_no_changes_affect_no_runtime(self):
+        self.assertEqual(self.runtimes(), set())
+
+    def test_rule_selects_its_runtimes(self):
+        self.assertEqual(self.runtimes("go/a"), {"go"})
+        self.assertEqual(self.runtimes("rs/a"), {"rust"})
+        self.assertEqual(self.runtimes("both/a"), {"go", "rust"})
+
+    def test_rule_without_runtimes_affects_both(self):
+        self.assertEqual(self.runtimes("unspecified/a"), {"go", "rust"})
+
+    def test_rule_with_an_empty_list_affects_none(self):
+        self.assertEqual(self.runtimes("none/a"), set())
+
+    def test_runtimes_of_several_files_are_combined(self):
+        self.assertEqual(self.runtimes("go/a", "rs/a"), {"go", "rust"})
+        self.assertEqual(self.runtimes("go/a", "none/a"), {"go"})
+
+    def test_unmapped_file_affects_both(self):
+        self.assertEqual(self.runtimes("other/a"), {"go", "rust"})
+        self.assertEqual(self.runtimes("go/a", "other/a"), {"go", "rust"})
+
+    def test_first_matching_rule_wins(self):
+        self.config["paths"].insert(0, {"paths": ["go/special/*"],
+                                        "features": [], "runtimes": ["rust"]})
+        self.assertEqual(self.runtimes("go/special/a"), {"rust"})
+        self.assertEqual(self.runtimes("go/a"), {"go"})
+
+    def test_result_is_not_the_configuration(self):
+        self.runtimes("unspecified/a").add("another")
+        self.assertEqual(self.runtimes("unspecified/a"), {"go", "rust"})
+
+
+class FilterRequiredNamesTests(unittest.TestCase):
+    JOB = "CI / run-a"
+    OTHER = "CI / run-b"
+
+    def setUp(self):
+        self.config = {"runtime_filtered_jobs": [self.JOB]}
+        self.names = [
+            f"{self.JOB} (latest, clh)",
+            f"{self.JOB} (latest, qemu-runtime-rs)",
+            f"{self.JOB} (dragonball, minimum)",
+            f"{self.OTHER} (latest, clh)",
+            f"{self.OTHER} (latest, qemu-runtime-rs)",
+            "Spelling check / check-spelling",
+        ]
+
+    def filtered(self, runtimes):
+        return selection.filter_required_names(self.names, runtimes,
+                                               self.config)
+
+    def test_both_keeps_every_name(self):
+        self.assertEqual(self.filtered("both"), self.names)
+
+    def test_go_drops_the_rust_names_of_the_registered_jobs(self):
+        self.assertEqual(self.filtered("go"), [
+            f"{self.JOB} (latest, clh)", f"{self.OTHER} (latest, clh)",
+            f"{self.OTHER} (latest, qemu-runtime-rs)",
+            "Spelling check / check-spelling"])
+
+    def test_rust_drops_the_go_names_of_the_registered_jobs(self):
+        self.assertEqual(self.filtered("rust"), [
+            f"{self.JOB} (latest, qemu-runtime-rs)",
+            f"{self.JOB} (dragonball, minimum)",
+            f"{self.OTHER} (latest, clh)",
+            f"{self.OTHER} (latest, qemu-runtime-rs)",
+            "Spelling check / check-spelling"])
+
+    def test_anything_unexpected_keeps_every_name(self):
+        for runtimes in ("", "other", None):
+            with self.subTest(runtimes=runtimes):
+                self.assertEqual(self.filtered(runtimes), self.names)
+
+    def test_the_vmm_can_be_at_any_position(self):
+        names = [f"{self.JOB} (clh, latest)", f"{self.JOB} (latest, clh)",
+                 f"{self.JOB} (a, dragonball, b)"]
+        self.assertEqual(
+            selection.filter_required_names(names, "go", self.config),
+            names[:2])
+
+    def test_a_job_with_a_longer_name_is_not_registered_by_a_prefix(self):
+        names = [f"{self.JOB}-extra (latest, qemu-runtime-rs)",
+                 f"{self.JOB}2 (latest, qemu-runtime-rs)"]
+        self.assertEqual(
+            selection.filter_required_names(names, "go", self.config), names)
+
+    def test_without_registered_jobs_nothing_is_dropped(self):
+        for config in ({}, {"runtime_filtered_jobs": None},
+                       {"runtime_filtered_jobs": []}):
+            with self.subTest(config=config):
+                self.assertEqual(
+                    selection.filter_required_names(self.names, "go", config),
+                    self.names)
+
+    def test_a_registered_job_without_matrix_values_is_an_error(self):
+        # Nothing says which runtime the job belongs to, so do not guess
+        with self.assertRaisesRegex(ValueError, "lists no matrix values"):
+            selection.filter_required_names([self.JOB], "go", self.config)
+
+    def test_the_names_are_not_modified_and_the_order_is_kept(self):
+        names = list(self.names)
+        selection.filter_required_names(names, "go", self.config)
+        self.assertEqual(names, self.names)
+        self.assertEqual(self.filtered("both"), self.names)
+
+
+class RuntimesLabelTests(unittest.TestCase):
+    def test_one_runtime(self):
+        self.assertEqual(selection.runtimes_label({"go"}), "go")
+        self.assertEqual(selection.runtimes_label({"rust"}), "rust")
+
+    def test_both_runtimes(self):
+        self.assertEqual(selection.runtimes_label({"go", "rust"}), "both")
+
+    def test_nothing_to_narrow_down_to_is_both(self):
+        self.assertEqual(selection.runtimes_label(set()), "both")
+
+    def test_anything_unexpected_is_both(self):
+        self.assertEqual(selection.runtimes_label({"other"}), "both")
+        self.assertEqual(selection.runtimes_label({"go", "other"}), "both")
+
+
 class ShippedRulesTests(unittest.TestCase):
     """The rules in required-tests.yaml, which the other tests do not use"""
 
+    # path: the features it selects and the runtimes it affects. Both are
+    # asserted exactly, so a rule with a wrong value fails here rather than
+    # reaching CI.
     EXPECTED = {
-        "ci/openshift-ci/x": set(),
-        ".claude/skills/x/SKILL.sh": set(),
-        ".github/workflows/static-checks.yaml": {"static"},
-        ".github/workflows/static-checks-self-hosted.yaml": {"static"},
-        ".github/workflows/other.yaml": {"build"},
-        "docs/how-to/a.md": {"docs"},
-        "docs/how-to/pic.png": {"docs"},
-        "docs/.nav.yml": {"docs"},
-        "mkdocs.yaml": {"docs"},
-        "README.md": {"docs"},
-        "tools/packaging/kernel/README.md": {"docs"},
-        "tests/spellcheck/kata-dictionary.txt": {"docs"},
-        "docs/Dockerfile": {"static"},
-        "docs/requirements.txt": {"static"},
-        "docs/how-to/offline_cpu.sh": {"static"},
-        "docs/how-to/data/dashboard.json": {"static"},
+        "ci/openshift-ci/x": (set(), set()),
+        ".claude/skills/x/SKILL.sh": (set(), set()),
+        ".github/workflows/static-checks.yaml": ({"static"}, set()),
+        ".github/workflows/static-checks-self-hosted.yaml":
+            ({"static"}, set()),
+        ".github/workflows/other.yaml": ({"build"}, set(selection.RUNTIMES)),
+        "docs/how-to/a.md": ({"docs"}, set()),
+        "docs/how-to/pic.png": ({"docs"}, set()),
+        "docs/.nav.yml": ({"docs"}, set()),
+        "mkdocs.yaml": ({"docs"}, set()),
+        "README.md": ({"docs"}, set()),
+        "tools/packaging/kernel/README.md": ({"docs"}, set()),
+        "tests/spellcheck/kata-dictionary.txt": ({"docs"}, set()),
+        "docs/Dockerfile": ({"static"}, set()),
+        "docs/requirements.txt": ({"static"}, set()),
+        "docs/how-to/offline_cpu.sh": ({"static"}, set()),
+        "docs/how-to/data/dashboard.json": ({"static"}, set()),
         # first match wins, so the .md rule beats the .claude one
-        ".claude/skills/x/SKILL.md": {"docs"},
+        ".claude/skills/x/SKILL.md": ({"docs"}, set()),
     }
 
     def setUp(self):
         self.config = selection.load_config()
 
-    def test_paths(self):
+    def test_selection(self):
         for path, expected in self.EXPECTED.items():
             with self.subTest(path=path):
-                self.assertEqual(selection.get_features([path], self.config),
+                self.assertEqual(selection.get_selection([path], self.config),
                                  expected)
+
+    def test_unmapped_paths_affect_both_runtimes(self):
+        # Only the runtime trees narrow to a single runtime, and only the
+        # rules named in EXPECTED affect none
+        for path in ("src/agent/x.rs", "src/libs/kata-types/x.rs",
+                     "versions.yaml", "Makefile", ".github/workflows/ci.yaml"):
+            with self.subTest(path=path):
+                runtimes = selection.get_selection([path],
+                                                   self.config).runtimes
+                self.assertEqual(runtimes, set(selection.RUNTIMES))
+
+    def test_runtime_trees_affect_their_runtime_and_select_everything(self):
+        everything = set(self.config["mapping"])
+        for path, runtimes in (
+                ("src/runtime/pkg/x.go", {"go"}),
+                ("src/runtime-rs/crates/x.rs", {"rust"}),
+                ("src/dragonball/src/x.rs", {"rust"})):
+            with self.subTest(path=path):
+                self.assertEqual(selection.get_selection([path], self.config),
+                                 (everything, runtimes))
+
+    def test_runtime_trees_are_not_confused_with_each_other(self):
+        # "src/runtime/*" must not match "src/runtime-rs/..."
+        runtimes = selection.get_selection(["src/runtime-rs/x"],
+                                           self.config).runtimes
+        self.assertEqual(runtimes, {"rust"})
+
+    def test_changes_to_both_runtime_trees_affect_both(self):
+        for changed in (["src/runtime/x.go", "src/runtime-rs/x.rs"],
+                        ["src/runtime/x.go", "src/dragonball/x.rs"],
+                        ["src/runtime-rs/x.rs", "src/agent/x.rs"],
+                        ["src/runtime/x.go", "versions.yaml"]):
+            with self.subTest(changed=changed):
+                self.assertEqual(
+                    selection.get_selection(changed, self.config).runtimes,
+                    set(selection.RUNTIMES))
+
+    def test_docs_do_not_widen_a_runtime_tree_change(self):
+        self.assertEqual(
+            selection.get_selection(["docs/a.md", "src/runtime/x.go"],
+                                    self.config).runtimes, {"go"})
+
+    def test_docs_do_not_widen_the_runtimes(self):
+        config = copy.deepcopy(self.config)
+        config["paths"].insert(0, {"paths": ["src/go-only/*"],
+                                   "features": ["build"],
+                                   "runtimes": ["go"]})
+        self.assertEqual(
+            selection.get_selection(["docs/a.md", "src/go-only/a.go"],
+                                    config).runtimes,
+            {"go"})
 
     def test_unmapped_paths_select_everything(self):
         everything = set(self.config["mapping"])
@@ -235,13 +451,14 @@ class ShippedRulesTests(unittest.TestCase):
                      "tests/integration/kubernetes/x.bats", "Makefile",
                      "docs", "mkdocs.yml"):
             with self.subTest(path=path):
-                self.assertEqual(selection.get_features([path], self.config),
-                                 everything)
+                self.assertEqual(
+                    selection.get_selection([path], self.config).features,
+                    everything)
 
     def test_docs_with_a_source_change_selects_everything(self):
         self.assertEqual(
-            selection.get_features(["docs/a.md", "src/agent/x.rs"],
-                                   self.config),
+            selection.get_selection(["docs/a.md", "src/agent/x.rs"],
+                                    self.config).features,
             set(self.config["mapping"]))
 
     def test_tests_are_never_selected_without_the_build(self):
@@ -249,7 +466,8 @@ class ShippedRulesTests(unittest.TestCase):
         # name could never be satisfied without it
         paths = list(self.EXPECTED) + ["src/x", "versions.yaml"]
         for path in paths:
-            features = selection.get_features([path], self.config)
+            features = selection.get_selection([path],
+                                               self.config).features
             with self.subTest(path=path):
                 self.assertTrue("test" not in features or "build" in features)
 
@@ -269,34 +487,55 @@ class SkipsOutputTests(unittest.TestCase):
     def test_skip_outputs_for_docs_only(self):
         self.assertEqual(self.run_skips(["docs/a.md"], False), [
             "skip_build=yes", "skip_docs=no", "skip_static=yes",
-            "skip_test=yes"])
+            "skip_test=yes", "runtimes=both"])
 
     def test_skip_outputs_for_a_static_only_workflow(self):
         self.assertEqual(
             self.run_skips([".github/workflows/static-checks.yaml"], False), [
                 "skip_build=yes", "skip_docs=yes", "skip_static=no",
-                "skip_test=yes"])
+                "skip_test=yes", "runtimes=both"])
 
     def test_skip_outputs_for_other_workflows_keep_the_build(self):
         self.assertEqual(
             self.run_skips([".github/workflows/other.yaml"], False), [
                 "skip_build=no", "skip_docs=yes", "skip_static=yes",
-                "skip_test=yes"])
+                "skip_test=yes", "runtimes=both"])
 
     def test_skip_outputs_for_nothing_to_run(self):
         self.assertEqual(self.run_skips(["ci/openshift-ci/x"], False), [
             "skip_build=yes", "skip_docs=yes", "skip_static=yes",
-            "skip_test=yes"])
+            "skip_test=yes", "runtimes=both"])
 
     def test_skip_outputs_for_a_source_change(self):
         self.assertEqual(self.run_skips(["src/agent/x.rs"], False), [
             "skip_build=no", "skip_docs=no", "skip_static=no",
-            "skip_test=no"])
+            "skip_test=no", "runtimes=both"])
 
     def test_skip_outputs_for_no_changes(self):
         self.assertEqual(self.run_skips([], False), [
             "skip_build=yes", "skip_docs=yes", "skip_static=yes",
-            "skip_test=yes"])
+            "skip_test=yes", "runtimes=both"])
+
+    def test_runtimes_output_follows_the_rules(self):
+        config = {"paths": [
+            {"paths": ["go/*"], "features": ["build"], "runtimes": ["go"]},
+            {"paths": ["rs/*"], "features": ["build"], "runtimes": ["rust"]},
+            {"paths": ["any/*"], "features": ["build"]},
+            {"paths": ["none/*"], "features": [], "runtimes": []}],
+            "mapping": {"build": {}}}
+        for changed, expected in ((["go/a"], "go"), (["rs/a"], "rust"),
+                                  (["go/a", "rs/a"], "both"),
+                                  (["go/a", "any/a"], "both"),
+                                  (["go/a", "none/a"], "go"),
+                                  (["go/a", "unmapped"], "both"),
+                                  (["none/a"], "both"), ([], "both")):
+            with self.subTest(changed=changed), mock.patch.object(
+                    selection, "load_config", return_value=config):
+                self.assertEqual(self.run_skips(changed, False)[-1],
+                                 f"runtimes={expected}")
+
+    def test_required_names_do_not_include_the_runtimes(self):
+        self.assertEqual(len(self.run_skips(["docs/a.md"], True)), 2)
 
     def required(self, changed):
         names, regexps = self.run_skips(changed, True)
@@ -403,9 +642,9 @@ class ChangedFilesTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
 
     def features(self):
-        # get_features() prints the changed files to stderr
+        # get_selection() prints the changed files to stderr
         with contextlib.redirect_stderr(io.StringIO()):
-            return skips.Checks().get_features("main")
+            return skips.Checks().get_selection("main").features
 
     def test_branch_changes_are_reported(self):
         self.commit({"docs/a.md": "a\n", "src/agent/b.rs": "b\n"})

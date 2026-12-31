@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: ""
+      runtimes:
+        description: Runtimes whose tests to run, go, rust or both
+        required: false
+        type: string
+        default: both
 
 permissions: {}
 
@@ -20,6 +25,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The pilot of the runtime filtering: only run-containerd-stability uses it
+  # so far, and its required names are registered as runtime_filtered_jobs in
+  # tools/testing/gatekeeper/required-tests.yaml
+  filter-vmms:
+    name: filter-vmms
+    uses: ./.github/workflows/filter-vmms.yaml
+    with:
+      runtimes: ${{ inputs.runtimes }}
+      vmms: '["clh", "clh-runtime-rs", "dragonball", "qemu", "qemu-runtime-rs"]'
+
   run-containerd-sandboxapi:
     name: run-containerd-sandboxapi
     strategy:
@@ -86,11 +101,12 @@ jobs:
 
   run-containerd-stability:
     name: run-containerd-stability
+    needs: filter-vmms
     strategy:
       fail-fast: false
       matrix:
         containerd_version: ['minimum', 'latest']
-        vmm: ['clh', 'clh-runtime-rs', 'dragonball', 'qemu', 'qemu-runtime-rs']
+        vmm: ${{ fromJSON(needs.filter-vmms.outputs.vmms) }}
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.ref }}-run-containerd-stability-amd64-${{ toJSON(matrix) }}
       cancel-in-progress: true
