@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -506,6 +507,74 @@ func TestQMPBlockdevAddWithCache(t *testing.T) {
 	}
 	q.Shutdown()
 	<-disconnectedCh
+}
+
+func TestQMPBlockdevAddWithCacheDriverSelection(t *testing.T) {
+	regularFile := filepath.Join(t.TempDir(), "disk.img")
+	if err := os.WriteFile(regularFile, nil, 0600); err != nil {
+		t.Fatalf("failed to create regular test file: %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		file       string
+		direct     bool
+		noFlush    bool
+		wantDriver string
+	}{
+		{
+			name:       "regular file uses file driver",
+			file:       regularFile,
+			direct:     true,
+			noFlush:    false,
+			wantDriver: "file",
+		},
+		{
+			name:       "non-regular path uses host_device driver",
+			file:       "/dev/rbd0",
+			direct:     true,
+			noFlush:    true,
+			wantDriver: "host_device",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			connectedCh := make(chan *QMPVersion)
+			disconnectedCh := make(chan struct{})
+			buf := newQMPTestCommandBuffer(t)
+			dev := BlockDevice{
+				ID:       fmt.Sprintf("drive_%s", volumeUUID),
+				File:     tc.file,
+				ReadOnly: false,
+				AIO:      Native,
+			}
+			expectedArgs := map[string]interface{}{
+				"driver":    "raw",
+				"node-name": dev.ID,
+				"read-only": false,
+				"file": map[string]interface{}{
+					"driver":   tc.wantDriver,
+					"filename": tc.file,
+					"aio":      string(Native),
+				},
+				"cache": map[string]interface{}{
+					"direct":   tc.direct,
+					"no-flush": tc.noFlush,
+				},
+			}
+			buf.AddCommand("blockdev-add", expectedArgs, "return", nil)
+			cfg := QMPConfig{Logger: qmpTestLogger{}}
+			q := startQMPLoop(buf, cfg, connectedCh, disconnectedCh)
+			q.version = checkVersion(t, connectedCh)
+
+			if err := q.ExecuteBlockdevAddWithCache(context.Background(), &dev, tc.direct, tc.noFlush); err != nil {
+				t.Fatalf("Unexpected error %v", err)
+			}
+			q.Shutdown()
+			<-disconnectedCh
+		})
+	}
 }
 
 func TestQMPBlockdevAddDiscardUnmapArgs(t *testing.T) {

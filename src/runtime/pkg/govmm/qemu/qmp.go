@@ -831,17 +831,20 @@ func (q *QMP) blockdevAddBaseArgs(driver string, blockDevice *BlockDevice) map[s
 	return blockdevArgs
 }
 
+func blockdevFileDriver(path string) string {
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+		return "file"
+	}
+
+	return "host_device"
+}
+
 // ExecuteBlockdevAdd sends a blockdev-add to the QEMU instance.  device is the
 // path of the device to add, e.g., /dev/rdb0, and blockdevID is an identifier
 // used to name the device.  As this identifier will be passed directly to QMP,
 // it must obey QMP's naming rules, e,g., it must start with a letter.
 func (q *QMP) ExecuteBlockdevAdd(ctx context.Context, blockDevice *BlockDevice) error {
-	var args map[string]interface{}
-	if fi, err := os.Stat(blockDevice.File); err == nil && fi.Mode().IsRegular() {
-		args = q.blockdevAddBaseArgs("file", blockDevice)
-	} else {
-		args = q.blockdevAddBaseArgs("host_device", blockDevice)
-	}
+	args := q.blockdevAddBaseArgs(blockdevFileDriver(blockDevice.File), blockDevice)
 
 	return q.executeCommand(ctx, "blockdev-add", args, nil)
 }
@@ -854,14 +857,7 @@ func (q *QMP) ExecuteBlockdevAdd(ctx context.Context, blockDevice *BlockDevice) 
 // is enabled.  noFlush denotes whether flush requests for the device are
 // ignored.
 func (q *QMP) ExecuteBlockdevAddWithCache(ctx context.Context, blockDevice *BlockDevice, direct, noFlush bool) error {
-	blockdevArgs := q.blockdevAddBaseArgs("host_device", blockDevice)
-
-	blockdevArgs["cache"] = map[string]interface{}{
-		"direct":   direct,
-		"no-flush": noFlush,
-	}
-
-	return q.executeCommand(ctx, "blockdev-add", blockdevArgs, nil)
+	return q.ExecuteBlockdevAddWithDriverCache(ctx, blockdevFileDriver(blockDevice.File), blockDevice, direct, noFlush)
 }
 
 // ExecuteBlockdevAddWithDriverCache has three one parameter driver
