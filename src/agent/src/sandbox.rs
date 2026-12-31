@@ -33,7 +33,7 @@ use rustjail::container::LinuxContainer;
 use rustjail::process::Process;
 use slog::Logger;
 use thiserror::Error;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{channel, Receiver, Sender, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 use tracing::instrument;
@@ -130,6 +130,8 @@ pub struct Sandbox {
     pub container_verity_devices: HashMap<String, Vec<String>>,
     pub uevent_map: HashMap<String, Uevent>,
     pub uevent_watchers: Vec<Option<UeventWatcher>>,
+    // Lets wait_for_uevent() ask the uevent listener to catch up with the kernel.
+    pub uevent_sync_tx: Option<UnboundedSender<oneshot::Sender<()>>>,
     pub shared_utsns: Namespace,
     pub shared_ipcns: Namespace,
     pub sandbox_pidns: Option<Namespace>,
@@ -166,6 +168,7 @@ impl Sandbox {
             container_verity_devices: HashMap::new(),
             uevent_map: HashMap::new(),
             uevent_watchers: Vec::new(),
+            uevent_sync_tx: None,
             shared_utsns: Namespace::new(&logger),
             shared_ipcns: Namespace::new(&logger),
             sandbox_pidns: None,
