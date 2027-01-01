@@ -38,14 +38,23 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::DevicesCgroupInfo;
 
 const GUEST_CPUS_PATH: &str = "/sys/devices/system/cpu/online";
 const ROOT_SUBCGROUP: &str = "/";
 const INIT_SUBCGROUP: &str = "/init/";
+
+// Freezing a cgroup v2 is asynchronous: writing 1 to cgroup.freeze only
+// requests it, and cgroup.events reports "frozen 1" once every task has
+// stopped. Poll interval and timeout match runc.
+const FREEZE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const FREEZE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Convenience function to obtain the scope logger.
 fn sl() -> slog::Logger {
@@ -199,6 +208,15 @@ impl CgroupManager for Manager {
         match state {
             FreezerState::Thawed => {
                 freezer_controller.thaw()?;
+            }
+            // FreezerController::v2() always reports false in cgroups-rs, so
+            // ask the hierarchy instead.
+            FreezerState::Frozen if self.cgroup.v2() => {
+                freeze_v2(
+                    freezer_controller.path(),
+                    FREEZE_POLL_INTERVAL,
+                    FREEZE_TIMEOUT,
+                )?;
             }
             FreezerState::Frozen => {
                 freezer_controller.freeze()?;
@@ -1072,6 +1090,62 @@ pub fn get_mounts(paths: &HashMap<String, String>) -> Result<HashMap<String, Str
     Ok(m)
 }
 
+fn write_cgroup_freeze(cg_dir: &Path, value: &str) -> Result<()> {
+    let path = cg_dir.join("cgroup.freeze");
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(value.as_bytes()))
+        .with_context(|| format!("failed to write {} to {}", value, path.display()))
+}
+
+// freeze_v2 freezes the cgroup v2 at cg_dir and waits until the kernel reports
+// it frozen. If it does not freeze within timeout, the cgroup is thawed again
+// so that it is not left partially frozen, and an error is returned.
+fn freeze_v2(cg_dir: &Path, poll: Duration, timeout: Duration) -> Result<()> {
+    write_cgroup_freeze(cg_dir, "1")?;
+
+    if let Err(err) = wait_frozen(cg_dir, poll, timeout) {
+        if let Err(thaw_err) = write_cgroup_freeze(cg_dir, "0") {
+            warn!(sl(), "failed to thaw cgroup after freeze failure";
+                "path" => cg_dir.display().to_string(),
+                "error" => format!("{:?}", thaw_err));
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn wait_frozen(cg_dir: &Path, poll: Duration, timeout: Duration) -> Result<()> {
+    let path = cg_dir.join("cgroup.events");
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        let events = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let frozen = events
+            .lines()
+            .find_map(|line| line.strip_prefix("frozen "))
+            .ok_or_else(|| anyhow!("no frozen field in {}", path.display()))?;
+
+        if frozen.trim() == "1" {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!(
+                "timed out after {:?} waiting for cgroup {} to freeze",
+                timeout,
+                cg_dir.display()
+            ));
+        }
+        // Never sleep past the deadline; the last read happens at the deadline.
+        thread::sleep(poll.min(remaining));
+    }
+}
+
 #[inline]
 fn new_cgroup(h: Box<dyn cgroups::Hierarchy>, path: &str) -> Result<Cgroup> {
     let valid_path = path.trim_start_matches('/').to_string();
@@ -1737,5 +1811,237 @@ mod tests {
             default_allowed_devices_0.access,
             vec![DevicePermissions::MkNod]
         );
+    }
+
+    mod freeze {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        use crate::cgroups_rs::freezer::{FreezerController, FreezerState};
+        use crate::cgroups_rs::{Cgroup, Hierarchy};
+        use ::cgroups::fs::Subsystem;
+
+        use crate::cgroups::fs::Manager;
+        use crate::cgroups::Manager as CgroupManager;
+
+        // A hierarchy rooted at a temp dir whose only subsystem is the freezer,
+        // built the way cgroups-rs builds it for v1 and v2.
+        #[derive(Debug)]
+        struct FakeHierarchy {
+            root: PathBuf,
+            v2: bool,
+        }
+
+        impl Hierarchy for FakeHierarchy {
+            fn subsystems(&self) -> Vec<Subsystem> {
+                vec![Subsystem::Freezer(FreezerController::new(
+                    self.root.clone(),
+                    PathBuf::from(""),
+                    self.v2,
+                ))]
+            }
+            fn root(&self) -> PathBuf {
+                self.root.clone()
+            }
+            fn root_control_group(&self) -> Cgroup {
+                unimplemented!()
+            }
+            fn parent_control_group(&self, _path: &str) -> Cgroup {
+                unimplemented!()
+            }
+            fn v2(&self) -> bool {
+                self.v2
+            }
+        }
+
+        fn manager(root: &Path, v2: bool) -> Manager {
+            let h = FakeHierarchy {
+                root: root.to_path_buf(),
+                v2,
+            };
+            Manager {
+                paths: HashMap::new(),
+                mounts: HashMap::new(),
+                cpath: "/ctr".to_string(),
+                cgroup: Cgroup::load(Box::new(h), "ctr"),
+                pod_cgroup: None,
+                devcg_allowed_all: false,
+            }
+        }
+
+        fn cgroup_dir(root: &Path, files: &[(&str, &str)]) -> PathBuf {
+            let dir = root.join("ctr");
+            fs::create_dir(&dir).unwrap();
+            for (name, content) in files {
+                fs::write(dir.join(name), content).unwrap();
+            }
+            dir
+        }
+
+        #[test]
+        fn v2_waits_for_frozen() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = cgroup_dir(
+                root.path(),
+                &[("cgroup.freeze", "0"), ("cgroup.events", "frozen 1\n")],
+            );
+
+            manager(root.path(), true)
+                .freeze(FreezerState::Frozen)
+                .unwrap();
+            assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "1");
+        }
+
+        #[test]
+        fn v2_errors_and_thaws_when_events_unreadable() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = cgroup_dir(root.path(), &[("cgroup.freeze", "0")]);
+
+            let err = manager(root.path(), true)
+                .freeze(FreezerState::Frozen)
+                .unwrap_err();
+            assert!(err.to_string().contains("cgroup.events"), "{:#}", err);
+            assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "0");
+        }
+
+        #[test]
+        fn v1_writes_freezer_state() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = cgroup_dir(root.path(), &[("freezer.state", "THAWED")]);
+            let m = manager(root.path(), false);
+
+            m.freeze(FreezerState::Frozen).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("freezer.state")).unwrap(),
+                "FROZEN"
+            );
+            m.freeze(FreezerState::Thawed).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("freezer.state")).unwrap(),
+                "THAWED"
+            );
+        }
+    }
+
+    mod freeze_v2 {
+        use std::fs;
+        use std::path::Path;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use crate::cgroups::fs::freeze_v2;
+
+        const POLL: Duration = Duration::from_millis(1);
+
+        fn fake_cgroup(events: &str) -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("cgroup.freeze"), "0").unwrap();
+            fs::write(dir.path().join("cgroup.events"), events).unwrap();
+            dir
+        }
+
+        fn freeze_value(dir: &Path) -> String {
+            fs::read_to_string(dir.join("cgroup.freeze")).unwrap()
+        }
+
+        #[test]
+        fn already_frozen() {
+            let dir = fake_cgroup("populated 1\nfrozen 1\n");
+
+            freeze_v2(dir.path(), POLL, Duration::from_secs(5)).unwrap();
+            assert_eq!(freeze_value(dir.path()), "1");
+        }
+
+        #[test]
+        fn waits_until_frozen() {
+            let dir = fake_cgroup("populated 1\nfrozen 0\n");
+            let delay = Duration::from_millis(100);
+
+            let cg = dir.path().to_path_buf();
+            let freezer = thread::spawn(move || {
+                thread::sleep(delay);
+                // Replace atomically so the poller never reads a partial file.
+                let tmp = cg.join("cgroup.events.tmp");
+                fs::write(&tmp, "populated 1\nfrozen 1\n").unwrap();
+                fs::rename(&tmp, cg.join("cgroup.events")).unwrap();
+            });
+
+            let start = Instant::now();
+            let res = freeze_v2(dir.path(), POLL, Duration::from_secs(5));
+            let elapsed = start.elapsed();
+            freezer.join().unwrap();
+
+            res.unwrap();
+            assert!(
+                elapsed >= delay,
+                "returned after {:?}, before the cgroup reported frozen",
+                elapsed
+            );
+            assert_eq!(freeze_value(dir.path()), "1");
+        }
+
+        #[test]
+        fn timeout_thaws_and_errors() {
+            let dir = fake_cgroup("populated 1\nfrozen 0\n");
+            let timeout = Duration::from_millis(50);
+
+            let start = Instant::now();
+            let err = freeze_v2(dir.path(), POLL, timeout).unwrap_err();
+
+            assert!(start.elapsed() >= timeout);
+            assert!(err.to_string().contains("timed out"), "{:#}", err);
+            assert_eq!(freeze_value(dir.path()), "0", "cgroup left frozen");
+        }
+
+        #[test]
+        fn timeout_shorter_than_poll_does_not_overshoot() {
+            let dir = fake_cgroup("populated 1\nfrozen 0\n");
+            let timeout = Duration::from_millis(50);
+
+            let start = Instant::now();
+            let err = freeze_v2(dir.path(), Duration::from_secs(10), timeout).unwrap_err();
+            let elapsed = start.elapsed();
+
+            assert!(elapsed >= timeout, "returned after {:?}", elapsed);
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "slept a full poll interval past the timeout: {:?}",
+                elapsed
+            );
+            assert!(err.to_string().contains("timed out"), "{:#}", err);
+            assert_eq!(freeze_value(dir.path()), "0", "cgroup left frozen");
+        }
+
+        #[test]
+        fn missing_frozen_field_thaws_and_errors() {
+            let dir = fake_cgroup("populated 1\n");
+
+            let err = freeze_v2(dir.path(), POLL, Duration::from_secs(5)).unwrap_err();
+
+            assert!(err.to_string().contains("no frozen field"), "{:#}", err);
+            assert_eq!(freeze_value(dir.path()), "0", "cgroup left frozen");
+        }
+
+        #[test]
+        fn missing_events_file_thaws_and_errors() {
+            let dir = fake_cgroup("");
+            fs::remove_file(dir.path().join("cgroup.events")).unwrap();
+
+            let err = freeze_v2(dir.path(), POLL, Duration::from_secs(5)).unwrap_err();
+
+            assert!(err.to_string().contains("cgroup.events"), "{:#}", err);
+            assert_eq!(freeze_value(dir.path()), "0", "cgroup left frozen");
+        }
+
+        #[test]
+        fn freeze_write_failure_errors() {
+            let dir = tempfile::tempdir().unwrap();
+
+            let err = freeze_v2(dir.path(), POLL, Duration::from_secs(5)).unwrap_err();
+
+            assert!(err.to_string().contains("cgroup.freeze"), "{:#}", err);
+            assert!(!dir.path().join("cgroup.freeze").exists());
+        }
     }
 }
