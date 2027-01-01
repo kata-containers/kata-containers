@@ -491,6 +491,10 @@ fn set_memory_resources(cg: &cgroups::Cgroup, memory: &LinuxMemory, update: bool
         swap = -1;
     }
 
+    // What the controller is given is not what the spec carries: see
+    // memswap_limit_value().
+    let swap_limit = memswap_limit_value(cg.v2(), swap, memory.limit().unwrap_or(0))?;
+
     if memory.limit().is_some() && swap != 0 {
         let memstat = get_memory_stats(cg)
             .into_option()
@@ -502,22 +506,19 @@ fn set_memory_resources(cg: &cgroups::Cgroup, memory: &LinuxMemory, update: bool
         // the new swap, then set limit first, otherwise the kernel would complain and
         // refused to set; on the other hand, if the current memory limit is smaller than
         // the new swap, then we should set the swap first and then set the memor limit.
+        // The ordering is a cgroup v1 constraint; on v2 the two files are
+        // independent and either order works.
         if swap == -1 || memusage.limit() < swap as u64 {
-            mem_controller.set_memswap_limit(swap)?;
+            mem_controller.set_memswap_limit(swap_limit)?;
             set_resource!(mem_controller, set_limit, memory, limit);
         } else {
             set_resource!(mem_controller, set_limit, memory, limit);
-            mem_controller.set_memswap_limit(swap)?;
+            mem_controller.set_memswap_limit(swap_limit)?;
         }
     } else {
         set_resource!(mem_controller, set_limit, memory, limit);
-        swap = if cg.v2() {
-            convert_memory_swap_to_v2_value(swap, memory.limit().unwrap_or(0))?
-        } else {
-            swap
-        };
-        if swap != 0 {
-            mem_controller.set_memswap_limit(swap)?;
+        if swap_limit != 0 {
+            mem_controller.set_memswap_limit(swap_limit)?;
         }
     }
 
@@ -1392,6 +1393,23 @@ pub fn convert_shares_to_v2_value(shares: u64) -> u64 {
     1 + ((shares - 2) * 9999) / 262142
 }
 
+/// The value to write to the swap limit, for the cgroup version in use.
+///
+/// `LinuxMemory::swap` is the total of memory and swap -- which is what
+/// cgroup v1's `memory.memsw.limit_in_bytes` takes -- while cgroup v2's
+/// `memory.swap.max` is the swap on its own. On v2 the memory limit has to
+/// come back out of the total before it is written, or a container is given
+/// the memory limit's worth of extra swap: asking for 512M of memory and
+/// 768M of memory+swap wrote 768M to `memory.swap.max` and the container
+/// ran with 768M of swap instead of 256M.
+fn memswap_limit_value(is_v2: bool, swap: i64, limit: i64) -> Result<i64> {
+    if is_v2 {
+        convert_memory_swap_to_v2_value(swap, limit)
+    } else {
+        Ok(swap)
+    }
+}
+
 // ConvertMemorySwapToCgroupV2Value converts MemorySwap value from OCI spec
 // for use by cgroup v2 drivers. A conversion is needed since Resources.MemorySwap
 // is defined as memory+swap combined, while in cgroup v2 swap is a separate value.
@@ -1434,14 +1452,45 @@ mod tests {
         LinuxResourcesBuilder, SpecBuilder,
     };
     use oci_spec::runtime as oci;
+    use rstest::rstest;
     use test_utils::skip_if_not_root;
 
-    use super::{cgroup_path_under_root, default_allowed_devices, load_cgroup};
+    use super::{
+        cgroup_path_under_root, default_allowed_devices, load_cgroup, memswap_limit_value,
+    };
     use crate::cgroups::fs::{
         get_throttled_time, line_to_vec, lines_to_map, Manager, DEFAULT_ALLOWED_DEVICES, WILDCARD,
     };
     use crate::cgroups::DevicesCgroupInfo;
     use crate::container::DEFAULT_DEVICES;
+
+    const MIB: i64 = 1024 * 1024;
+
+    // LinuxMemory::swap is the total of memory and swap. cgroup v1 takes
+    // that total as it is; cgroup v2 takes the swap on its own, so the
+    // memory limit comes out of it. -1 (unlimited) and 0 (unset) pass
+    // through on both.
+    #[rstest]
+    #[case::v1_passes_total_through(false, 768 * MIB, 512 * MIB, Some(768 * MIB))]
+    #[case::v2_takes_memory_out(true, 768 * MIB, 512 * MIB, Some(256 * MIB))]
+    #[case::v2_total_equal_to_limit_is_swap_off(true, 512 * MIB, 512 * MIB, Some(0))]
+    #[case::v2_unlimited(true, -1, 512 * MIB, Some(-1))]
+    #[case::v1_unlimited(false, -1, 512 * MIB, Some(-1))]
+    #[case::v2_unset(true, 0, 512 * MIB, Some(0))]
+    #[case::v1_unset(false, 0, 512 * MIB, Some(0))]
+    #[case::v2_needs_a_memory_limit(true, 768 * MIB, 0, None)]
+    #[case::v2_rejects_total_below_limit(true, 256 * MIB, 512 * MIB, None)]
+    fn test_memswap_limit_value(
+        #[case] is_v2: bool,
+        #[case] swap: i64,
+        #[case] memory_limit: i64,
+        #[case] expected: Option<i64>,
+    ) {
+        assert_eq!(
+            memswap_limit_value(is_v2, swap, memory_limit).ok(),
+            expected
+        );
+    }
 
     #[test]
     fn test_cgroup_path_under_root_trims_absolute_cpath() {
