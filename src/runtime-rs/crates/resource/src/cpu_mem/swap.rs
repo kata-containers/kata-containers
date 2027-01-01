@@ -12,6 +12,7 @@ use hypervisor::{
     },
     BlockConfigModern,
 };
+use kata_types::config::hypervisor::BlockDeviceInfo;
 use nix::sched::sched_yield;
 use nix::sys::statvfs::statvfs;
 use std::fmt;
@@ -37,6 +38,20 @@ const CHUNK_SIZE: usize = 1024 * 1024;
 const ERROR_WAIT_SECS: u64 = 120;
 const ONE_MB: usize = 1024 * 1024;
 const ERROR_RETRY_TIMES_MAX: usize = 2;
+
+// Build the block device config for a swap file. The queue settings come
+// from the hypervisor block device info, as for the block rootfs: Cloud
+// Hypervisor rejects a disk whose queue_size is 0.
+fn swap_block_config(swap_path: &str, blkdev_info: &BlockDeviceInfo) -> DeviceConfig {
+    DeviceConfig::BlockCfgModern(BlockConfigModern {
+        path_on_host: swap_path.to_string(),
+        driver_option: blkdev_info.block_device_driver.clone(),
+        num_queues: blkdev_info.num_queues,
+        queue_size: blkdev_info.queue_size,
+        is_direct: Some(true),
+        ..Default::default()
+    })
+}
 
 async fn check_disk_size(path: &Path, mut size: usize) -> Result<()> {
     let task_path = path.to_path_buf();
@@ -156,15 +171,8 @@ impl SwapTask {
         let swap_path = swap_path.to_string_lossy().to_string();
 
         // Add swap file to sandbox
-        let block_driver = get_block_device_info(&self.device_manager)
-            .await
-            .block_device_driver;
-        let dev_info = DeviceConfig::BlockCfgModern(BlockConfigModern {
-            path_on_host: swap_path.clone(),
-            driver_option: block_driver,
-            is_direct: Some(true),
-            ..Default::default()
-        });
+        let blkdev_info = get_block_device_info(&self.device_manager).await;
+        let dev_info = swap_block_config(&swap_path, &blkdev_info);
 
         if self.should_stop(false).await {
             return Err(StStop::get_error(true));
@@ -612,5 +620,31 @@ mod cleanup_tests {
         assert!(swap.clean().await.is_err());
         fs::remove_file(&runtime_path).await.unwrap();
         swap.clean().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod block_config_tests {
+    use super::*;
+
+    #[test]
+    fn swap_block_config_uses_hypervisor_queue_settings() {
+        let blkdev_info: BlockDeviceInfo = serde_json::from_value(serde_json::json!({
+            "block_device_driver": "virtio-blk-pci",
+            "num_queues": 2,
+            "queue_size": 128,
+        }))
+        .unwrap();
+
+        match swap_block_config("/tmp/swap0", &blkdev_info) {
+            DeviceConfig::BlockCfgModern(cfg) => {
+                assert_eq!(cfg.path_on_host, "/tmp/swap0");
+                assert_eq!(cfg.driver_option, "virtio-blk-pci");
+                assert_eq!(cfg.num_queues, 2);
+                assert_eq!(cfg.queue_size, 128);
+                assert_eq!(cfg.is_direct, Some(true));
+            }
+            _ => panic!("swap device must be a BlockCfgModern"),
+        }
     }
 }
