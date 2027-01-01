@@ -119,7 +119,7 @@ impl Action {
             | Self::InstallStageHostCheck
             | Self::InstallStageRootlessDevices
             | Self::InstallStageArtifacts
-            | Self::InstallStageCri => config.validate_nvrc_enable_dcgm(),
+            | Self::InstallStageCri => config.validate_nvrc_settings(),
             // The SELinux stage is shared by install and cleanup. It must be
             // able to restore the policy even when installation was rejected.
             Self::InstallStageSelinuxPolicy

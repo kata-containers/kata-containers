@@ -475,20 +475,24 @@ Builds per-shim semicolon-separated list: "shim1=value1;shim2=value2"
 {{- end -}}
 
 {{/*
-Get the shims that run DCGM in the guest from structured config
+Get the enabled shims that turn on a boolean nvrc.<key> setting
+(e.g. enableDCGM, enableIMEX) from structured config.
 Builds a semicolon-separated list of shim names: "shim1;shim2"
+Usage: include "kata-deploy.getNvrcShims" (dict "root" . "key" "enableDCGM")
 
 The value is a set rather than the "shim=value" mapping the proxies use,
 because the setting is a boolean: naming a shim here means it is on.
 
 A shim with no nvrc block at all reads as off, so a values file written before
 this setting existed - or one defining a shim the chart does not - keeps
-upgrading cleanly instead of failing to render.
+upgrading cleanly instead of failing to render. Any value other than a boolean
+fails the render: templates read a quoted "false" as true.
 */}}
-{{- define "kata-deploy.getNvrcEnableDcgm" -}}
-{{- $disableAll := .Values.shims.disableAll | default false -}}
+{{- define "kata-deploy.getNvrcShims" -}}
+{{- $key := .key -}}
+{{- $disableAll := .root.Values.shims.disableAll | default false -}}
 {{- $shims := list -}}
-{{- range $shimName, $shimConfig := .Values.shims -}}
+{{- range $shimName, $shimConfig := .root.Values.shims -}}
 {{- if ne $shimName "disableAll" -}}
 {{- $shimEnabled := false -}}
 {{- if eq $shimConfig.enabled true -}}
@@ -499,8 +503,14 @@ upgrading cleanly instead of failing to render.
 {{- $shimEnabled = true -}}
 {{- end -}}
 {{- $nvrc := $shimConfig.nvrc | default dict -}}
-{{- if and $shimEnabled ($nvrc.enableDCGM | default false) -}}
+{{- $value := index $nvrc $key -}}
+{{- if not (or (kindIs "invalid" $value) (kindIs "bool" $value)) -}}
+{{- fail (printf "shims.%s.nvrc.%s must be true or false, got %q" $shimName $key (toString $value)) -}}
+{{- end -}}
+{{- if and $shimEnabled (kindIs "bool" $value) -}}
+{{- if $value -}}
 {{- $shims = append $shims $shimName -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -807,10 +817,15 @@ e.g. `{{- include "kata-deploy.commonEnv" . | nindent 8 }}`.
 - name: AGENT_NO_PROXY
   value: {{ $agentNoProxy | quote }}
 {{- end }}
-{{- $nvrcEnableDcgm := include "kata-deploy.getNvrcEnableDcgm" . | trim -}}
+{{- $nvrcEnableDcgm := include "kata-deploy.getNvrcShims" (dict "root" . "key" "enableDCGM") | trim -}}
 {{- if $nvrcEnableDcgm }}
 - name: NVRC_ENABLE_DCGM
   value: {{ $nvrcEnableDcgm | quote }}
+{{- end }}
+{{- $nvrcEnableImex := include "kata-deploy.getNvrcShims" (dict "root" . "key" "enableIMEX") | trim -}}
+{{- if $nvrcEnableImex }}
+- name: NVRC_ENABLE_IMEX
+  value: {{ $nvrcEnableImex | quote }}
 {{- end }}
 {{- $pullTypeMappingAmd64 := include "kata-deploy.getPullTypeMappingForArch" (dict "root" . "arch" "amd64") | trim -}}
 {{- if $pullTypeMappingAmd64 }}
