@@ -111,6 +111,26 @@ pub fn pin_netns(netns: &Path, pin_path: &Path) -> Result<()> {
 
 // from linux.git/include/uapi/linux/magic.h
 const NSFS_MAGIC: crate::fs::FsType = 0x6e736673;
+const CURRENT_NETNS_PATH: &str = "/proc/self/ns/net";
+
+/// Returns `true` when both paths refer to the same network namespace,
+/// compared by `(st_dev, st_ino)`. Works for both `/proc/<pid>/ns/net`
+/// symlinks and bind-mounted nsfs files.
+pub fn is_same_netns(path_a: &Path, path_b: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let a =
+        std::fs::metadata(path_a).with_context(|| format!("stat netns {}", path_a.display()))?;
+    let b =
+        std::fs::metadata(path_b).with_context(|| format!("stat netns {}", path_b.display()))?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// Returns `true` when `path` refers to the same network namespace as the
+/// current process (for the shim process, the host network namespace).
+pub fn is_host_netns(path: &Path) -> Result<bool> {
+    is_same_netns(path, Path::new(CURRENT_NETNS_PATH))
+}
 
 /// Whether the path names a process's network namespace through /proc: a
 /// reference that holds only while that process lives, never across a shim
@@ -240,5 +260,33 @@ mod tests {
         File::create(&path).unwrap();
         remove_netns(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_is_host_netns_self_and_missing() {
+        assert!(is_host_netns(Path::new("/proc/self/ns/net")).unwrap());
+        let pid_netns = format!("/proc/{}/ns/net", getpid());
+        assert!(is_host_netns(Path::new(&pid_netns)).unwrap());
+        assert!(is_host_netns(Path::new("/proc/0/ns/net")).is_err());
+    }
+
+    #[test]
+    fn test_is_host_netns_pin_and_distinct() {
+        skip_if_not_root!();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("host-netns-pin");
+        pin_netns(Path::new("/proc/self/ns/net"), &pin).unwrap();
+        assert!(is_host_netns(&pin).unwrap());
+        remove_netns(&pin).unwrap();
+
+        let same = std::thread::spawn(|| {
+            nix::sched::unshare(CloneFlags::CLONE_NEWNET).unwrap();
+            let thread_netns = format!("/proc/{}/task/{}/ns/net", getpid(), gettid());
+            is_host_netns(Path::new(&thread_netns)).unwrap()
+        })
+        .join()
+        .unwrap();
+        assert!(!same);
     }
 }
