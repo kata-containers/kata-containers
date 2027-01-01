@@ -145,6 +145,14 @@ cpu_model = "EPYC-Milan-v2"
 - Add `enforce` to `cpu_features` to make QEMU fail to start the guest when the host lacks a requested feature. Without it, QEMU silently drops the features the host does not have.
 - The model is not validated by Kata Containers. A model newer than the host CPU makes QEMU fail at launch.
 - A named CPU model only exposes the CPU features defined for that model. If the model is older than the host CPU, the guest does not see the newer instruction set extensions the host supports, and workloads that depend on them can run slower. For example, `EPYC-Milan-v2` does not expose AVX-512, which Zen 4 and newer hosts have. In one test on a Zen 4 host with an NVIDIA GPU in confidential computing mode, host-to-GPU copy bandwidth with `EPYC-Milan-v2` was about half of that with `EPYC-Genoa` or `host` (3.5 GB/s vs 7.1 GB/s). The impact depends on the workload, so benchmark before choosing a model.
+- Keeping the default model and adding the missing features to `cpu_features` gets that bandwidth back, and the launch measurement does not change. OpenSSL only uses its wide AVX-512 AES-GCM code when six CPU feature bits are present together: `avx512f`, `avx512dq`, `avx512bw`, `avx512vl`, `vaes` and `vpclmulqdq`. Leaving out any one of them keeps the slow path. On a Zen 4 host with an NVIDIA GPU in confidential computing mode, 256 MiB copies between the host and the GPU ran at about 3.5 GB/s with the default models and 7 GB/s to 8 GB/s with the flags added:
+  ```toml
+  # Go runtime default (-cpu EPYC-v4), all six features:
+  cpu_features = "pmu=off,avx512f=on,avx512dq=on,avx512bw=on,avx512vl=on,vaes=on,vpclmulqdq=on"
+  # runtime-rs default (-cpu EPYC-Milan-v2) already exposes vaes and vpclmulqdq, four are enough:
+  cpu_features = "pmu=off,avx512f=on,avx512dq=on,avx512bw=on,avx512vl=on"
+  ```
+  The `qemu-nvidia-gpu-snp` configuration files of both runtimes carry these flags by default.
 - Choosing the model is a trade-off. A model that matches the oldest CPU generation in the fleet lets guests run on any host and gives a reproducible measurement. A newer model, such as `EPYC-Genoa` on Zen 4 or newer hosts, can perform better, but guests then fail to launch on older hosts.
 - If `cpu_model` is empty or missing, for example in a configuration copied from an older release, QEMU uses `-cpu host`, which does not match a measurement calculated for a named model. Set `cpu_model` explicitly in such configurations.
 - The model can be overridden per pod with the `io.katacontainers.config.hypervisor.cpu_model` annotation. The annotation is not enabled by default and has to be added to `enable_annotations`.

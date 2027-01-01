@@ -130,7 +130,12 @@ seccomp_sandbox = "@DEFSECCOMPSANDBOXPARAM_NV@"
 # CPU features
 # comma-separated list of cpu features to pass to the cpu
 # For example, `cpu_features = "pmu=off,vmx=off"
-cpu_features = "@CPUFEATURES@"
+# The default model EPYC-Milan-v2 already exposes vaes and vpclmulqdq; the
+# avx512 flags below are the remaining CPU feature bits OpenSSL checks
+# together before using its wide AVX-512 AES-GCM code. Without them, GPU
+# confidential computing copies run at about half the bandwidth. The flags
+# do not change the SNP launch measurement.
+cpu_features = "pmu=off,avx512f=on,avx512dq=on,avx512bw=on,avx512vl=on"
 
 # CPU model
 # Guest CPU model, QEMU -cpu. Part of the SNP launch measurement:
