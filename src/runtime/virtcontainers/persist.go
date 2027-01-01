@@ -30,7 +30,7 @@ func (s *Sandbox) dumpVersion(ss *persistapi.SandboxState) {
 	}
 }
 
-func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistapi.ContainerState) {
+func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistapi.ContainerState, containers map[string]*Container) {
 	ss.SandboxContainer = s.id
 	ss.GuestMemoryBlockSizeMB = s.state.GuestMemoryBlockSizeMB
 	ss.GuestMemoryHotplugProbe = s.state.GuestMemoryHotplugProbe
@@ -38,7 +38,7 @@ func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistap
 	ss.SandboxCgroupPath = s.state.SandboxCgroupPath
 	ss.OverheadCgroupPath = s.state.OverheadCgroupPath
 
-	for id, cont := range s.containers {
+	for id, cont := range containers {
 		state := persistapi.ContainerState{}
 		if v, ok := cs[id]; ok {
 			state = v
@@ -54,7 +54,7 @@ func (s *Sandbox) dumpState(ss *persistapi.SandboxState, cs map[string]persistap
 
 	// delete removed containers
 	for id := range cs {
-		if _, ok := s.containers[id]; !ok {
+		if _, ok := containers[id]; !ok {
 			delete(cs, id)
 		}
 	}
@@ -73,10 +73,10 @@ func deviceToDeviceState(devices []api.Device) (dss []devconfig.DeviceState) {
 	return
 }
 
-func (s *Sandbox) dumpDevices(ss *persistapi.SandboxState, cs map[string]persistapi.ContainerState) {
+func (s *Sandbox) dumpDevices(ss *persistapi.SandboxState, cs map[string]persistapi.ContainerState, containers map[string]*Container) {
 	ss.Devices = deviceToDeviceState(s.devManager.GetAllDevices())
 
-	for id, cont := range s.containers {
+	for id, cont := range containers {
 		state := persistapi.ContainerState{}
 		if v, ok := cs[id]; ok {
 			state = v
@@ -99,14 +99,14 @@ func (s *Sandbox) dumpDevices(ss *persistapi.SandboxState, cs map[string]persist
 
 	// delete removed containers
 	for id := range cs {
-		if _, ok := s.containers[id]; !ok {
+		if _, ok := containers[id]; !ok {
 			delete(cs, id)
 		}
 	}
 }
 
-func (s *Sandbox) dumpProcess(cs map[string]persistapi.ContainerState) {
-	for id, cont := range s.containers {
+func (s *Sandbox) dumpProcess(cs map[string]persistapi.ContainerState, containers map[string]*Container) {
+	for id, cont := range containers {
 		state := persistapi.ContainerState{}
 		if v, ok := cs[id]; ok {
 			state = v
@@ -123,14 +123,14 @@ func (s *Sandbox) dumpProcess(cs map[string]persistapi.ContainerState) {
 
 	// delete removed containers
 	for id := range cs {
-		if _, ok := s.containers[id]; !ok {
+		if _, ok := containers[id]; !ok {
 			delete(cs, id)
 		}
 	}
 }
 
-func (s *Sandbox) dumpMounts(cs map[string]persistapi.ContainerState) {
-	for id, cont := range s.containers {
+func (s *Sandbox) dumpMounts(cs map[string]persistapi.ContainerState, containers map[string]*Container) {
+	for id, cont := range containers {
 		state := persistapi.ContainerState{}
 		if v, ok := cs[id]; ok {
 			state = v
@@ -152,7 +152,7 @@ func (s *Sandbox) dumpMounts(cs map[string]persistapi.ContainerState) {
 
 	// delete removed containers
 	for id := range cs {
-		if _, ok := s.containers[id]; !ok {
+		if _, ok := containers[id]; !ok {
 			delete(cs, id)
 		}
 	}
@@ -277,16 +277,17 @@ func (s *Sandbox) dumpConfig(ss *persistapi.SandboxState) {
 
 func (s *Sandbox) Save() error {
 	var (
-		ss = persistapi.SandboxState{}
-		cs = make(map[string]persistapi.ContainerState)
+		ss         = persistapi.SandboxState{}
+		cs         = make(map[string]persistapi.ContainerState)
+		containers = s.snapshotContainersMap()
 	)
 
 	s.dumpVersion(&ss)
-	s.dumpState(&ss, cs)
+	s.dumpState(&ss, cs, containers)
 	s.dumpHypervisor(&ss)
-	s.dumpDevices(&ss, cs)
-	s.dumpProcess(cs)
-	s.dumpMounts(cs)
+	s.dumpDevices(&ss, cs, containers)
+	s.dumpProcess(cs, containers)
+	s.dumpMounts(cs, containers)
 	s.dumpAgent(&ss)
 	s.dumpNetwork(&ss)
 	s.dumpConfig(&ss)

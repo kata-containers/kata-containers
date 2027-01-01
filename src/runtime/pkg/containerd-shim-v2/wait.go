@@ -232,7 +232,10 @@ func watchOOMEvents(ctx context.Context, s *service) {
 			}
 
 			// write oom file for CRI-O
-			if c, ok := s.containers[containerID]; ok && oci.IsCRIOContainerManager(c.spec) {
+			s.mu.Lock()
+			c, ok := s.containers[containerID]
+			s.mu.Unlock()
+			if ok && oci.IsCRIOContainerManager(c.spec) {
 				oomPath := path.Join(c.bundle, "oom")
 				shimLog.Infof("write oom file to notify CRI-O: %s", oomPath)
 
