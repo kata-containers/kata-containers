@@ -123,7 +123,11 @@ seccompsandbox = "@DEFSECCOMPSANDBOXPARAM@"
 # CPU features
 # comma-separated list of cpu features to pass to the cpu
 # For example, `cpu_features = "pmu=off,vmx=off"
-cpu_features = "@CPUFEATURES@"
+# The guest model for SNP is EPYC-v4. The flags below are the CPU feature
+# bits OpenSSL checks together before using its wide AVX-512 AES-GCM code.
+# Without them, GPU confidential computing copies run at about half the
+# bandwidth. They do not change the SNP launch measurement.
+cpu_features = "pmu=off,avx512f=on,avx512dq=on,avx512bw=on,avx512vl=on,vaes=on,vpclmulqdq=on"
 
 # Default number of vCPUs per SB/VM:
 # unspecified or 0                --> will be set to @DEFVCPUS@
