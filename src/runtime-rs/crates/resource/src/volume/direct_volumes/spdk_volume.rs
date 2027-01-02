@@ -13,7 +13,7 @@ use hypervisor::{
         device_manager::{do_handle_device, get_block_device_info, DeviceManager},
         DeviceConfig, DeviceType,
     },
-    VhostUserConfig, VhostUserType,
+    VhostUserConfig, VhostUserType, KATA_BLK_DEV_TYPE,
 };
 use kata_sys_util::mount::{get_mount_options, get_mount_path, get_mount_type};
 use kata_types::mount::DirectVolumeMountInfo;
@@ -83,6 +83,7 @@ impl SPDKVolume {
             socket_path: device,
             device_type: VhostUserType::Blk,
             driver_option: block_driver,
+            is_readonly: read_only,
             ..Default::default()
         };
 
@@ -123,16 +124,27 @@ impl SPDKVolume {
         let mut device_id = String::new();
         if let DeviceType::VhostUserBlk(device) = device_info {
             // blk, mmioblk
-            storage.driver = device.config.driver_option;
-            // /dev/vdX
-            storage.source = device.config.virt_path;
+            storage.driver = device.config.driver_option.clone();
+            storage.source = agent_storage_source(&device.config);
             device_id = device.device_id;
         }
 
         // generate host guest shared path
-        let guest_path = generate_shared_path(m.destination().clone(), &device_id, sid)
-            .await
-            .context("generate host-guest shared path failed")?;
+        let guest_path = match generate_shared_path(m.destination().clone(), &device_id, sid).await
+        {
+            Ok(guest_path) => guest_path,
+            Err(e) => {
+                // Release the acquired device reference; if the release fails,
+                // the device manager keeps the entry for a later cleanup retry.
+                if let Err(clean_err) = d.write().await.try_remove_device(&device_id).await {
+                    warn!(
+                        sl!(),
+                        "failed to release vhost-user-blk device {}: {:?}", device_id, clean_err
+                    );
+                }
+                return Err(e.context("generate host-guest shared path failed"));
+            }
+        };
         storage.mount_point = guest_path.clone();
 
         if get_mount_type(m).as_str() != "bind" {
@@ -164,6 +176,19 @@ impl SPDKVolume {
     }
 }
 
+// Blocks with the PCI driver report the PCI path assigned by the hypervisor
+// (for example Cloud Hypervisor's hot-plugged vhost-user-blk). The guest
+// agent resolves that PCI path to the matching /dev/vdX node. Other drivers
+// keep using the static virt_path.
+fn agent_storage_source(config: &VhostUserConfig) -> String {
+    if config.driver_option == KATA_BLK_DEV_TYPE {
+        if let Some(pci_path) = &config.pci_path {
+            return pci_path.to_string();
+        }
+    }
+    config.virt_path.clone()
+}
+
 #[async_trait]
 impl Volume for SPDKVolume {
     fn get_volume_mount(&self) -> Result<Vec<oci::Mount>> {
@@ -190,5 +215,37 @@ impl Volume for SPDKVolume {
 
     fn get_device_id(&self) -> Result<Option<String>> {
         Ok(Some(self.device_id.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypervisor::PciPath;
+    use std::convert::TryFrom;
+
+    #[test]
+    fn test_agent_storage_source_prefers_pci_path() {
+        let config = VhostUserConfig {
+            driver_option: KATA_BLK_DEV_TYPE.to_string(),
+            pci_path: Some(PciPath::try_from("06").unwrap()),
+            virt_path: "/dev/vdb".to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(agent_storage_source(&config), "06");
+    }
+
+    #[test]
+    fn test_agent_storage_source_falls_back_to_virt_path() {
+        for driver in [KATA_BLK_DEV_TYPE, hypervisor::KATA_MMIO_BLK_DEV_TYPE] {
+            let config = VhostUserConfig {
+                driver_option: driver.to_string(),
+                virt_path: "/dev/vdb".to_string(),
+                ..Default::default()
+            };
+
+            assert_eq!(agent_storage_source(&config), "/dev/vdb");
+        }
     }
 }

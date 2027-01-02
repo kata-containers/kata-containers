@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::inner::CloudHypervisorInner;
+use crate::device::driver::vhost_user_blk::VhostUserBlkDevice;
 use crate::device::pci_path::PciPath;
 use crate::device::DeviceType;
 use crate::utils::open_named_tuntap;
@@ -17,13 +18,14 @@ use crate::NetworkDevice;
 use crate::ProtectionDeviceConfig;
 use crate::ShareFsConfig;
 use crate::ShareFsDevice;
+use crate::VhostUserConfig;
 use crate::VmmState;
-use crate::{BlockConfigModern, BlockDeviceModern};
+use crate::{BlockConfigModern, BlockDeviceModern, KATA_BLK_DEV_TYPE};
 use anyhow::{anyhow, ensure, Context, Result};
 use ch_config::ch_api::cloud_hypervisor_vm_device_add;
 use ch_config::ch_api::{
     cloud_hypervisor_vm_blockdev_add, cloud_hypervisor_vm_device_remove,
-    cloud_hypervisor_vm_fs_add, cloud_hypervisor_vm_netdev_add_with_fds,
+    cloud_hypervisor_vm_fs_add, cloud_hypervisor_vm_info, cloud_hypervisor_vm_netdev_add_with_fds,
     cloud_hypervisor_vm_vsock_add, PciDeviceInfo, VmRemoveDeviceData,
 };
 use ch_config::convert::{DEFAULT_DISK_QUEUES, DEFAULT_DISK_QUEUE_SIZE, DEFAULT_NUM_PCI_SEGMENTS};
@@ -46,10 +48,13 @@ use std::os::fd::IntoRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use virtio_bindings::bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
 
 const VIRTIO_FS: &str = "virtio-fs";
+const DEVICE_REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
+const DEVICE_REMOVAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 impl CloudHypervisorInner {
     pub(crate) async fn add_device(&mut self, device: DeviceType) -> Result<DeviceType> {
@@ -83,12 +88,21 @@ impl CloudHypervisorInner {
             //
             // - Network details need to be saved for later application.
             //
+            // - A DeviceType::VhostUserBlk has no cold-plug path in `VmConfig`
+            //   and must be attached after the VM has started.
+            //
             match device {
                 DeviceType::ShareFs(_) => self.pending_devices.insert(0, device.clone()),
                 DeviceType::Network(_) => self.pending_devices.insert(0, device.clone()),
                 DeviceType::VfioModern(_) => self.pending_devices.insert(0, device.clone()),
                 DeviceType::Protection(_) => self.pending_devices.insert(0, device.clone()),
                 DeviceType::BlockModern(_) => self.pending_devices.insert(0, device.clone()),
+                DeviceType::VhostUserBlk(dev) => {
+                    return Err(anyhow!(
+                        "cannot add vhost-user-blk device {} before the VM is running",
+                        dev.device_id
+                    ));
+                }
                 _ => {
                     debug!(
                         sl!(),
@@ -108,6 +122,7 @@ impl CloudHypervisorInner {
             DeviceType::ShareFs(sharefs) => self.handle_share_fs_device(sharefs).await,
             DeviceType::HybridVsock(hvsock) => self.handle_hvsock_device(hvsock).await,
             DeviceType::BlockModern(block) => self.handle_block_device(block).await,
+            DeviceType::VhostUserBlk(vhu_blk) => self.handle_vhost_user_blk_device(vhu_blk).await,
             DeviceType::VfioModern(vfiodev) => self.handle_vfio_device(vfiodev).await,
             DeviceType::Network(netdev) => self.handle_network_device(netdev).await,
             _ => Err(anyhow!("unhandled device: {:?}", device)),
@@ -136,11 +151,19 @@ impl CloudHypervisorInner {
         match device {
             DeviceType::VfioModern(vfiodev) => {
                 let device_id = vfiodev.lock().await.device_id.clone();
-                self.inner_remove_device(&device_id).await
+                self.inner_remove_device(&device_id).await?;
+                self.device_ids.remove(&device_id);
+                Ok(())
             }
             DeviceType::BlockModern(blockdev) => {
                 let device_id = blockdev.lock().await.device_id.clone();
-                self.inner_remove_device(device_id.as_str()).await
+                self.inner_remove_device(&device_id).await?;
+                self.device_ids.remove(&device_id);
+                Ok(())
+            }
+            DeviceType::VhostUserBlk(vhu_blk) => {
+                self.remove_vhost_user_blk_device(&vhu_blk.device_id, DEVICE_REMOVAL_TIMEOUT)
+                    .await
             }
             _ => Ok(()),
         }
@@ -215,10 +238,8 @@ impl CloudHypervisorInner {
         if let Some(detail) = response {
             debug!(sl!(), "VFIO add response: {:?}", detail);
 
-            // Store the cloud-hypervisor device id to be used later for remving the device
-            let dev_info: PciDeviceInfo =
-                serde_json::from_str(detail.as_str()).map_err(|e| anyhow!(e))?;
-            self.device_ids.insert(device_id, dev_info.id);
+            // Store the cloud-hypervisor device id to be used later for removing the device
+            let dev_info = self.record_added_device(&device_id, &detail)?;
 
             // Update PCI path for the vfio host device. It is safe to directly access the slice element
             // here as we have already checked if it exists.
@@ -230,19 +251,21 @@ impl CloudHypervisorInner {
         Ok(DeviceType::VfioModern(device))
     }
 
+    // Parse an add-device response and remember the Cloud Hypervisor device ID.
+    fn record_added_device(&mut self, device_id: &str, response: &str) -> Result<PciDeviceInfo> {
+        let dev_info: PciDeviceInfo = serde_json::from_str(response)
+            .with_context(|| format!("invalid device add response {response:?}"))?;
+        self.device_ids
+            .insert(device_id.to_string(), dev_info.id.clone());
+        Ok(dev_info)
+    }
+
     async fn inner_remove_device(&mut self, device_id: &str) -> Result<()> {
-        let clh_device_id = self.device_ids.get(device_id);
+        let clh_device_id = self.device_ids.get(device_id).cloned().ok_or_else(|| {
+            anyhow!("Device id for cloud-hypervisor not found while removing device")
+        })?;
 
-        if clh_device_id.is_none() {
-            return Err(anyhow!(
-                "Device id for cloud-hypervisor not found while removing device"
-            ));
-        }
-
-        let clh_device_id = clh_device_id.unwrap();
-        let rm_data = VmRemoveDeviceData {
-            id: clh_device_id.clone(),
-        };
+        let rm_data = VmRemoveDeviceData { id: clh_device_id };
 
         let response = cloud_hypervisor_vm_device_remove(&self.api_socket, rm_data).await?;
 
@@ -251,6 +274,148 @@ impl CloudHypervisorInner {
         }
 
         Ok(())
+    }
+
+    async fn handle_vhost_user_blk_device(
+        &mut self,
+        mut device: VhostUserBlkDevice,
+    ) -> Result<DeviceType> {
+        ensure!(
+            device.config.driver_option == KATA_BLK_DEV_TYPE,
+            "cloud-hypervisor vhost-user-blk requires the {KATA_BLK_DEV_TYPE} driver, got {}",
+            device.config.driver_option
+        );
+
+        let mut disk_config = DiskConfig::try_from(&device.config)
+            .with_context(|| format!("vhost-user-blk device {}", device.device_id))?;
+        disk_config.id = Some(device.device_id.clone());
+        disk_config.num_queues = disk_config.num_queues.min(self.max_block_queues());
+
+        info!(
+            sl!(),
+            "hot-plugging vhost-user-blk device";
+            "device" => &device.device_id,
+            "socket" => disk_config.vhost_socket.as_deref().unwrap_or_default(),
+            "num_queues" => disk_config.num_queues,
+            "queue_size" => disk_config.queue_size,
+        );
+
+        // The disk may exist in Cloud Hypervisor under the requested ID even
+        // when a later step fails (for example a failed hotplug notification),
+        // so track it before the request and roll it back on any failure.
+        self.device_ids
+            .insert(device.device_id.clone(), device.device_id.clone());
+
+        let added = cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config)
+            .await
+            .with_context(|| format!("add vhost-user-blk device {}", device.device_id))
+            .and_then(|response| {
+                response.ok_or_else(|| {
+                    anyhow!(
+                        "no device information returned for vhost-user-blk device {}",
+                        device.device_id
+                    )
+                })
+            })
+            .and_then(|detail| self.record_added_device(&device.device_id, &detail))
+            .and_then(|dev_info| {
+                Self::clh_pci_info_to_path(&dev_info.bdf).map(|pci_path| (dev_info, pci_path))
+            });
+
+        let (dev_info, pci_path) = match added {
+            Ok(added) => added,
+            Err(e) => {
+                if let Err(rm_err) = self
+                    .remove_vhost_user_blk_device(&device.device_id, DEVICE_REMOVAL_TIMEOUT)
+                    .await
+                {
+                    warn!(
+                        sl!(),
+                        "failed to roll back vhost-user-blk device {}: {:?}",
+                        device.device_id,
+                        rm_err
+                    );
+                }
+                return Err(e);
+            }
+        };
+
+        info!(
+            sl!(),
+            "vhost-user-blk device hot-plugged";
+            "device" => &device.device_id,
+            "clh_id" => &dev_info.id,
+            "bdf" => &dev_info.bdf,
+        );
+
+        device.config.pci_path = Some(pci_path);
+
+        Ok(DeviceType::VhostUserBlk(device))
+    }
+
+    async fn remove_vhost_user_blk_device(
+        &mut self,
+        device_id: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let clh_id = self
+            .device_ids
+            .get(device_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("vhost-user-blk device {device_id} is not attached"))?;
+
+        if self.state != VmmState::VmRunning || !self.device_present(&clh_id).await? {
+            self.device_ids.remove(device_id);
+            return Ok(());
+        }
+
+        self.inner_remove_device(device_id)
+            .await
+            .with_context(|| format!("remove vhost-user-blk device {device_id}"))?;
+        self.wait_for_device_removal(&clh_id, timeout).await?;
+        self.device_ids.remove(device_id);
+
+        info!(
+            sl!(),
+            "vhost-user-blk device removed";
+            "device" => device_id,
+            "clh_id" => &clh_id,
+        );
+
+        Ok(())
+    }
+
+    // Cloud Hypervisor requires a block device's virtio queue count to not
+    // exceed the number of guest vCPUs.
+    fn max_block_queues(&self) -> usize {
+        (self.config.cpu_info.default_vcpus.ceil() as usize).max(1)
+    }
+
+    async fn device_present(&self, clh_id: &str) -> Result<bool> {
+        let vm_info = cloud_hypervisor_vm_info(&self.api_socket).await?;
+        let device_tree = vm_info
+            .device_tree
+            .ok_or_else(|| anyhow!("CH vm.info has no device tree"))?;
+
+        Ok(device_tree.contains_key(clh_id))
+    }
+
+    async fn wait_for_device_removal(&self, clh_id: &str, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if !self.device_present(clh_id).await? {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "device {clh_id} was not removed from the VM within {timeout:?}"
+                ));
+            }
+
+            tokio::time::sleep(DEVICE_REMOVAL_POLL_INTERVAL).await;
+        }
     }
 
     // Various cloud-hypervisor APIs report a PCI address in "BB:DD.F"
@@ -343,14 +508,12 @@ impl CloudHypervisorInner {
         if let Some(detail) = response {
             debug!(sl!(), "blockdev add response: {:?}", detail);
 
-            let dev_info: PciDeviceInfo =
-                serde_json::from_str(detail.as_str()).map_err(|e| anyhow!(e))?;
-            self.device_ids.insert(device_id.clone(), dev_info.id);
+            let dev_info = self.record_added_device(&device_id, &detail)?;
 
             // Persist the cloud-hypervisor assigned PCI path back into the device
             // so it can be used later for removal / hot-unplug.
             let mut block_dev = device.lock().await;
-            block_dev.config.pci_path = Some(Self::clh_pci_info_to_path(dev_info.bdf.as_str())?);
+            block_dev.config.pci_path = Some(Self::clh_pci_info_to_path(&dev_info.bdf)?);
         }
 
         Ok(DeviceType::BlockModern(device))
@@ -574,6 +737,51 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
     }
 }
 
+impl TryFrom<&VhostUserConfig> for DiskConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(cfg: &VhostUserConfig) -> Result<Self, Self::Error> {
+        let socket = match cfg.socket_path.split_once("://") {
+            Some((scheme @ ("spdk" | "spool"), path)) => {
+                ensure!(
+                    !path.is_empty(),
+                    "vhost-user socket path is empty for scheme {scheme}"
+                );
+                path
+            }
+            Some(_) => return Err(anyhow!("unsupported vhost-user socket scheme")),
+            None => cfg.socket_path.as_str(),
+        };
+
+        ensure!(
+            Path::new(socket).is_absolute(),
+            "vhost-user socket path {:?} is not absolute",
+            cfg.socket_path
+        );
+        check_unix_socket_path_len(Path::new(socket))?;
+
+        Ok(DiskConfig {
+            path: None,
+            // Cloud Hypervisor's vhost-user-blk frontend negotiates read-only
+            // with the SPDK backend rather than using DiskConfig.readonly; the
+            // agent still mounts read-only volumes with `ro`.
+            readonly: cfg.is_readonly,
+            vhost_user: true,
+            vhost_socket: Some(socket.to_string()),
+            num_queues: match cfg.num_queues {
+                0 => DEFAULT_DISK_QUEUES,
+                n => n,
+            },
+            queue_size: match cfg.queue_size {
+                0 => DEFAULT_DISK_QUEUE_SIZE,
+                sz => u16::try_from(sz)
+                    .with_context(|| format!("vhost-user-blk queue size {sz} is too large"))?,
+            },
+            ..Default::default()
+        })
+    }
+}
+
 // Write the descriptor text file for a VMDK layout to the specified path
 fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
     let descriptor = validate_vmdk_layout(vmdk)?
@@ -646,7 +854,586 @@ impl TryFrom<ShareFsSettings> for FsConfig {
 mod tests {
     use super::*;
     use crate::Address;
+    use crate::VhostUserType;
+    use ch_config::ch_api::ApiSocket;
+    use ch_config::{PciDeviceNode, State, VmInfo};
     use rstest::rstest;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::thread::JoinHandle;
+
+    #[derive(Debug)]
+    struct ApiRequest {
+        method: String,
+        endpoint: String,
+        body: String,
+    }
+
+    fn spawn_mock_api(server: UnixStream, responses: Vec<String>) -> JoinHandle<Vec<ApiRequest>> {
+        std::thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut writer = server;
+            let mut responses = responses.into_iter();
+            let mut requests = vec![];
+
+            loop {
+                let mut line = String::new();
+                if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                    break;
+                }
+                let mut request_line = line.split_whitespace();
+                let method = request_line.next().unwrap().to_string();
+                let endpoint = request_line.next().unwrap().replace("/api/v1/", "");
+
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(len) = header.strip_prefix("Content-Length: ") {
+                        content_length = len.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+
+                requests.push(ApiRequest {
+                    method,
+                    endpoint,
+                    body: String::from_utf8(body).unwrap(),
+                });
+
+                match responses.next() {
+                    Some(response) => writer.write_all(response.as_bytes()).unwrap(),
+                    None => break,
+                }
+            }
+
+            requests
+        })
+    }
+
+    fn http_response(status: u16, body: &str) -> String {
+        if body.is_empty() {
+            format!("HTTP/1.1 {status} \r\n\r\n")
+        } else {
+            format!(
+                "HTTP/1.1 {status} \r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        }
+    }
+
+    fn vm_info_response(device_ids: &[&str]) -> String {
+        let info = VmInfo {
+            state: State::Running,
+            device_tree: Some(
+                device_ids
+                    .iter()
+                    .map(|id| (id.to_string(), PciDeviceNode { pci_bdf: None }))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+
+        http_response(200, &serde_json::to_string(&info).unwrap())
+    }
+
+    fn running_clh(api_socket: UnixStream) -> CloudHypervisorInner {
+        let mut clh = CloudHypervisorInner {
+            api_socket: ApiSocket::new(Some(api_socket)),
+            state: VmmState::VmRunning,
+            ..Default::default()
+        };
+        clh.config.cpu_info.default_vcpus = 4.0;
+        clh
+    }
+
+    fn vhost_user_blk(device_id: &str, socket_path: &str) -> VhostUserBlkDevice {
+        VhostUserBlkDevice::new(
+            device_id.to_string(),
+            VhostUserConfig {
+                socket_path: socket_path.to_string(),
+                device_type: VhostUserType::Blk,
+                driver_option: KATA_BLK_DEV_TYPE.to_string(),
+                num_queues: 4,
+                queue_size: 256,
+                ..Default::default()
+            },
+        )
+    }
+
+    const ADD_DISK_RESPONSE: &str = r#"{"id":"_disk2","bdf":"0000:00:06.0"}"#;
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_hotplug() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(server, vec![http_response(200, ADD_DISK_RESPONSE)]);
+        let mut clh = running_clh(client);
+        let mut device = vhost_user_blk("vhu-blk-1", "spdk:///run/spdk/vhost-blk.0");
+        device.config.is_readonly = true;
+
+        let added = clh
+            .add_device(DeviceType::VhostUserBlk(device))
+            .await
+            .unwrap();
+
+        let DeviceType::VhostUserBlk(added) = added else {
+            panic!("unexpected device {:?}", added);
+        };
+        assert_eq!(
+            added.config.pci_path,
+            Some(PciPath::try_from("06").unwrap())
+        );
+        assert_eq!(
+            clh.device_ids.get("vhu-blk-1").map(String::as_str),
+            Some("_disk2")
+        );
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].endpoint, "vm.add-disk");
+        let disk: DiskConfig = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(
+            disk,
+            DiskConfig {
+                path: None,
+                readonly: true,
+                vhost_user: true,
+                vhost_socket: Some("/run/spdk/vhost-blk.0".to_string()),
+                num_queues: 4,
+                queue_size: 256,
+                id: Some("vhu-blk-1".to_string()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_hot_unplug() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(
+            server,
+            vec![
+                http_response(200, ADD_DISK_RESPONSE),
+                vm_info_response(&["_disk2"]),
+                http_response(204, ""),
+                vm_info_response(&["_disk2"]),
+                vm_info_response(&[]),
+            ],
+        );
+        let mut clh = running_clh(client);
+        let added = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap();
+
+        clh.remove_device(added).await.unwrap();
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        let endpoints: Vec<&str> = requests.iter().map(|r| r.endpoint.as_str()).collect();
+        assert_eq!(
+            endpoints,
+            [
+                "vm.add-disk",
+                "vm.info",
+                "vm.remove-device",
+                "vm.info",
+                "vm.info"
+            ]
+        );
+        let remove: VmRemoveDeviceData = serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(remove.id, "_disk2");
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_hot_unplug_timeout_keeps_mapping() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut responses = vec![
+            http_response(200, ADD_DISK_RESPONSE),
+            vm_info_response(&["_disk2"]),
+            http_response(204, ""),
+        ];
+        responses.push(vm_info_response(&["_disk2"]));
+        responses.push(vm_info_response(&[]));
+        let api = spawn_mock_api(server, responses);
+        let mut clh = running_clh(client);
+        clh.add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+            "vhu-blk-1",
+            "/run/spdk/vhost-blk.0",
+        )))
+        .await
+        .unwrap();
+
+        let err = clh
+            .remove_vhost_user_blk_device("vhu-blk-1", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("was not removed"), "{:?}", err);
+        assert_eq!(
+            clh.device_ids.get("vhu-blk-1").map(String::as_str),
+            Some("_disk2")
+        );
+
+        clh.remove_vhost_user_blk_device("vhu-blk-1", Duration::from_millis(120))
+            .await
+            .unwrap();
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        assert!(api.join().unwrap().len() >= 3);
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_already_removed() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(
+            server,
+            vec![http_response(200, ADD_DISK_RESPONSE), vm_info_response(&[])],
+        );
+        let mut clh = running_clh(client);
+        let added = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap();
+
+        clh.remove_device(added).await.unwrap();
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        let endpoints: Vec<&str> = requests.iter().map(|r| r.endpoint.as_str()).collect();
+        assert_eq!(endpoints, ["vm.add-disk", "vm.info"]);
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_remove_after_vm_stop() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(server, vec![http_response(200, ADD_DISK_RESPONSE)]);
+        let mut clh = running_clh(client);
+        let added = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap();
+
+        clh.state = VmmState::NotReady;
+        clh.remove_device(added).await.unwrap();
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        assert_eq!(api.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_missing_device_tree_is_an_error() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let info = VmInfo {
+            state: State::Running,
+            ..Default::default()
+        };
+        let api = spawn_mock_api(
+            server,
+            vec![
+                http_response(200, ADD_DISK_RESPONSE),
+                http_response(200, &serde_json::to_string(&info).unwrap()),
+            ],
+        );
+        let mut clh = running_clh(client);
+        let added = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap();
+
+        let err = clh.remove_device(added).await.unwrap_err();
+        assert!(err.to_string().contains("no device tree"), "{:?}", err);
+        assert_eq!(
+            clh.device_ids.get("vhu-blk-1").map(String::as_str),
+            Some("_disk2")
+        );
+
+        drop(clh);
+        assert_eq!(api.join().unwrap().len(), 2);
+    }
+
+    #[rstest]
+    #[case(1.0, 4, 1)]
+    #[case(2.0, 4, 2)]
+    #[case(1.5, 4, 2)]
+    #[case(8.0, 4, 4)]
+    #[tokio::test]
+    async fn test_vhost_user_blk_queues_limited_by_vcpus(
+        #[case] vcpus: f32,
+        #[case] requested: usize,
+        #[case] expected: usize,
+    ) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(server, vec![http_response(200, ADD_DISK_RESPONSE)]);
+        let mut clh = running_clh(client);
+        clh.config.cpu_info.default_vcpus = vcpus;
+        let mut device = vhost_user_blk("vhu-blk-1", "/run/spdk/vhost-blk.0");
+        device.config.num_queues = requested;
+        clh.add_device(DeviceType::VhostUserBlk(device))
+            .await
+            .unwrap();
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        let disk: DiskConfig = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(disk.num_queues, expected);
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_before_boot() {
+        let mut clh = CloudHypervisorInner::default();
+        let err = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("before the VM is running"),
+            "{:?}",
+            err
+        );
+        assert!(clh.pending_devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_rejects_mmio_driver() {
+        let mut clh = CloudHypervisorInner {
+            state: VmmState::VmRunning,
+            ..Default::default()
+        };
+        let mut device = vhost_user_blk("vhu-blk-1", "/run/spdk/vhost-blk.0");
+        device.config.driver_option = crate::KATA_MMIO_BLK_DEV_TYPE.to_string();
+        let err = clh
+            .add_device(DeviceType::VhostUserBlk(device))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires the blk driver"),
+            "{:?}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_unexpected_pci_address_rolls_back() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(
+            server,
+            vec![
+                http_response(200, r#"{"id":"_disk2","bdf":"0000:01:00.0"}"#),
+                vm_info_response(&["_disk2"]),
+                http_response(204, ""),
+                vm_info_response(&[]),
+            ],
+        );
+        let mut clh = running_clh(client);
+        let err = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Unexpected PCI address"),
+            "{:?}",
+            err
+        );
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        let endpoints: Vec<&str> = requests.iter().map(|r| r.endpoint.as_str()).collect();
+        assert_eq!(
+            endpoints,
+            ["vm.add-disk", "vm.info", "vm.remove-device", "vm.info"]
+        );
+        assert!(requests[2].body.contains("_disk2"));
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_add_disk_failure() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(
+            server,
+            vec![
+                http_response(
+                    500,
+                    r#"["Error from API","The disk could not be added to the VM","Timed out waiting for vhost-user connection"]"#,
+                ),
+                vm_info_response(&[]),
+            ],
+        );
+        let mut clh = running_clh(client);
+        let err = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("add vhost-user-blk device vhu-blk-1"),
+            "{:#}",
+            err
+        );
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        let endpoints: Vec<&str> = requests.iter().map(|r| r.endpoint.as_str()).collect();
+        assert_eq!(endpoints, ["vm.add-disk", "vm.info"]);
+    }
+
+    #[rstest]
+    #[case("", "no device information")]
+    #[case("not-json", "invalid device add response")]
+    #[tokio::test]
+    async fn test_vhost_user_blk_bad_add_response_rolls_back(
+        #[case] add_body: &str,
+        #[case] expected_error: &str,
+    ) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(
+            server,
+            vec![
+                http_response(200, add_body),
+                vm_info_response(&["vhu-blk-1"]),
+                http_response(204, ""),
+                vm_info_response(&[]),
+            ],
+        );
+        let mut clh = running_clh(client);
+        let err = clh
+            .add_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(expected_error), "{:?}", err);
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        let endpoints: Vec<&str> = requests.iter().map(|r| r.endpoint.as_str()).collect();
+        assert_eq!(
+            endpoints,
+            ["vm.add-disk", "vm.info", "vm.remove-device", "vm.info"]
+        );
+        assert!(requests[2].body.contains("vhu-blk-1"));
+    }
+
+    #[tokio::test]
+    async fn test_vhost_user_blk_remove_unknown_device() {
+        let mut clh = CloudHypervisorInner {
+            state: VmmState::VmRunning,
+            ..Default::default()
+        };
+        let err = clh
+            .remove_device(DeviceType::VhostUserBlk(vhost_user_blk(
+                "vhu-blk-1",
+                "/run/spdk/vhost-blk.0",
+            )))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is not attached"), "{:?}", err);
+    }
+
+    #[rstest]
+    #[case("spdk:///run/spdk/vhost-blk.0", 0, 0, Some(("/run/spdk/vhost-blk.0", 1, 128)))]
+    #[case("spool:///run/spool/blk.sock", 2, 1024, Some(("/run/spool/blk.sock", 2, 1024)))]
+    #[case("/run/vhost-blk.sock", 1, 64, Some(("/run/vhost-blk.sock", 1, 64)))]
+    #[case("spdk://vhost-blk.0", 1, 128, None)]
+    #[case("tcp:///run/vhost-blk.sock", 1, 128, None)]
+    #[case("", 1, 128, None)]
+    #[case("/run/vhost-blk.sock", 1, 65536, None)]
+    fn test_vhost_user_disk_config(
+        #[case] socket_path: &str,
+        #[case] num_queues: usize,
+        #[case] queue_size: u32,
+        #[case] expected: Option<(&str, usize, u16)>,
+    ) {
+        let cfg = VhostUserConfig {
+            socket_path: socket_path.to_string(),
+            num_queues,
+            queue_size,
+            ..Default::default()
+        };
+
+        match (DiskConfig::try_from(&cfg), expected) {
+            (Ok(disk), Some((socket, num_queues, queue_size))) => {
+                assert!(disk.vhost_user);
+                assert!(disk.path.is_none());
+                assert_eq!(disk.vhost_socket.as_deref(), Some(socket));
+                assert_eq!(disk.num_queues, num_queues);
+                assert_eq!(disk.queue_size, queue_size);
+            }
+            (Err(_), None) => {}
+            (result, expected) => panic!("got {:?}, expected {:?}", result, expected),
+        }
+    }
+
+    #[test]
+    fn test_vhost_user_disk_config_socket_path_too_long() {
+        let cfg = VhostUserConfig {
+            socket_path: format!(
+                "spdk:///{}",
+                "s".repeat(crate::utils::MAX_UNIX_SOCKET_PATH_LEN)
+            ),
+            ..Default::default()
+        };
+        assert!(DiskConfig::try_from(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_block_device_removal_forgets_device_id() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let api = spawn_mock_api(server, vec![http_response(204, "")]);
+        let mut clh = running_clh(client);
+        clh.device_ids
+            .insert("blk-1".to_string(), "_disk3".to_string());
+        let device = BlockDeviceModern {
+            device_id: "blk-1".into(),
+            ..Default::default()
+        };
+
+        clh.remove_device(DeviceType::BlockModern(Arc::new(Mutex::new(device))))
+            .await
+            .unwrap();
+        assert!(clh.device_ids.is_empty());
+
+        drop(clh);
+        let requests = api.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].endpoint, "vm.remove-device");
+    }
 
     #[actix_rt::test]
     async fn test_cold_plug_guest_extension_images() {

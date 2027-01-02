@@ -12,7 +12,7 @@ use crate::{
 use anyhow::Result;
 use kata_types::config::default::DEFAULT_CH_ENTROPY_SOURCE;
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
-use kata_types::config::hypervisor::{CpuInfo, MachineInfo, MemoryInfo};
+use kata_types::config::hypervisor::{CpuInfo, HugePageType, MachineInfo, MemoryInfo};
 use kata_types::config::BootInfo;
 use std::convert::TryFrom;
 use std::fs;
@@ -218,6 +218,10 @@ impl TryFrom<MemoryInfo> for MemoryConfig {
 
             // Required
             shared: true,
+
+            // Cloud Hypervisor's `hugepages` maps guest RAM with MAP_HUGETLB,
+            // so only hugetlbfs hugepages apply; THP has no CH equivalent.
+            hugepages: mem.enable_hugepages && mem.hugepage_type == HugePageType::Hugetlbfs,
 
             hotplug_size,
 
@@ -1283,6 +1287,27 @@ mod tests {
 
             assert!(result.is_ok(), "{}", msg);
             assert_eq!(&result.unwrap(), d.result.as_ref().unwrap(), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn test_memoryinfo_hugepages() {
+        for (enable_hugepages, hugepage_type, expected) in [
+            (false, HugePageType::Hugetlbfs, false),
+            (false, HugePageType::THP, false),
+            (true, HugePageType::Hugetlbfs, true),
+            (true, HugePageType::THP, false),
+        ] {
+            let memory = MemoryConfig::try_from(MemoryInfo {
+                default_memory: 1024,
+                enable_hugepages,
+                hugepage_type,
+                ..Default::default()
+            })
+            .unwrap();
+
+            assert_eq!(memory.hugepages, expected);
+            assert!(memory.shared);
         }
     }
 

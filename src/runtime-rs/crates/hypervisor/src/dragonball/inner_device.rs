@@ -171,7 +171,7 @@ impl DragonballInner {
                 self.add_block_device(
                     block.config.socket_path.as_str(),
                     block.device_id.as_str(),
-                    block.is_readonly,
+                    block.config.is_readonly,
                     block.no_drop,
                     None,
                     None,
