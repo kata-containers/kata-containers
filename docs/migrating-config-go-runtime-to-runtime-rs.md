@@ -127,6 +127,7 @@ configuration-file option** in the Go runtime.
 | Option | Purpose in `runtime-rs` |
 | --- | --- |
 | `vm_rootfs_driver` | Dedicated block driver for the VM rootfs (`virtio-pmem`, `virtio-blk-pci`, `virtio-blk-mmio`), separate from `block_device_driver`. |
+| `block_device_cache_direct_readonly` | Overrides `block_device_cache_direct` for read-only block devices. When unset, read-only devices inherit `block_device_cache_direct`, so existing configurations keep one caching policy for every device. Honoured by the hypervisors that support direct I/O in `runtime-rs` (`qemu`, `clh` and `dragonball`). |
 | `queue_size` | virtio queue size, in bytes, for block devices. |
 | `num_queues` | Block device multi-queue count. |
 | `network_queues` | Number of `virtio-net` RX/TX queue pairs exposed to the guest. |

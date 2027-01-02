@@ -60,6 +60,51 @@ mod tests {
     }
 
     #[test]
+    fn test_block_device_cache_direct_readonly_config() {
+        DragonballConfig::new().register();
+        QemuConfig::new().register();
+
+        let load = |hypervisor: &str, options: &str| {
+            TomlConfig::load(&format!(
+                "[hypervisor.{hypervisor}]\n\
+                 kernel = '/bin/true'\n\
+                 image = '/bin/true'\n\
+                 {options}"
+            ))
+            .unwrap()
+        };
+
+        // Without the new option, read-only devices inherit
+        // block_device_cache_direct.
+        let config = load("qemu", "block_device_cache_direct = true");
+        let blockdev = &config.hypervisor["qemu"].blockdev_info;
+        assert!(blockdev.block_device_cache_direct);
+        assert_eq!(blockdev.block_device_cache_direct_readonly, None);
+        assert!(
+            blockdev.block_device_cache_direct_for_device(true, None),
+            "read-only device should inherit block_device_cache_direct"
+        );
+
+        // With the option set, read-only devices follow it while writable
+        // devices keep block_device_cache_direct.
+        let config = load(
+            "dragonball",
+            "block_device_cache_direct = true\nblock_device_cache_direct_readonly = false",
+        );
+        let blockdev = &config.hypervisor["dragonball"].blockdev_info;
+        assert!(blockdev.block_device_cache_direct);
+        assert_eq!(blockdev.block_device_cache_direct_readonly, Some(false));
+        assert!(
+            !blockdev.block_device_cache_direct_for_device(true, None),
+            "read-only device should follow block_device_cache_direct_readonly"
+        );
+        assert!(
+            blockdev.block_device_cache_direct_for_device(false, None),
+            "writable device should keep block_device_cache_direct"
+        );
+    }
+
+    #[test]
     fn test_factory_template_pool_config() {
         QemuConfig::new().register();
         let legacy = concat!(

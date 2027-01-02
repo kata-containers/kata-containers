@@ -356,7 +356,10 @@ impl DragonballInner {
             serial: serial.map(str::to_owned),
             device_type: BlockDeviceType::get_type(path),
             path_on_host: PathBuf::from(jailed_drive.clone()),
-            is_direct: is_direct.unwrap_or(self.config.blockdev_info.block_device_cache_direct),
+            is_direct: self
+                .config
+                .blockdev_info
+                .block_device_cache_direct_for_device(read_only, is_direct),
             no_drop,
             is_read_only: read_only,
             use_pci_bus,

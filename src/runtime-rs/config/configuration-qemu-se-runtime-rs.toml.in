@@ -252,6 +252,16 @@ block_device_cache_set = false
 # Default false
 block_device_cache_direct = false
 
+# Specifies cache-related options for read-only block devices.
+# Denotes whether use of O_DIRECT (bypass the host page cache) is enabled for
+# read-only block devices. When unset, read-only devices inherit the value of
+# block_device_cache_direct, which preserves the behaviour of older releases.
+# Set it to false (with block_device_cache_direct = true) to allow buffered I/O
+# for read-only devices, for example to share the host page cache of immutable
+# image layers across VMs, while writable devices keep using direct I/O.
+# Default: unset (inherits block_device_cache_direct)
+# block_device_cache_direct_readonly = false
+
 # Specifies cache-related options for block devices.
 # Denotes whether flush requests for the device are ignored.
 # Default false
