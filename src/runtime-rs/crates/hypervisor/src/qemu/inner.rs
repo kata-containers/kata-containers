@@ -36,19 +36,18 @@ use qapi_qmp::MigrationStatus;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::convert::{TryFrom, TryInto};
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::time::sleep;
 use tokio::time::Instant;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStderr, Command},
 };
 use tokio::{
@@ -69,128 +68,100 @@ fn open_qemu_pidfd(pid: u32) -> Result<Arc<OwnedFd>> {
 
 const QEMU_STDERR_TAIL_LINES: usize = 16;
 const QEMU_STDERR_MAX_LINE: usize = 4096;
-const EARLY_STDERR_INTERVAL: Duration = Duration::from_millis(50);
 const NO_STDERR_OUTPUT: &str = "no output on stderr";
 
-// The task that logs QEMU's stderr may not run while Qmp::new() keeps the
-// thread busy, and a pipe nobody reads fills up and blocks QEMU before it
-// gets to QMP. A QMP attempt can itself wait for seconds, so the reading
-// cannot be left to the time between attempts either.
-struct EarlyStderr {
-    pipe: File,
+// Retain only a bounded tail, including output without line terminators.
+#[derive(Default)]
+struct QemuStderr {
     unfinished_line: Vec<u8>,
     tail: VecDeque<String>,
 }
 
-impl EarlyStderr {
-    fn new(pipe: File) -> Self {
-        Self {
-            pipe,
-            unfinished_line: Vec::new(),
-            tail: VecDeque::new(),
+impl QemuStderr {
+    fn append(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if *byte == b'\n' {
+                self.finish_line();
+            } else {
+                self.unfinished_line.push(*byte);
+                if self.unfinished_line.len() == QEMU_STDERR_MAX_LINE {
+                    self.finish_line();
+                }
+            }
         }
     }
 
-    fn read(&mut self, at_end: bool) {
-        let mut chunk = [0; 4096];
-        while let Ok(len @ 1..) = self.pipe.read(&mut chunk) {
-            self.unfinished_line.extend_from_slice(&chunk[..len]);
-            while let Some(end) = self.unfinished_line.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = self.unfinished_line.drain(..=end).collect();
-                self.keep(&line[..end]);
-            }
-            if self.unfinished_line.len() > QEMU_STDERR_MAX_LINE {
-                let line = std::mem::take(&mut self.unfinished_line);
-                self.keep(&line);
-            }
-        }
-        if at_end && !self.unfinished_line.is_empty() {
-            let line = std::mem::take(&mut self.unfinished_line);
-            self.keep(&line);
-        }
-    }
-
-    fn keep(&mut self, line: &[u8]) {
-        let line = String::from_utf8_lossy(line).into_owned();
+    fn finish_line(&mut self) {
+        let line = String::from_utf8_lossy(&self.unfinished_line).into_owned();
+        self.unfinished_line.clear();
         info!(sl!(), "qemu stderr: {:?}", line);
         if self.tail.len() == QEMU_STDERR_TAIL_LINES {
             self.tail.pop_front();
         }
         self.tail.push_back(line);
     }
-}
 
-// Reaping QEMU here would take its PID away, and the sandbox needs that to
-// confirm the VMM is gone before it cleans up.
-fn qemu_exit_reason(
-    pidfd: Option<&OwnedFd>,
-    stderr: Option<&StdMutex<EarlyStderr>>,
-) -> Option<String> {
-    if !pidfd.is_some_and(|pidfd| qemu_is_gone(false, true, Some(pidfd))) {
-        return None;
-    }
-    let mut reason = String::new();
-    if let Some(mut stderr) = stderr.and_then(|stderr| stderr.lock().ok()) {
-        stderr.read(true);
-        reason = stderr.tail.make_contiguous().join("; ");
-    }
-    // A QEMU that was killed says nothing, and the error would end at its
-    // colon.
-    if reason.is_empty() {
-        reason = NO_STDERR_OUTPUT.to_string();
-    }
-    Some(reason)
-}
-
-struct EarlyStderrReader {
-    stop: std::sync::mpsc::Sender<()>,
-    thread: std::thread::JoinHandle<()>,
-}
-
-impl EarlyStderrReader {
-    fn start(stderr: Arc<StdMutex<EarlyStderr>>) -> Self {
-        let (stop, stopped) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(EARLY_STDERR_INTERVAL) {
-                if let Ok(mut stderr) = stderr.lock() {
-                    stderr.read(false);
-                }
+    fn reason(&mut self) -> String {
+        let mut reason = self.tail.make_contiguous().join("; ");
+        if !self.unfinished_line.is_empty() {
+            if !self.tail.is_empty() {
+                reason.push_str("; ");
             }
-            if let Ok(mut stderr) = stderr.lock() {
-                stderr.read(true);
-            }
-        });
-        Self { stop, thread }
-    }
-
-    // Two readers of one pipe would mix up QEMU's lines, so the thread has
-    // to be gone before the logging task starts.
-    fn finish(self) {
-        drop(self.stop);
-        let _ = self.thread.join();
+            reason.push_str(&String::from_utf8_lossy(&self.unfinished_line));
+        }
+        if reason.is_empty() {
+            NO_STDERR_OUTPUT.to_string()
+        } else {
+            reason
+        }
     }
 }
 
-// The reader thread is gone when this returns, so the logging task can take
-// over the pipe.
-fn connect_qmp(
+async fn connect_qmp(
     qmp_socket_path: &str,
-    pidfd: Option<&OwnedFd>,
-    stderr: &ChildStderr,
+    pidfd: Option<Arc<OwnedFd>>,
+    stderr: ChildStderr,
+    exit_notify: mpsc::Sender<()>,
 ) -> Result<Qmp> {
-    let early_stderr = stderr
-        .as_fd()
-        .try_clone_to_owned()
-        .ok()
-        .map(|pipe| Arc::new(StdMutex::new(EarlyStderr::new(File::from(pipe)))));
-    let reader = early_stderr.clone().map(EarlyStderrReader::start);
+    let recent = Arc::new(StdMutex::new(QemuStderr::default()));
+    let (drain, requests) = mpsc::channel(1);
+    tokio::spawn(log_qemu_stderr(
+        stderr,
+        exit_notify,
+        recent.clone(),
+        requests,
+    ));
 
-    let qmp = Qmp::new(qmp_socket_path, || {
-        qemu_exit_reason(pidfd, early_stderr.as_deref())
-    });
+    let path = qmp_socket_path.to_owned();
+    let qmp_pidfd = pidfd.clone();
+    // QMP initialization blocks; keep the async worker available to drain stderr.
+    let qmp = tokio::task::spawn_blocking(move || {
+        Qmp::new(&path, || {
+            // Observe process exit without reaping it: cleanup still needs its PID.
+            qmp_pidfd.as_deref().and_then(|fd| {
+                qemu_is_gone(false, true, Some(fd)).then(|| NO_STDERR_OUTPUT.to_string())
+            })
+        })
+    })
+    .await
+    .context("QMP initialization task failed")?;
 
-    if let Some(reader) = reader {
-        reader.finish();
+    if qmp.is_err()
+        && pidfd
+            .as_deref()
+            .is_some_and(|fd| qemu_is_gone(false, true, Some(fd)))
+    {
+        // Drain bytes already in the pipe before taking the diagnostic snapshot.
+        // A descendant may still hold stderr open, so do not wait for EOF.
+        let (done, drained) = tokio::sync::oneshot::channel();
+        if drain.send(done).await.is_ok() {
+            let _ = drained.await;
+        }
+        let reason = recent
+            .lock()
+            .map_err(|_| anyhow!("QEMU stderr lock poisoned"))?
+            .reason();
+        return Err(anyhow!("QEMU exited before QMP was ready: {reason}"));
     }
     qmp
 }
@@ -636,8 +607,13 @@ impl QemuInner {
 
         let qmp_socket_path = get_qmp_socket_path(self.id.as_str());
 
-        let qmp = connect_qmp(&qmp_socket_path, self.qemu_pidfd.as_deref(), &stderr);
-        tokio::spawn(log_qemu_stderr(stderr, exit_notify));
+        let qmp = connect_qmp(
+            &qmp_socket_path,
+            self.qemu_pidfd.clone(),
+            stderr,
+            exit_notify,
+        )
+        .await;
 
         match qmp {
             Ok(mut qmp) => {
@@ -1303,33 +1279,52 @@ async fn log_qemu_console(console: UnixStream) -> Result<()> {
     Ok(())
 }
 
-async fn log_qemu_stderr(stderr: ChildStderr, exit_notify: mpsc::Sender<()>) -> Result<()> {
+async fn log_qemu_stderr(
+    mut stderr: ChildStderr,
+    exit_notify: mpsc::Sender<()>,
+    recent: Arc<StdMutex<QemuStderr>>,
+    mut requests: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+) -> Result<()> {
     info!(sl!(), "starting reading qemu stderr");
-
-    let mut stderr_reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-
-    // Giving up on bytes that are not UTF-8 would close the pipe under a
-    // QEMU that is still running, and the reading before this task may have
-    // stopped in the middle of a character.
-    while stderr_reader
-        .read_until(b'\n', &mut line)
-        .await
-        .context("read_until() failed on qemu stderr")?
-        > 0
-    {
-        let text = String::from_utf8_lossy(&line);
-        info!(
-            sl!(),
-            "qemu stderr: {:?}",
-            text.trim_end_matches(['\n', '\r'])
-        );
-        line.clear();
+    let mut chunk = [0; QEMU_STDERR_MAX_LINE];
+    loop {
+        let len = tokio::select! {
+            biased;
+            Some(done) = requests.recv() => {
+                // Drain pending output without waiting indefinitely for EOF.
+                // A descendant can keep the pipe open after QEMU exits.
+                let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                    for _ in 0..256 {
+                        match stderr.read(&mut chunk).await {
+                            Ok(len @ 1..) => recent.lock()
+                                .map_err(|_| anyhow!("QEMU stderr lock poisoned"))?
+                                .append(&chunk[..len]),
+                            _ => break,
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }).await;
+                let _ = done.send(());
+                continue;
+            }
+            result = stderr.read(&mut chunk) => result.context("read() failed on qemu stderr")?,
+        };
+        if len == 0 {
+            break;
+        }
+        recent
+            .lock()
+            .map_err(|_| anyhow!("QEMU stderr lock poisoned"))?
+            .append(&chunk[..len]);
     }
-
-    // Notfiy the waiter the process exit.
+    let mut recent = recent
+        .lock()
+        .map_err(|_| anyhow!("QEMU stderr lock poisoned"))?;
+    if !recent.unfinished_line.is_empty() {
+        recent.finish_line();
+    }
+    // Notify the existing waiter without reaping the process.
     let _ = exit_notify.try_send(());
-
     info!(sl!(), "finished reading qemu stderr");
     Ok(())
 }
@@ -1711,11 +1706,17 @@ mod tests {
         let stderr = qemu.stderr.take().unwrap();
 
         let started = std::time::Instant::now();
-        let err = connect_qmp("/nonexistent/qmp.sock", Some(&pidfd), &stderr).unwrap_err();
+        let (exit_notify, _exited) = mpsc::channel(1);
+        let err = connect_qmp("/nonexistent/qmp.sock", Some(pidfd), stderr, exit_notify)
+            .await
+            .unwrap_err();
 
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // The background child holds stderr open for five seconds;
+        // reporting exit must not wait for EOF.
+        assert!(started.elapsed() < Duration::from_secs(3));
         assert!(format!("{err:#}").contains("no such device"), "{}", err);
         assert!(qemu.id().is_some(), "QEMU was reaped");
+        qemu.wait().await.unwrap();
     }
 
     #[tokio::test]
@@ -1724,7 +1725,10 @@ mod tests {
         let pidfd = open_qemu_pidfd(qemu.id().unwrap()).unwrap();
         let stderr = qemu.stderr.take().unwrap();
 
-        let err = connect_qmp("/nonexistent/qmp.sock", Some(&pidfd), &stderr).unwrap_err();
+        let (exit_notify, _exited) = mpsc::channel(1);
+        let err = connect_qmp("/nonexistent/qmp.sock", Some(pidfd), stderr, exit_notify)
+            .await
+            .unwrap_err();
 
         assert!(format!("{err:#}").ends_with(NO_STDERR_OUTPUT), "{}", err);
     }
@@ -1738,11 +1742,137 @@ mod tests {
             .unwrap();
         let (exit_notify, mut exited) = mpsc::channel(1);
 
-        log_qemu_stderr(qemu.stderr.take().unwrap(), exit_notify)
-            .await
-            .unwrap();
+        let recent = Arc::new(StdMutex::new(QemuStderr::default()));
+        let (_drain, requests) = mpsc::channel(1);
+        log_qemu_stderr(
+            qemu.stderr.take().unwrap(),
+            exit_notify,
+            recent.clone(),
+            requests,
+        )
+        .await
+        .unwrap();
 
         assert!(exited.try_recv().is_ok());
+        assert!(recent.lock().unwrap().reason().contains("still running"));
+    }
+
+    #[test]
+    fn qemu_stderr_tail_is_bounded_even_without_newlines() {
+        let mut recent = QemuStderr::default();
+        recent.append(&vec![
+            b'x';
+            QEMU_STDERR_MAX_LINE * (QEMU_STDERR_TAIL_LINES + 8)
+        ]);
+        assert_eq!(recent.tail.len(), QEMU_STDERR_TAIL_LINES);
+        assert!(recent.unfinished_line.is_empty());
+        assert!(recent
+            .tail
+            .iter()
+            .all(|line| line.len() <= QEMU_STDERR_MAX_LINE));
+        recent.append(b"\nfinal diagnostic");
+        assert!(recent.reason().ends_with("final diagnostic"));
+    }
+
+    // A current-thread runtime requires QMP initialization to yield its worker
+    // so the stderr reader and mock server can make progress.
+    #[tokio::test]
+    async fn delayed_qmp_handshake_does_not_block_stderr_draining() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qmp.sock");
+        let marker = directory.path().join("stderr-written");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut qemu = Command::new("sh")
+            .args([
+                "-c",
+                "read count; head -c \"$count\" /dev/zero >&2; echo diagnostic >&2; touch \"$1\"; exec sleep 30",
+                "qemu",
+            ])
+            .arg(&marker)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pidfd = open_qemu_pidfd(qemu.id().unwrap()).unwrap();
+        let stderr = qemu.stderr.take().unwrap();
+        // SAFETY: stderr owns a live pipe descriptor; F_GETPIPE_SZ has no pointer argument.
+        let capacity = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        assert!(capacity > 0, "{}", io::Error::last_os_error());
+        let bytes_to_write = capacity as usize + QEMU_STDERR_MAX_LINE;
+        qemu.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{bytes_to_write}\n").as_bytes())
+            .await
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // The marker proves the writer finished more bytes than the pipe can hold,
+            // so the reader must have consumed some output before the handshake.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !marker.exists() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (read, mut write) = stream.into_split();
+            let greeting = serde_json::json!({
+                "QMP": {
+                    "version": {"qemu": {"major": 9, "minor": 2, "micro": 0}, "package": ""},
+                    "capabilities": []
+                }
+            });
+            write
+                .write_all(format!("{greeting}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            for response in [
+                b"{\"return\":{}}\n".as_slice(),
+                b"{\"return\":[]}\n".as_slice(),
+            ] {
+                assert!(lines.next_line().await.unwrap().is_some());
+                write.write_all(response).await.unwrap();
+            }
+        });
+        let (exit_notify, mut exited) = mpsc::channel(1);
+        let result = connect_qmp(path.to_str().unwrap(), Some(pidfd), stderr, exit_notify).await;
+        qemu.kill().await.unwrap();
+        server.await.unwrap();
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), exited.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_qmp_still_times_out() {
+        let mut qemu = Command::new("sleep")
+            .arg("60")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (exit_notify, _exited) = mpsc::channel(1);
+        let started = std::time::Instant::now();
+        let error = connect_qmp(
+            "/nonexistent/qmp.sock",
+            None,
+            qemu.stderr.take().unwrap(),
+            exit_notify,
+        )
+        .await
+        .unwrap_err();
+        qemu.kill().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(format!("{error:#}").contains("timed out waiting for QMP ready"));
     }
 
     #[rstest]
