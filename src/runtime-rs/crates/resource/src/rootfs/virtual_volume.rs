@@ -17,7 +17,11 @@ use hypervisor::device::device_manager::DeviceManager;
 use kata_types::{
     annotations,
     container::ContainerType,
-    mount::{KataVirtualVolume, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL, KATA_VIRTUAL_VOLUME_PREFIX},
+    mount::{
+        KataVirtualVolume, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL,
+        KATA_VIRTUAL_VOLUME_IMAGE_RAW_BLOCK, KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK,
+        KATA_VIRTUAL_VOLUME_PREFIX,
+    },
 };
 
 /// Image guest-pull related consts
@@ -203,6 +207,40 @@ pub fn is_kata_virtual_volume(m: &kata_types::mount::Mount) -> bool {
         .any(|o| o.starts_with(&KATA_VIRTUAL_VOLUME_PREFIX.to_owned()))
 }
 
+/// Get the raw block Kata virtual volume carried by a mount, if any.
+///
+/// The `image_raw_block` and `layer_raw_block` volume types describe a
+/// host-side raw block image file (e.g. a nydus tarfs block export) that can
+/// be attached as a block device and mounted read-only as a rootfs lower.
+/// The volume metadata is embedded in the mount options as a base64 encoded
+/// `KataVirtualVolume`, and the presented mount may be an overlay placeholder
+/// whose own source does not point at the block file, so the block file has
+/// to be resolved from the volume metadata.
+pub fn get_raw_block_virtual_volume(m: &kata_types::mount::Mount) -> Option<KataVirtualVolume> {
+    m.options.iter().find_map(|o| {
+        o.strip_prefix(KATA_VIRTUAL_VOLUME_PREFIX)
+            .and_then(
+                |stripped| match KataVirtualVolume::from_base64_and_validate(stripped) {
+                    Ok(virt_volume)
+                        if virt_volume.volume_type.as_str()
+                            == KATA_VIRTUAL_VOLUME_IMAGE_RAW_BLOCK
+                            || virt_volume.volume_type.as_str()
+                                == KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK =>
+                    {
+                        Some(virt_volume)
+                    }
+                    _ => None,
+                },
+            )
+    })
+}
+
+/// Whether the mount carries a raw block (`image_raw_block` or
+/// `layer_raw_block`) Kata virtual volume.
+pub fn is_block_virtual_volume(m: &kata_types::mount::Mount) -> bool {
+    get_raw_block_virtual_volume(m).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::rootfs::virtual_volume::{
@@ -211,8 +249,13 @@ mod tests {
 
     use super::get_image_reference;
     use super::VirtualVolume;
-    use kata_types::mount::{KataVirtualVolume, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL};
-    use std::{collections::HashMap, path::Path};
+    use super::{get_raw_block_virtual_volume, is_block_virtual_volume};
+    use kata_types::mount::{
+        KataVirtualVolume, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL,
+        KATA_VIRTUAL_VOLUME_IMAGE_NYDUS_BLOCK, KATA_VIRTUAL_VOLUME_IMAGE_RAW_BLOCK,
+        KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK,
+    };
+    use std::{collections::HashMap, path::Path, path::PathBuf};
 
     #[test]
     fn test_get_image_ref() {
@@ -325,5 +368,82 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(storage.mount_point, expected_mount_point);
+    }
+
+    fn encoded_volume_options(virt_volume: &KataVirtualVolume) -> Vec<String> {
+        vec![format!(
+            "{}{}",
+            KATA_VIRTUAL_VOLUME_PREFIX,
+            virt_volume.to_base64().unwrap()
+        )]
+    }
+
+    #[test]
+    fn test_is_block_virtual_volume_predicate() {
+        let mount_with_volume = |virt_volume: KataVirtualVolume| kata_types::mount::Mount {
+            source: "overlay".to_string(),
+            destination: PathBuf::from("/"),
+            fs_type: "fuse.nydus-overlayfs".to_string(),
+            options: encoded_volume_options(&virt_volume),
+            ..Default::default()
+        };
+
+        // Raw block volume types match.
+        for volume_type in [
+            KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK,
+            KATA_VIRTUAL_VOLUME_IMAGE_RAW_BLOCK,
+        ] {
+            let virt_volume = KataVirtualVolume {
+                volume_type: volume_type.to_string(),
+                source: "/path/to/layer.disk".to_string(),
+                fs_type: "erofs".to_string(),
+                options: vec!["ro".to_string()],
+                ..Default::default()
+            };
+            let mount = mount_with_volume(virt_volume.clone());
+            assert!(is_block_virtual_volume(&mount), "{} matches", volume_type);
+            assert_eq!(
+                get_raw_block_virtual_volume(&mount).unwrap().source,
+                "/path/to/layer.disk"
+            );
+        }
+
+        // Guest-pull and nydus-block volume types do not match.
+        for volume_type in [
+            KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL,
+            KATA_VIRTUAL_VOLUME_IMAGE_NYDUS_BLOCK,
+        ] {
+            let virt_volume = KataVirtualVolume::new(volume_type.to_string());
+            let mount = mount_with_volume(virt_volume);
+            assert!(!is_block_virtual_volume(&mount), "{} no match", volume_type);
+        }
+
+        // Malformed base64 metadata does not match.
+        let mount = kata_types::mount::Mount {
+            source: "overlay".to_string(),
+            destination: PathBuf::from("/"),
+            fs_type: "fuse.nydus-overlayfs".to_string(),
+            options: vec![format!("{}not-base64!!", KATA_VIRTUAL_VOLUME_PREFIX)],
+            ..Default::default()
+        };
+        assert!(!is_block_virtual_volume(&mount));
+
+        // A raw block volume without a source device does not match
+        // (rejected by the volume validation).
+        let virt_volume = KataVirtualVolume {
+            volume_type: KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK.to_string(),
+            ..Default::default()
+        };
+        let mount = mount_with_volume(virt_volume);
+        assert!(!is_block_virtual_volume(&mount));
+
+        // No volume metadata option at all does not match.
+        let mount = kata_types::mount::Mount {
+            source: "/path/to/rootfs".to_string(),
+            destination: PathBuf::from("/"),
+            fs_type: "erofs".to_string(),
+            ..Default::default()
+        };
+        assert!(!is_block_virtual_volume(&mount));
     }
 }
