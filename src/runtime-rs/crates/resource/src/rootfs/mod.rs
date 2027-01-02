@@ -15,7 +15,7 @@ mod erofs_rootfs;
 pub mod virtual_volume;
 
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
-use virtual_volume::{is_kata_virtual_volume, VirtualVolume};
+use virtual_volume::{is_block_virtual_volume, is_kata_virtual_volume, VirtualVolume};
 
 use std::{collections::HashMap, sync::Arc, vec::Vec};
 use tokio::sync::RwLock;
@@ -118,7 +118,11 @@ impl RootFsResource {
                 let layer = &rootfs_mounts[0];
                 let mut inner = self.inner.write().await;
 
-                if is_guest_pull_volume(share_fs, layer) {
+                // Raw block virtual volumes (e.g. a nydus tarfs block export)
+                // describe a host-side block file and are handled through the
+                // generic block rootfs path below; the guest-pull handler
+                // only supports `image_guest_pull`.
+                if is_guest_pull_volume(share_fs, layer) && !is_block_virtual_volume(layer) {
                     let mount_options = layer.options.clone();
                     let virtual_volume: Arc<dyn Rootfs> = Arc::new(
                         VirtualVolume::new(cid, annotations, mount_options.to_vec())
@@ -203,4 +207,72 @@ pub fn is_guest_pull_volume(
     m: &kata_types::mount::Mount,
 ) -> bool {
     share_fs.is_none() && is_kata_virtual_volume(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_block_rootfs;
+    use super::is_guest_pull_volume;
+    use crate::rootfs::virtual_volume::is_block_virtual_volume;
+    use kata_types::mount::{
+        KataVirtualVolume, Mount, KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL,
+        KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK, KATA_VIRTUAL_VOLUME_PREFIX,
+    };
+    use std::path::PathBuf;
+
+    /// A raw block virtual volume must not be dispatched to the guest-pull
+    /// only virtual volume handler: it is routed to the generic block rootfs
+    /// path instead.
+    #[test]
+    fn test_raw_block_volume_bypasses_guest_pull_dispatch() {
+        let block_file = tempfile::NamedTempFile::new().unwrap();
+        let virt_volume = KataVirtualVolume {
+            volume_type: KATA_VIRTUAL_VOLUME_LAYER_RAW_BLOCK.to_string(),
+            source: block_file.path().display().to_string(),
+            fs_type: "erofs".to_string(),
+            options: vec!["ro".to_string()],
+            ..Default::default()
+        };
+        let mount = Mount {
+            source: "overlay".to_string(),
+            destination: PathBuf::from("/"),
+            fs_type: "fuse.nydus-overlayfs".to_string(),
+            options: vec![format!(
+                "{}{}",
+                KATA_VIRTUAL_VOLUME_PREFIX,
+                virt_volume.to_base64().unwrap()
+            )],
+            ..Default::default()
+        };
+
+        // Without shared fs, the mount looks like a guest-pull volume ...
+        assert!(is_guest_pull_volume(&None, &mount));
+        // ... but the raw block volume is kept out of the guest-pull
+        // dispatch (this mirrors the dispatch condition in
+        // handler_rootfs) and reaches the block rootfs path instead.
+        let enters_guest_pull =
+            is_guest_pull_volume(&None, &mount) && !is_block_virtual_volume(&mount);
+        assert!(!enters_guest_pull);
+        assert!(is_block_rootfs(&mount).is_some());
+
+        // A guest-pull volume still goes through the guest-pull dispatch.
+        let guest_pull = KataVirtualVolume {
+            volume_type: KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL.to_string(),
+            source: "registry.example.com/image:tag".to_string(),
+            ..Default::default()
+        };
+        let mount = Mount {
+            source: "overlay".to_string(),
+            destination: PathBuf::from("/"),
+            fs_type: "overlay".to_string(),
+            options: vec![format!(
+                "{}{}",
+                KATA_VIRTUAL_VOLUME_PREFIX,
+                guest_pull.to_base64().unwrap()
+            )],
+            ..Default::default()
+        };
+        assert!(is_guest_pull_volume(&None, &mount));
+        assert!(!is_block_virtual_volume(&mount));
+    }
 }
