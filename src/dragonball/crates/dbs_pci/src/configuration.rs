@@ -825,9 +825,10 @@ impl PciConfiguration {
         }
 
         let (_, mut old) = self.read_u32(offset & !0x3);
-        let mask = 0xffffu32 << ((offset as u32 & 0x2) << 3);
+        let shift = (offset as u32 & 0x2) << 3;
+        let mask = 0xffffu32 << shift;
         old &= !mask;
-        old |= u32::from(value) & mask;
+        old |= u32::from(value) << shift;
         self.write_u32(offset & !0x3, old)
     }
 
@@ -845,9 +846,10 @@ impl PciConfiguration {
         }
 
         let (_, mut old) = self.read_u32(offset & !0x3);
-        let mask = 0xffu32 << ((offset as u32 & 0x3) << 3);
+        let shift = (offset as u32 & 0x3) << 3;
+        let mask = 0xffu32 << shift;
         old &= !mask;
-        old |= u32::from(value) & mask;
+        old |= u32::from(value) << shift;
         self.write_u32(offset & !0x3, old)
     }
 }
@@ -1933,6 +1935,42 @@ pub(crate) mod tests {
         assert_eq!(config.read_u32(0x38), (true, 0x0000_0000));
         assert!(config.write_u32(0x3c, 0xffff_ffff));
         assert_eq!(config.read_u32(0x3c), (true, 0x0000_00ff));
+    }
+
+    #[test]
+    fn test_partial_bar_writes_preserve_other_bytes() {
+        let cases: &[(usize, &[u8], u32)] = &[
+            // Config offset, bytes written, expected BAR0 address.
+            // Byte writes to each of the four address bytes.
+            (0x10, &[0xa0], 0x1234_50a0),
+            (0x11, &[0x60], 0x1234_6000),
+            (0x12, &[0x56], 0x1256_5000),
+            (0x13, &[0x78], 0x7834_5000),
+            // Word writes to the lower and upper halves.
+            (0x10, &[0x60, 0x78], 0x1234_7860),
+            (0x12, &[0x78, 0x56], 0x5678_5000),
+        ];
+
+        for &(offset, data, expected) in cases {
+            let bus = Arc::new(PciBus::new(0));
+            let mut config = create_new_config(&bus);
+            let bar = PciBarConfiguration {
+                bar_idx: 0,
+                bar_type: PciBarRegionType::Memory32BitRegion,
+                prefetchable: PciBarPrefetchable::NotPrefetchable,
+                addr: 0x1234_5000,
+                size: 0x10,
+            };
+            config.add_device_bar(&bar).unwrap();
+
+            config.write_config(offset, data);
+
+            assert_eq!(
+                config.read_u32(0x10),
+                (true, expected),
+                "offset {offset:#x}, data {data:02x?}"
+            );
+        }
     }
 
     #[test]
