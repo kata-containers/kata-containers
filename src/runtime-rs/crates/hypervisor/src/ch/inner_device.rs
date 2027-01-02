@@ -301,9 +301,10 @@ impl CloudHypervisorInner {
 
         let mut disk_config = DiskConfig::try_from(config.clone())?;
 
-        disk_config.direct = config
-            .is_direct
-            .unwrap_or(self.config.blockdev_info.block_device_cache_direct);
+        disk_config.direct = self
+            .config
+            .blockdev_info
+            .block_device_cache_direct_for_device(config.is_readonly, config.is_direct);
 
         disk_config.rate_limiter_config = RateLimiterConfig::new(
             self.config.blockdev_info.disk_rate_limiter_bw_max_rate,

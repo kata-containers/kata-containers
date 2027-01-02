@@ -263,6 +263,17 @@ pub struct BlockDeviceInfo {
     #[serde(default)]
     pub block_device_cache_direct: bool,
 
+    /// Specifies cache-related options for read-only block devices.
+    ///
+    /// Denotes whether use of O_DIRECT (bypass the host page cache) is enabled
+    /// for read-only block devices. When unset, read-only devices inherit
+    /// `block_device_cache_direct`, which preserves the behaviour of existing
+    /// configurations. This allows, for example, buffered I/O for read-only
+    /// devices (so the host page cache of immutable image layers can be shared
+    /// across VMs) while writable devices keep using direct I/O.
+    #[serde(default)]
+    pub block_device_cache_direct_readonly: Option<bool>,
+
     /// Specifies cache-related options for block devices.
     ///
     /// Denotes whether flush requests for the device are ignored.
@@ -352,6 +363,7 @@ impl Default for BlockDeviceInfo {
             block_device_aio: String::new(),
             block_device_cache_set: false,
             block_device_cache_direct: false,
+            block_device_cache_direct_readonly: None,
             block_device_cache_noflush: false,
             block_device_read_only_slots: default_block_device_read_only_slots(),
             block_device_logical_sector_size: 0,
@@ -453,6 +465,30 @@ impl BlockDeviceInfo {
     /// Validate path of vhost-user storage backend.
     pub fn validate_vhost_user_store_path<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         validate_path_pattern(&self.valid_vhost_user_store_paths, path)
+    }
+
+    /// Resolve the effective direct I/O setting for a block device.
+    ///
+    /// A per-device override takes precedence when set. Read-only devices use
+    /// [`Self::block_device_cache_direct_readonly`] when configured, so they
+    /// can follow a different caching policy than writable devices.
+    /// Everything else falls back to [`Self::block_device_cache_direct`],
+    /// which keeps the behaviour unchanged for configurations that do not set
+    /// the read-only override.
+    pub fn block_device_cache_direct_for_device(
+        &self,
+        is_readonly: bool,
+        per_device_direct: Option<bool>,
+    ) -> bool {
+        if let Some(direct) = per_device_direct {
+            return direct;
+        }
+        if is_readonly {
+            self.block_device_cache_direct_readonly
+                .unwrap_or(self.block_device_cache_direct)
+        } else {
+            self.block_device_cache_direct
+        }
     }
 }
 
@@ -2443,5 +2479,104 @@ mod tests {
             blockdev_info_with_sectors(65536, 512).validate().is_err(),
             "logical > physical should be rejected"
         );
+    }
+
+    #[test]
+    fn test_block_device_cache_direct_for_device() {
+        struct TestData {
+            desc: &'static str,
+            direct: bool,
+            direct_readonly: Option<bool>,
+            is_readonly: bool,
+            per_device_direct: Option<bool>,
+            expect_direct: bool,
+        }
+
+        let tests = vec![
+            // Without the read-only override, read-only devices inherit
+            // block_device_cache_direct.
+            TestData {
+                desc: "unset readonly override inherits direct=false",
+                direct: false,
+                direct_readonly: None,
+                is_readonly: true,
+                per_device_direct: None,
+                expect_direct: false,
+            },
+            TestData {
+                desc: "unset readonly override inherits direct=true",
+                direct: true,
+                direct_readonly: None,
+                is_readonly: true,
+                per_device_direct: None,
+                expect_direct: true,
+            },
+            // Writable devices always follow block_device_cache_direct.
+            TestData {
+                desc: "writable device keeps direct=true despite readonly override",
+                direct: true,
+                direct_readonly: Some(false),
+                is_readonly: false,
+                per_device_direct: None,
+                expect_direct: true,
+            },
+            TestData {
+                desc: "writable device keeps direct=false despite readonly override",
+                direct: false,
+                direct_readonly: Some(true),
+                is_readonly: false,
+                per_device_direct: None,
+                expect_direct: false,
+            },
+            // With the override set, read-only devices follow it.
+            TestData {
+                desc: "readonly override=false disables direct I/O for read-only device",
+                direct: true,
+                direct_readonly: Some(false),
+                is_readonly: true,
+                per_device_direct: None,
+                expect_direct: false,
+            },
+            TestData {
+                desc: "readonly override=true enables direct I/O for read-only device",
+                direct: false,
+                direct_readonly: Some(true),
+                is_readonly: true,
+                per_device_direct: None,
+                expect_direct: true,
+            },
+            // An explicit per-device override wins over everything.
+            TestData {
+                desc: "per-device override wins over readonly override",
+                direct: true,
+                direct_readonly: Some(false),
+                is_readonly: true,
+                per_device_direct: Some(true),
+                expect_direct: true,
+            },
+            TestData {
+                desc: "per-device override wins over direct",
+                direct: false,
+                direct_readonly: None,
+                is_readonly: false,
+                per_device_direct: Some(true),
+                expect_direct: true,
+            },
+        ];
+
+        for t in tests {
+            let blockdev_info = BlockDeviceInfo {
+                block_device_cache_direct: t.direct,
+                block_device_cache_direct_readonly: t.direct_readonly,
+                ..Default::default()
+            };
+            assert_eq!(
+                blockdev_info
+                    .block_device_cache_direct_for_device(t.is_readonly, t.per_device_direct),
+                t.expect_direct,
+                "test case: {}",
+                t.desc
+            );
+        }
     }
 }

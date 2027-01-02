@@ -91,7 +91,9 @@ pub struct BlockConfigModern {
 
     /// Specifies cache-related options for block devices.
     /// Denotes whether use of O_DIRECT (bypass the host page cache) is enabled.
-    /// If not set, use configurarion block_device_cache_direct.
+    /// If not set, the global configuration applies: read-only devices honour
+    /// `block_device_cache_direct_readonly` when set, and everything else uses
+    /// `block_device_cache_direct`.
     pub is_direct: Option<bool>,
 
     /// device index

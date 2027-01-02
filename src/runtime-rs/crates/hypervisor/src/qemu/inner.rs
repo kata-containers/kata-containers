@@ -348,8 +348,12 @@ impl QemuInner {
                             device_id,
                             cfg.path_on_host.clone(),
                             cfg.source.clone(),
-                            cfg.is_direct
-                                .unwrap_or(self.config.blockdev_info.block_device_cache_direct),
+                            self.config
+                                .blockdev_info
+                                .block_device_cache_direct_for_device(
+                                    cfg.is_readonly,
+                                    cfg.is_direct,
+                                ),
                             cfg.is_readonly,
                             cfg.discard_unmap,
                             cfg.serial_override.clone(),
@@ -1475,8 +1479,12 @@ impl QemuInner {
                         cfg.path_on_host.clone(),
                         cfg.blkdev_aio.to_string(),
                         Some(
-                            cfg.is_direct
-                                .unwrap_or(self.config.blockdev_info.block_device_cache_direct),
+                            self.config
+                                .blockdev_info
+                                .block_device_cache_direct_for_device(
+                                    cfg.is_readonly,
+                                    cfg.is_direct,
+                                ),
                         ),
                         cfg.is_readonly,
                         cfg.no_drop,
