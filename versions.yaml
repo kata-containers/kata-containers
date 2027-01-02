@@ -94,13 +94,13 @@ assets:
 
     qemu-snp-experimental:
       description: "QEMU with GPU+SNP support"
-      url: "https://github.com/confidential-containers/qemu.git"
-      tag: "gpu-snp-20260430"
+      url: "https://github.com/qemu/qemu"
+      tag: "v11.1.3"
 
     qemu-tdx-experimental:
       description: "QEMU with GPU+TDX support"
-      url: "https://github.com/confidential-containers/qemu.git"
-      tag: "gpu-tdx-20260430"
+      url: "https://github.com/qemu/qemu"
+      tag: "v11.1.3"
 
     stratovirt:
       description: "StratoVirt is an lightweight opensource VMM"
